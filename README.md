@@ -4,6 +4,10 @@
 
 [English](README.en.md)
 
+[![CI](https://github.com/Howie-Hoo/browser-agent/actions/workflows/ci.yml/badge.svg)](https://github.com/Howie-Hoo/browser-agent/actions/workflows/ci.yml)
+
+Windows / macOS / Linux 同一套代码，由 CI 在三个平台真实执行单测与 E2E。
+
 ## 为什么用它
 
 - **模型没有视觉 / 没有 computer-use 也能操作网页。** 感知层把页面翻译成结构化文本（无障碍语义树、页面摘要、表单结构分析），不需要截图视觉理解、不需要官方 computer-use 能力——任何能发 HTTP 请求或跑 shell 命令的模型，都获得对真实浏览器的完整操作能力。
@@ -53,7 +57,7 @@ pip install git+https://github.com/Howie-Hoo/browser-agent   # 或克隆仓库�
 playwright install chromium
 
 # 启动服务（客户端自动管理，推荐）
-browser-agent-client start --url=http://localhost:3000 --port=7788
+browser-agent-client start --url=http://localhost:3000 --port=7788   # 默认有头；Linux 无显示环境自动无头
 ```
 
 **Python API：**
@@ -107,11 +111,11 @@ browser-agent-client find-url --since 7d --sort visits   # 最近一周高频访
 | 站点经验积累 | 按域名存储操作经验（平台特征 / 有效模式 / 已知陷阱，带日期）；navigate 自动提示已有经验；`read_site` / `write_site` 命令内闭环；跨会话复用 |
 | 本地浏览器资源检索 | `find-url` / `search_local`：从本机浏览器**书签+历史**检索 URL（公网搜不到的内部系统、之前看过的页面）；多浏览器多 profile、时间窗/频度排序；纯本地只读 |
 | 用户数据外置 | profiles / 站点经验 / 状态 / 下载全在 `~/.browser-agent/`，pip 升级重装不丢；旧数据首次运行自动迁移（只复制不覆盖） |
-| 资源预检 fail-fast | 启动前查内存（宿主与 cgroup v2 取较小者），低于 `BROWSER_AGENT_MIN_FREE_MB` 拒绝拉起，防低配机器被 Chromium 压垮（attach 模式跳过） |
+| 资源预检 fail-fast | 启动前查内存（宿主与 cgroup v2 取较小者），低于 `BROWSER_AGENT_MIN_FREE_MB` 拒绝拉起，防低配机器被 Chromium 压垮（attach 模式跳过）；可用内存按平台原生读取——Linux `/proc/meminfo`、macOS `vm_stat`、Windows `GlobalMemoryStatusEx`，不依赖额外安装 |
 | AI 友好细节 | 恒返 200 + `ok` 字段（协议级拒绝 403/415/409 除外）、失败自动截图 + possible_cause、导航自动附页面摘要 + 站点经验提示、裁剪/JPEG 截图省 token、stealth 防指纹、CLI 退出码 0/1/2（2=需用户动作） |
 | HTTP 来源校验 | 绑 127.0.0.1 之外再加三道门：回环 Host 白名单、拒绝带浏览器 Origin 的请求、带 body 必须 application/json——任意网页无法跨站驱动本机服务（防 CSRF / DNS rebinding） |
 | 全生命周期日志 | `~/.browser-agent/logs/server.log`（2MB×7 滚动）：启动 / 浏览器连接 / 会话 / 命令批 / 空闲回收 / 关停 / 来源拦截全链路；`/status` 的 `log_file` 带路径 |
-| 进程清理 | `browser-agent-cleanup` 幂等清理**本服务自拉的进程树**（三重身份核对：pid 文件 → HTTP 身份 → 命令行；优雅关停 → SIGTERM → SIGKILL），跨平台，绝不按进程名全局查杀 |
+| 进程清理 | `browser-agent-cleanup` 幂等清理**本服务自拉的进程树**（三重身份核对：pid 文件 → HTTP 身份 → 命令行；优雅关停 → 进程树终止 → 强杀兜底，Windows 为 `taskkill /T`），服务本体被硬杀后顺带回收 Playwright 孤儿进程；跨平台同一套核对，绝不按进程名全局查杀 |
 
 profile 接入两步法与格式定义见 [SKILL.md](SKILL.md)「认证会话管理」。
 
@@ -147,7 +151,7 @@ pip install git+https://github.com/Howie-Hoo/browser-agent && playwright install
 
 ## 配置
 
-从 `config.example.yaml` 复制到仓库根改名 `browser_agent.yaml`（或用 `BROWSER_AGENT_CONFIG` 指定路径）。命令行参数优先级最高。
+从 `config.example.yaml` 复制一份改名 `browser_agent.yaml`，放到 `~/.browser-agent/`（安装后的全局位置：在任何目录启动服务都读得到；源码直跑也可放仓库根），或用 `BROWSER_AGENT_CONFIG` 指定路径。命令行参数优先级最高。
 
 | 环境变量 | 默认 | 说明 |
 | --- | --- | --- |
@@ -156,7 +160,7 @@ pip install git+https://github.com/Howie-Hoo/browser-agent && playwright install
 | `BROWSER_AGENT_QUEUE_TIMEOUT` | 600 | 同会话命令批排队等待上限（秒，0 = 不限；跨会话不排队，直接并行） |
 | `BROWSER_AGENT_IDLE_SHUTDOWN_SEC` | 900 | 全会话空闲多久回收（秒，0 = 禁用，改动即时生效）：managed 关浏览器；attach 只关自建标签页、**连接保持**（断连需用户重新授权） |
 | `BROWSER_AGENT_TAB_IDLE_SEC` | 1800 | 自建标签页空闲多久自动关闭（秒，0 = 禁用）；收养页、各会话 active 页、在途批会话名下的页除外；批完成后事件驱动扫描 + 心跳兜底 |
-| `BROWSER_AGENT_REPORT_DIR` | 仓库 temp/ | 执行报告 / 截图输出目录 |
+| `BROWSER_AGENT_REPORT_DIR` | 仓库 temp/（安装后为当前目录 temp/） | 执行报告 / 截图 / 元素截图的输出目录（一律返回绝对路径） |
 | `BROWSER_AGENT_LOG_LEVEL` | INFO | 服务全生命周期日志级别（DEBUG 看全部细节；日志在 `~/.browser-agent/logs/server.log`） |
 | `BROWSER_AGENT_CONFIG` | — | 配置文件路径覆盖 |
 | `BROWSER_AGENT_HOME` | `~/.browser-agent` | 用户数据根目录（profiles / 站点经验 / 状态 / 下载） |

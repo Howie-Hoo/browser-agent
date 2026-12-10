@@ -2,7 +2,8 @@
 
 面向 AI 编程代理的本地浏览器微服务（Playwright）：感知优先、selector 兜底、多会话
 隔离、认证 profile 复用；v2026.11.20 起支持附着用户日常浏览器（attach 模式）与
-站点经验积累。Python ≥ 3.10。
+站点经验积累。Python ≥ 3.10；Windows / macOS / Linux 三平台同一套代码，
+由 CI 三平台矩阵真实执行保证（见「回归验证」）。
 
 ## 模块地图
 
@@ -13,38 +14,68 @@
 - AI 高级感知（a11y 树 / find_and_act / form_analyze / watch_for_change…）→ `browser_agent/proxy_ai.py`（mixin）
 - 多标签页 / iframe / 持久化 / 断言 → `browser_agent/proxy_tabs.py`（mixin）
 - 认证 profile（storage_state + 判定规则三型）→ `browser_agent/proxy_auth.py`（mixin）
-- 站点经验（读写/匹配，纯文件操作 + 命令 mixin）→ `browser_agent/site_patterns.py`
+- 站点经验（读写/匹配，纯文件操作 + 命令 mixin；解析缓存）→ `browser_agent/site_patterns.py`
 - 本地浏览器资源检索（书签/历史，纯文件操作 + 命令 mixin）→ `browser_agent/local_search.py`
 - 用户数据目录（~/.browser-agent/，一次性迁移）→ `browser_agent/user_data.py`
 - attach 模式（浏览器发现 / DevToolsActivePort 四分类 / 偏好 / 端点解析 /
   进程级 pin / 清单外浏览器受控探测 / 分类 remedy 与代开命令提示）→
   `browser_agent/browser_attach.py`
-- HTTP 服务（会话模型 / 会话级并行调度 / 忙时拒绝 / 关停排水 / 全部端点）→
-  `browser_agent/server.py`（`build_app()` 独立构建，供测试挂载）
+- HTTP 服务（会话模型 / 会话级并行调度 / 忙时拒绝 / 关停排水 / 全部端点 /
+  配置文件查找 `resolve_config_file` / 无显示环境自动无头 `auto_headless_reason`）
+  → `browser_agent/server.py`
+  （`build_app()` 独立构建，供测试挂载）
 - HTTP 来源校验（回环 Host 白名单 / 拒绝浏览器 Origin / body 必须 JSON——
   判定为纯函数）→ `browser_agent/http_guard.py`
 - 全生命周期日志（滚动文件，单写者=服务进程）→ `browser_agent/logs.py`
-- 客户端 CLI 与 Python API → `browser_agent/client.py`
-- 进程清理（幂等精确进程树：三重身份核对 + 优雅关停优先，跨平台，
-  绝不按进程名全局查杀）→ `browser_agent/cleanup.py`
+- 通用底座（系统资源预检：三平台原生取可用内存 / 报告产物目录 `report_dir` /
+  路径穿越谓词 / 进程存活探测）→ `browser_agent/utils.py`
+- 客户端 CLI 与 Python API（`started_by_me`：谁拉起谁清理的事实源，真正
+  Popen 出服务进程才置位）→ `browser_agent/client.py`
+- 进程清理（幂等精确进程树：三重身份核对 + 优雅关停优先 + 孤儿回收时机 +
+  `--orphans-only` 兜底模式，跨平台，绝不按进程名全局查杀）→
+  `browser_agent/cleanup.py`
 
 ## 回归验证
 
 ```bash
-pytest tests/ -q                            # 195 单测：会话模型/锁语义/dispatch 命名空间/守卫/维护态/页级空闲回收
+pytest tests/ -q                            # 281 单测：会话模型/锁语义/dispatch 命名空间/守卫/维护态/页级空闲回收
                                            #       （含在途会话锁守卫/撕裂快照容错/越界 profile 拒绝）/用户数据迁移/站点经验（含自由文本匹配）/
                                            #       本地资源检索/attach 解析+pin+四分类+受控探测/click_xy/scroll direction/端口防护/
                                            #       HTTP 来源校验+关停实例门（真实中间件链+全路由攻防矩阵）/精确清理决策/全生命周期日志/
-                                           #       go_back/upload 多文件/list_frames/eval 隔离/截图参数/CLI 解析+退出码+attach 就绪等待
-                                           # （另有 64 个 E2E 用例默认跳过）
+                                           #       go_back/upload 多文件/list_frames/eval 隔离/截图参数/CLI 解析+退出码+attach 就绪等待/
+                                           #       资源预检（三平台取数+阈值+cgroup）/配置文件查找/无显示环境自动无头/
+                                           #       CLI 错误原因可见性与标准流编码（真实子进程）/clip 缺省路径/
+                                           #       清理的命令行核对与孤儿回收（两平台判定 + 各平台真机终止）/
+                                           #       孤儿回收时机与 --orphans-only（绝不关停活服务）
+                                           #       （另有 66 个 E2E 用例默认跳过）
 RUN_E2E=1 pytest tests/test_e2e_managed.py -v        # E2E 标的：managed 全命令面 + 并行证明（真并行/同会话保序/跨会话隔离）
+                                                   #        + clip_screenshot 缺省落报告目录
 RUN_E2E=1 pytest tests/test_e2e_absorbed.py -v       # E2E：click_xy 真命中/scroll 方向/实例身份/maintenance 排水/页级回收
 RUN_E2E=1 pytest tests/test_e2e_attach.py -v         # E2E：attach 真机（CDP 附着 + 守卫 + 断开不杀浏览器 + 错误路径四分类 +
                                                    #        CLI attach 成功全链路 + 挂死端点连接超时）
 RUN_E2E=1 pytest tests/test_e2e_absorbed_attach.py -v  # E2E：调试端口防护真拦截 + 运行中 pin 拒切 + probe 真机
-RUN_E2E=1 pytest tests/test_e2e_lifecycle.py -v      # E2E 生命周期闭环：CLI 全链路/attach 就绪与退出码 2/精确清理真机（优雅+挂死强杀）/
+RUN_E2E=1 pytest tests/test_e2e_lifecycle.py -v      # E2E 生命周期闭环：CLI 全链路（默认有头启动 + 关停日志链）/
+                                                   #   attach 就绪与退出码 2/
+                                                   #   精确清理真机（优雅+挂死强杀+硬杀后孤儿回收）/
                                                    #   经验前置闭环/go_back/JPEG/多文件上传/list_frames/隔离求值/日志链完整性
 ```
+
+**三平台真实执行（CI）**：`.github/workflows/ci.yml` 每次 push 自动跑——
+
+- `unit`：Linux × Python 3.10/3.12/3.13/3.14，macOS 与 Windows × 3.10/3.13
+- `e2e`：Windows / macOS / Linux 各跑全部 5 套 E2E（managed 用 Playwright Chromium，
+  attach 用 runner 自带的 Chrome；进程清理三条路径在每个平台真跑；Linux runner
+  无显示——验证「无显示自动无头」，macOS / Windows runner 有桌面——验证默认有头）
+
+macOS runner 偶发容量不足：作业以 `cancelled` 结束并注明 `not acquired by Runner`
+时不是代码问题，`gh run rerun <run-id> --failed` 重跑即可。
+
+依赖「本机真有人用过浏览器」的用例（历史库检索、probe 真实数据目录）必须先判
+跳过条件再断言：CI 上装了 Chrome 二进制但没人建过 profile。
+
+本机只有 macOS 时，Windows / Linux 行为以 CI 为准：`gh run list --limit 3` /
+`gh run watch`。按平台分流的测试必须让**每个平台**都有自己的真机用例（命令行
+核对、孤儿回收、内存取数各有一支），不能只在 macOS 上验证就宣称兼容。
 
 手工验证清单（弹框/真人交互无法自动化，改动 attach 连接链路后按此复验）：
 
@@ -58,7 +89,11 @@ RUN_E2E=1 pytest tests/test_e2e_lifecycle.py -v      # E2E 生命周期闭环：
 测试纪律：**绝不触碰真实用户数据与真实浏览器**——用 `BROWSER_AGENT_HOME` 指向临时
 目录、FakeProxy 替身、伪造浏览器数据目录（Local State + DevToolsActivePort 假文件）；
 attach E2E 用临时 profile 的独立 Chrome 实例（`--remote-debugging-port=0` 自管端口），
-不碰用户日常 profile。
+不碰用户日常 profile。**孤儿回收在单测里默认是替身**（test_cleanup 的 `_reaper_guard`）：
+回收判据是全局的，真扫本机进程表会收走其他项目残留的 Playwright——只有标了
+`real_reaper` 的用例拿回真函数，它们都已把进程表收窄到测试自己造的进程。
+凡调用 `start_service` 的用例必须用 `isolated_home`：否则会读到真实
+`~/.browser-agent` 里已保存的 attach 偏好而走错分支，还可能真等授权窗口。
 
 ## 发版流程
 
@@ -69,6 +104,8 @@ scripts/release.sh          # 预检 → 版本一致性 → 单测 → tag → 
 - 版本号三处必须一致才能发：`browser_agent/__init__.py`、`.claude-plugin/plugin.json`
   （插件市场靠它识别更新）、版本提交（惯例 `feat: vX — 主题`，**正文会被原样用作
   release notes**）；脚本会逐一校验，不一致即中止
+- 发版前先看 CI 全绿（`gh run list --limit 3`）：`release.sh` 只在本机跑单测，
+  Windows / Linux 与 E2E 的回归由 CI 三平台矩阵负责
 - tag 为 annotated `vX`，指向发布时 HEAD；release 自动标 latest
 - 补历史版本的 release 用 `gh release create vX --verify-tag --notes-file …`，
   且先补旧版再发新版，避免抢走 latest
@@ -89,7 +126,33 @@ scripts/release.sh          # 预检 → 版本一致性 → 单测 → tag → 
   `/attach/select`；新端点默认受保护，不靠逐处粘贴守卫）
 - 用户数据（profiles / site-patterns / state.json / downloads / attach.env /
   browser_agent.pid 等运行态）只落在 `~/.browser-agent/`，**永不写包目录**——
-  pip 升级不能丢数据、不留 stale pid。
+  pip 升级不能丢数据、不留 stale pid。安装后的全局配置 `browser_agent.yaml`
+  也在这里（查找单点 `server.resolve_config_file`：环境变量 → 仓库根 → 用户数据目录）。
+- **落盘产物路径一律绝对路径**：执行报告 / 截图 / 元素截图统一经
+  `utils.report_dir()` 取目录（认 `BROWSER_AGENT_REPORT_DIR`）。服务进程与
+  客户端 / agent 可能不在同一目录，不得再写相对 cwd 的路径（`clip_screenshot`
+  旧版写 `temp/…` 即此问题）。
+- **有头 / 无头的平台事实**：有头 Chromium 在无显示的 Linux（SSH / CI / 容器）
+  起不来——managed 模式自动改无头，决策落在 `AppState.ensure_proxy`（拉起浏览器的
+  地方）：`session/start` 的请求体会把 headless 写回配置，放在 main() 里会被盖掉。
+  判定 `server.auto_headless_reason` 是纯函数，macOS / Windows 不涉及。
+  E2E 用 CLI 起服务时不要想当然传 `--headless`：默认行为本身就是要验证的对象。
+- **CLI / 服务的标准流统一 UTF-8**：入口模块（client / server / cleanup）调
+  `utils.use_utf8_stdio()`，stdout 与 stderr 都要改。只改 stdout 时 Windows 上
+  stderr 是系统代码页 + `\\uXXXX` 转义——agent 捕获到的报错是乱码，按 UTF-8
+  严格解码的读端甚至整段丢失。失败原因必须进输出（`client.run` / `check` 对无
+  summary 的错误对象打 stderr），不许只留一个非零退出码。
+- **站点经验解析缓存失效有两条路**：`write_pattern` / `delete_pattern` 成功后
+  主动清缓存，进程外的手改靠目录 mtime 键兜底。mtime 不能单独当
+  失效信号——文件时间戳有粒度，同一窗口内的连续写删多半不改变目录 mtime
+  （tmpfs / NTFS 上均如此）。
+- **关停日志链三平台一致**：Windows 上 `_do_shutdown` 末尾是 TerminateProcess，
+  aiohttp 的 on_cleanup 不会运行——收尾日志必须在终止进程前补上。
+- **资源预检三平台原生生效**：可用内存不依赖非依赖项——Linux `/proc/meminfo`、
+  macOS `vm_stat`（free + inactive）、Windows `GlobalMemoryStatusEx`；读取器读不到
+  或抛错一律归为 None → 预检**跳过**（可用性优先），绝不抛给调用方。改预检必须
+  同步 `tests/test_resources.py`，并在 CI 三平台矩阵上看结果（只靠可选的 psutil
+  时，macOS / Windows 的预检等于不存在）。
 - attach 模式最小侵入：未经用户明确要求不操作用户已有标签页（明确要求时经
   `list_user_tabs` / `adopt_tab` 收养，收养页只注销绝不关闭）；只关自建标签页；
   绝不 close 用户 default context、不清用户 storage、不抢自建页焦点、不把用户
@@ -116,8 +179,19 @@ scripts/release.sh          # 预检 → 版本一致性 → 单测 → tag → 
   失配 409 回显当前 id——防维护竞态误杀已被替换的新实例；排水语义不变。
 - **进程清理只精确不全局**：cleanup.py 三重身份核对（pid 文件 → HTTP 身份 →
   命令行）后只杀本服务进程树（独立进程组 / taskkill /T），优雅关停优先；
+  命令行来源三平台同路（Linux procfs / macOS ps / Windows PowerShell CIM，输出
+  须按 utf-8-sig 解码——PowerShell 重定向输出带 BOM，不剥掉进程表 JSON 解析
+  会静默失败；Windows 上有「真实进程表必须解析得出」的真机用例守着），
+  **拿不到命令行就放过**——不退化成「pid 活着就杀」（PID 被复用会错杀无辜进程），
+  且「读不到命令行」与「PID 被复用」要分开说；端口上的 /status 报文形状不可信
+  （可能是任何程序在应答）：坏报文只许导致「放过」，清理入口恒退出 0；
+  Windows 孤儿回收只报确认已消失的进程；孤儿回收时机：「机器上已无本服务」
+  的出口（无 pid 记录 / 记录已死 / 刚关停成功 / pid 文件损坏）统一扫，
+  「不动它」类出口（端口上是别人的服务）不扫；`--orphans-only` 绝不关停
+  活服务（它是机器级多会话共享的单例）；
   pid 文件缺 port 或损坏 → 拒杀（宁可放过）；服务本体已死时按
-  「ppid==1 + playwright 特征」回收孤儿子进程（活项目实例有活父链，绝不误伤）；
+  「父链已断 + playwright 特征」回收孤儿子进程（POSIX：已被 init 收养 ppid==1；
+  Windows：父 pid 不在存活进程表），活项目实例有活父链，绝不误伤；
   本机 HTTP 探测绕过代理环境变量（ProxyHandler({})）；
   进程存活探测统一走 `utils.is_pid_alive`（Windows 的 os.kill(pid,0)
   实为 CTRL_C_EVENT，禁止直接用）；

@@ -170,6 +170,8 @@ Chromium 单实例常驻数百 MB 内存；低配机器余量不足时强行启�
 拉起服务与 server 建会话两侧都会预检，不通过即拒绝启动并说明原因：
 
 - **内存**：宿主与 cgroup v2 限额可用量的较小者 < `BROWSER_AGENT_MIN_FREE_MB`（默认 768）→ 拒绝
+  （可用内存按平台原生读取：Linux `/proc/meminfo`、macOS `vm_stat`、Windows
+  `GlobalMemoryStatusEx`，不依赖额外安装）
 - **负载**：配置 `BROWSER_AGENT_MAX_LOAD`（1min loadavg 上限）时才检查，默认不查
 - attach 模式不拉浏览器，跳过预检
 
@@ -262,7 +264,8 @@ browser-agent-client start --url=http://your-app.com --port=7788
 browser-agent-client attach --discover
 browser-agent-client attach "$HOME/Library/Application Support/Google/Chrome"
 
-# 无头模式（默认有头）
+# 无头模式（默认有头；Linux 无显示环境——SSH / CI / 容器——下 managed 模式自动改无头，
+# 不必额外传参；需要有头请配 Xvfb 并设 DISPLAY）
 browser-agent-server --headless --port=7788
 
 # 未 pip install 时（仓库内直跑，两条等价）
@@ -272,15 +275,17 @@ python -m browser_agent.client start --port=7788
 
 ## 配置文件 `browser_agent.yaml`
 
-从 `config.example.yaml` 复制到仓库根改名 `browser_agent.yaml`，或用环境变量
-`BROWSER_AGENT_CONFIG` 指定任意路径；命令行参数优先级最高。
+从 `config.example.yaml` 复制一份改名 `browser_agent.yaml`，放在用户数据目录
+`~/.browser-agent/`（安装后的全局位置：在任何目录启动服务都读得到，升级不丢）；
+源码直跑时放仓库根也可以；或用环境变量 `BROWSER_AGENT_CONFIG` 指定任意路径。
+查找顺序：环境变量 → 仓库根 → 用户数据目录；命令行参数优先级最高。
 
 ```yaml
 browser:
   mode: managed          # managed | attach
   attach_dir: ""         # attach：浏览器用户数据目录（留空按偏好/环境变量/唯一浏览器解析）
   cdp_endpoint: ""       # attach：显式 CDP 端点（高级用法）
-  headless: false
+  headless: false       # Linux 无显示环境下 managed 模式自动改 true
   base_url: "http://localhost:3000"
   slow_mo: 0
   ignore_https_errors: true
@@ -355,8 +360,8 @@ curl -s -X POST http://127.0.0.1:7788/run \
   `POST /shutdown {"instance_id": "..."}` 提交；不匹配返回 409（防止误停已被替换的
   新实例）。业务端点恒返 200（成败看 `ok`），协议级拒绝（403/415/409）除外。
 
-**CLI 退出码**（agent 脚本可分支，不必解析输出文本）：`0` 成功；`1` 硬失败；
-`2` 需要用户动作——服务已在但浏览器未连上（attach 等授权弹窗、目标浏览器未开/未开
+**CLI 退出码**（agent 脚本可分支，不必解析输出文本；stdout / stderr 均为 UTF-8，失败原因
+见 stderr）：`0` 成功；`1` 硬失败（原因已打到输出里）；`2` 需要用户动作——服务已在但浏览器未连上（attach 等授权弹窗、目标浏览器未开/未开
 调试开关），处理完重试即可。
 
 ---
@@ -502,8 +507,10 @@ browser-agent-cleanup        # pip 安装后；仓库内直跑 python -m browser
 
 它做三重身份核对（pid 文件 → HTTP /status 身份 → 进程命令行），防 PID 复用误杀无辜
 进程；顺序是优雅关停（带 instance_id 的 /shutdown）→ 等待退出 → 进程树 SIGTERM →
-SIGKILL 兜底。**绝不按进程名全局查杀**——那会命中机器上其他项目的 Playwright、
-杀掉其他 agent 会话正在共享的本服务，attach 模式下误断连接还要用户重新授权。
+SIGKILL 兜底（Windows 为 `taskkill /T` → `/F`）。服务本体已被硬杀、只剩 pid 文件时，
+顺带回收其遗留的 Playwright 孤儿进程。**绝不按进程名全局查杀**——那会命中机器上
+其他项目的 Playwright、杀掉其他 agent 会话正在共享的本服务，attach 模式下误断连接
+还要用户重新授权。
 
 接入建议（多任务共享服务是常态，默认**不要**在会话结束时清理）：
 

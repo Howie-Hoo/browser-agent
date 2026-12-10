@@ -4,6 +4,10 @@
 
 [中文](README.md)
 
+[![CI](https://github.com/Howie-Hoo/browser-agent/actions/workflows/ci.yml/badge.svg)](https://github.com/Howie-Hoo/browser-agent/actions/workflows/ci.yml)
+
+One codebase for Windows / macOS / Linux — CI runs the unit tests and E2E suites on all three.
+
 ## Why
 
 - **Works without vision or computer-use.** The perception layer turns pages into structured text (accessibility tree, page summaries, form analysis) — no screenshot vision, no proprietary computer-use capability. Any model that can make an HTTP request or run a shell command gets full control of a real browser.
@@ -53,7 +57,7 @@ pip install git+https://github.com/Howie-Hoo/browser-agent   # or clone the repo
 playwright install chromium
 
 # start the service (client-managed, recommended)
-browser-agent-client start --url=http://localhost:3000 --port=7788
+browser-agent-client start --url=http://localhost:3000 --port=7788   # headed by default; headless automatically on Linux without a display
 ```
 
 **Python API:**
@@ -108,9 +112,9 @@ browser-agent-client find-url --since 7d --sort visits # most-visited sites this
 | Site experience | Per-domain operating knowledge (platform traits / proven patterns / known pitfalls, date-stamped); navigations hint at existing entries; `read_site` / `write_site` close the loop in-band; reused across sessions |
 | Local browser search | `find-url` / `search_local`: search local browser **bookmarks + history** (intranet systems, pages you visited before); multi-browser multi-profile, time windows / visit-count sorting; purely local and read-only |
 | User data out of the package | Profiles / site experience / state / downloads all live in `~/.browser-agent` — pip upgrades never wipe them; legacy in-package data migrates automatically on first run (copy-only, never overwrites) |
-| Resource preflight | Memory check (min of host and cgroup v2) before launch; refuses below `BROWSER_AGENT_MIN_FREE_MB` to protect low-spec machines (skipped in attach mode) |
+| Resource preflight | Memory check (min of host and cgroup v2) before launch; refuses below `BROWSER_AGENT_MIN_FREE_MB` to protect low-spec machines (skipped in attach mode); available memory is read natively per platform — Linux `/proc/meminfo`, macOS `vm_stat`, Windows `GlobalMemoryStatusEx`, no extra dependencies |
 | AI-friendly details | Always HTTP 200 with an `ok` field, automatic failure screenshots + possible_cause, page summary + site-experience hints attached to navigations, clip screenshots to save tokens, stealth fingerprint evasion |
-| Process cleanup | `browser-agent-cleanup` precisely reclaims **this service's own process tree** (triple identity check: pid file → HTTP identity → cmdline; graceful shutdown → SIGTERM → SIGKILL), cross-platform, never pattern-kills processes by name |
+| Process cleanup | `browser-agent-cleanup` precisely reclaims **this service's own process tree** (triple identity check: pid file → HTTP identity → cmdline; graceful shutdown → tree termination → force-kill, `taskkill /T` on Windows) and reaps orphaned Playwright processes left by a hard-killed server; the same identity check on every platform, never pattern-kills processes by name |
 | HTTP source guard | Beyond binding 127.0.0.1: loopback Host allowlist, reject any request carrying a browser Origin, and require application/json for bodies — no web page can cross-site drive the local service (CSRF / DNS-rebinding defense) |
 | Full lifecycle logging | `~/.browser-agent/logs/server.log` (2MB×7 rotating): startup / browser connection / sessions / command batches / idle recycling / shutdown / guard rejections |
 
@@ -148,7 +152,7 @@ However you installed, `browser-agent-client status` confirms the service is in 
 
 ## Configuration
 
-Copy `config.example.yaml` to `browser_agent.yaml` at the repo root (or set `BROWSER_AGENT_CONFIG`). CLI flags take precedence.
+Copy `config.example.yaml` to `browser_agent.yaml` in `~/.browser-agent/` (the global location once installed: read no matter which directory the service starts from; the repo root also works when running from source), or point `BROWSER_AGENT_CONFIG` at any path. CLI flags take precedence.
 
 | Env var | Default | Meaning |
 | --- | --- | --- |
@@ -157,7 +161,7 @@ Copy `config.example.yaml` to `browser_agent.yaml` at the repo root (or set `BRO
 | `BROWSER_AGENT_QUEUE_TIMEOUT` | 600 | Max seconds a command batch waits in queue (0 = unlimited) |
 | `BROWSER_AGENT_IDLE_SHUTDOWN_SEC` | 900 | Reclaim after all sessions idle this long (0 = disable, effective immediately): managed closes the browser; attach closes own tabs but **keeps the connection** (reconnecting needs user re-authorization) |
 | `BROWSER_AGENT_TAB_IDLE_SEC` | 1800 | Close self-created tabs idle this long (0 = disable); adopted tabs, each session's active tab, and pages of sessions with an in-flight batch are never reclaimed; swept event-driven after each batch (throttled) with a heartbeat backstop |
-| `BROWSER_AGENT_REPORT_DIR` | repo temp/ | Output directory for reports / screenshots |
+| `BROWSER_AGENT_REPORT_DIR` | repo temp/ (cwd temp/ once installed) | Output directory for reports / screenshots / clip screenshots (always returned as absolute paths) |
 | `BROWSER_AGENT_CONFIG` | — | Override config file path |
 | `BROWSER_AGENT_HOME` | `~/.browser-agent` | User-data root (profiles / site experience / state / downloads) |
 | `BROWSER_AGENT_MODE` | managed | Set to `attach` to force attach mode |
