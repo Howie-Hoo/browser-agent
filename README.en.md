@@ -56,9 +56,12 @@ Precise primitives (last resort): click / fill / eval_js / screenshot (always av
 pip install git+https://github.com/Howie-Hoo/browser-agent   # or clone the repo, then: pip install .
 playwright install chromium
 
-# start the service (client-managed, recommended)
+# start the service (client-managed, recommended) — success means the browser is really usable
 browser-agent-client start --url=http://localhost:3000 --port=7788   # headed by default; headless automatically on Linux without a display
 ```
+
+Port, base URL and mode can all live in the config file alone (`~/.browser-agent/browser_agent.yaml`,
+see [Configuration](#configuration)): anything not passed explicitly is resolved from it.
 
 **Python API:**
 
@@ -78,7 +81,7 @@ with BrowserAgentClient(base_url="http://localhost:3000") as client:
     print(report["summary"])
 ```
 
-**CLI:** `status | start | run <json> | check <type> | reset | stop-session | sites [domain] | find-url [keywords…] | attach <dir|--discover|--probe folder|--forget> | shutdown`
+**CLI:** `status | start | run <json> | check <type> | reset | stop-session | sites [domain] | find-url [keywords…] | attach <dir|--discover|--probe folder|--forget> | shutdown`; plus `browser-agent-cleanup [--port PORT] [--orphans-only]` (precise cleanup of the instances and process trees this service has on record — never a pattern kill by name)
 
 Full command reference (47+ commands / 20 HTTP endpoints): [docs/command-reference.md](docs/command-reference.md). More install options (plugin channel, one line to your AI) under [Install](#install).
 
@@ -112,11 +115,15 @@ browser-agent-client find-url --since 7d --sort visits # most-visited sites this
 | Site experience | Per-domain operating knowledge (platform traits / proven patterns / known pitfalls, date-stamped); navigations hint at existing entries; `read_site` / `write_site` close the loop in-band; reused across sessions |
 | Local browser search | `find-url` / `search_local`: search local browser **bookmarks + history** (intranet systems, pages you visited before); multi-browser multi-profile, time windows / visit-count sorting; purely local and read-only |
 | User data out of the package | Profiles / site experience / state / downloads all live in `~/.browser-agent` — pip upgrades never wipe them; legacy in-package data migrates automatically on first run (copy-only, never overwrites) |
+| One config, strictly checked | client and server share a single resolver: explicit values > environment variables > config file > the last choice `attach` remembered > defaults. Keys and types are validated strictly — a typo'd key, wrong type or out-of-range value fails at startup with the offending item named instead of silently falling back to defaults. Port / base URL / mode set in the config file take effect even when started through the client |
+| Ready means ready | `start` succeeds only once the browser is really usable, in both modes: a managed Chromium that fails to launch no longer reports success, and the reason is reported immediately (also exposed as `browser_error` in `/status`); when the server process exits right away (port taken, invalid config) the client reports the exit code and the tail of the server log at once instead of waiting out the start window |
+| Chromium sandbox | On by default in managed mode (previously always `--no-sandbox`, undocumented); switched off automatically when running as root, degraded with a record in `/status` (`sandbox`) when the environment cannot support it |
 | Resource preflight | Memory check (min of host and cgroup v2) before launch; refuses below `BROWSER_AGENT_MIN_FREE_MB` to protect low-spec machines (skipped in attach mode); available memory is read natively per platform — Linux `/proc/meminfo`, macOS `vm_stat`, Windows `GlobalMemoryStatusEx`, no extra dependencies |
-| AI-friendly details | Always HTTP 200 with an `ok` field, automatic failure screenshots + possible_cause, page summary + site-experience hints attached to navigations, clip screenshots to save tokens, stealth fingerprint evasion |
-| Process cleanup | `browser-agent-cleanup` precisely reclaims **this service's own process tree** (triple identity check: pid file → HTTP identity → cmdline; graceful shutdown → tree termination → force-kill, `taskkill /T` on Windows) and reaps orphaned Playwright processes left by a hard-killed server; the same identity check on every platform, never pattern-kills processes by name |
-| HTTP source guard | Beyond binding 127.0.0.1: loopback Host allowlist, reject any request carrying a browser Origin, and require application/json for bodies — no web page can cross-site drive the local service (CSRF / DNS-rebinding defense) |
-| Full lifecycle logging | `~/.browser-agent/logs/server.log` (2MB×7 rotating): startup / browser connection / sessions / command batches / idle recycling / shutdown / guard rejections |
+| AI-friendly details | Always HTTP 200 with an `ok` field (protocol-level rejections 400/403/415/409 aside), automatic failure screenshots + possible_cause, page summary + site-experience hints attached to navigations, clip screenshots to save tokens, stealth fingerprint evasion, CLI exit codes 0/1/2 (1 = hard failure or a command-line usage error, 2 = user action needed or invalid config), UTF-8 on both stdout and stderr |
+| Request validation at the entry point | Beyond binding 127.0.0.1: loopback Host allowlist, reject any request carrying a browser Origin, require application/json for bodies, and validate body fields per route (unknown field / wrong type / missing required → 400 naming the field) — no web page can cross-site drive the local service (CSRF / DNS-rebinding defense), and a malformed body never reaches the business logic |
+| Safe download paths | Filenames suggested by pages are untrusted: sanitised and saved inside `~/.browser-agent/downloads/`, never overwriting an existing file, and the path can never escape that directory |
+| Instance records and process cleanup | Every service instance records its pid, port, instance id and the identity of the browser tree it launched (driver pid / browser pid / the user-data-dir unique to that launch) in `~/.browser-agent/run/<PORT>.json` — one file per instance, so several instances on one machine never overwrite each other; a busy port is refused outright. **Whoever launches it, cleans it up**: the tree is registered as soon as it launches and reaped by that record whenever a close fails, the service exits, or a new instance starts on the same port; closing the browser is time-bounded, so a hung driver can no longer wedge the service in maintenance mode. `browser-agent-cleanup [--port PORT]` trusts only these records: triple identity check (instance record → HTTP identity → cmdline), then graceful shutdown → tree termination → force-kill (`taskkill /T` on Windows). Only the instance you name is stopped; leftovers of dead instances are always reaped; `--orphans-only` never shuts down a live service. Another project's leftover Playwright is never touched — no pattern kills by name |
+| Full lifecycle logging | `~/.browser-agent/logs/server-<PORT>.log` (one per instance, 2MB×7 rotating): startup / browser connection / sessions / command batches / idle recycling / shutdown / guard rejections |
 
 Profile format and the two-step integration are documented in [SKILL.md](SKILL.md) (in Chinese).
 
@@ -152,8 +159,12 @@ However you installed, `browser-agent-client status` confirms the service is in 
 
 ## Configuration
 
-Copy `config.example.yaml` to `browser_agent.yaml` in `~/.browser-agent/` (the global location once installed: read no matter which directory the service starts from; the repo root also works when running from source), or point `BROWSER_AGENT_CONFIG` at any path. CLI flags take precedence; when the service is
-started through the client, `base_url` / `slow_mo` come from the config file unless passed explicitly.
+Copy `config.example.yaml` to `browser_agent.yaml` in `~/.browser-agent/` (the global location once installed: read no matter which directory the service starts from; the repo root also works when running from source), or point `BROWSER_AGENT_CONFIG` at any path.
+
+- **Precedence** (high → low): values passed explicitly on the CLI / Python API > environment variables (`BROWSER_AGENT_MODE` / `BROWSER_AGENT_ATTACH_DIR` / `BROWSER_AGENT_CDP_ENDPOINT`) > config file > the last choice `attach` remembered > defaults. The client forwards only the values you passed explicitly; everything else is resolved by these rules — port, base URL and mode can all live in the config file.
+- **Example = defaults**: every value in `config.example.yaml` is the code default (a guard test keeps the two in sync) — copying it verbatim changes nothing.
+- **Strict validation**: only the keys listed in `config.example.yaml` are accepted; `base_url` must be an absolute URL with a scheme; a mistyped key, wrong type or out-of-range value makes the server and the client exit with code 2 at startup, naming the offending item instead of silently falling back to defaults.
+- **Runtime knobs are environment variables only** (table below): queue and idle timeouts, log level, report directory and resource thresholds change per deployment and do not belong in the config file.
 
 | Env var | Default | Meaning |
 | --- | --- | --- |
@@ -165,8 +176,9 @@ started through the client, `base_url` / `slow_mo` come from the config file unl
 | `BROWSER_AGENT_REPORT_DIR` | repo temp/ (cwd temp/ once installed) | Output directory for reports / screenshots / clip screenshots (always returned as absolute paths) |
 | `BROWSER_AGENT_CONFIG` | — | Override config file path |
 | `BROWSER_AGENT_HOME` | `~/.browser-agent` | User-data root (profiles / site experience / state / downloads) |
-| `BROWSER_AGENT_MODE` | managed | Set to `attach` to force attach mode |
-| `BROWSER_AGENT_ATTACH_DIR` | — | attach: browser user-data directory (overrides attach.env preference) |
+| `BROWSER_AGENT_MODE` | — | `attach` / `managed`; when unset, an attach target (configured, or remembered by the last `attach`) means attach |
+| `BROWSER_AGENT_CONNECT_TIMEOUT_MS` | 120000 | Timeout (ms) for the attach-mode CDP connection — long enough for the user to click "Allow" in the browser |
+| `BROWSER_AGENT_ATTACH_DIR` | — | attach: browser user-data directory (takes precedence over `attach_dir` in the config file and the attach.env preference) |
 | `BROWSER_AGENT_CDP_ENDPOINT` | — | attach: explicit CDP endpoint (advanced) |
 
 ## Upgrading & data migration

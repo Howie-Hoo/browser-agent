@@ -172,11 +172,13 @@ CLI 等价：`browser-agent-client find-url [关键词…] [--only …] [--brows
 
 ## HTTP API
 
-**调用约束（来源校验）**：带 body 的请求必须 `Content-Type: application/json`（否则
-415）；带浏览器 `Origin` 头一律 403（浏览器页面不是本服务的客户端——防任意网页
-跨站驱动本机服务）；`Host` 必须为回环主机名（防 DNS rebinding）；请求体顶层必须是
-JSON 对象（数组 / 字符串 / `null` / 非法 JSON → 400）。业务端点恒返 200
-（成败看 `ok` 字段），协议级拒绝（400/403/415/409）用真实状态码。curl 示例：
+**调用约束**：带 body 的请求必须 `Content-Type: application/json`（否则 415）；带浏览器
+`Origin` 头一律 403（浏览器页面不是本服务的客户端——防任意网页跨站驱动本机服务）；
+`Host` 必须为回环主机名（防 DNS rebinding）；请求体**按端点校验字段**：顶层必须是
+JSON 对象，不认识的字段、类型不对、缺必填字段一律 400，报错写明是哪个字段、应为
+哪种类型并列出可用字段（`rejected` 为 `json-not-object` / `json-invalid` /
+`unknown-field` / `bad-field` / `missing-field`）。业务端点恒返 200（成败看 `ok`
+字段），协议级拒绝（400/403/415/409）用真实状态码。curl 示例：
 
 ```bash
 curl -s http://127.0.0.1:7788/status
@@ -186,24 +188,29 @@ curl -s -X POST http://127.0.0.1:7788/run -H "Content-Type: application/json" \
 
 ```text
 GET  /status          健康检查（含 browser_mode / site_patterns（域名+别名）/
-                      browser_starting / log_file / user_data_dir / instance_id / pid /
-                      started_at / revision / maintenance / tab_idle_sec）
-POST /session/start   启动/重配会话（context: "isolated" | "user"）
+                      browser_starting / browser_error / sandbox / config_file /
+                      log_file / user_data_dir / instance_id / pid / started_at /
+                      revision / maintenance / tab_idle_sec）
+POST /session/start   启动/重配会话（context: "isolated" | "user"；可带实例级配置
+                      base_url / headless / slow_mo / viewport_w / viewport_h——只作用于它
+                      触发的浏览器冷启动，不改服务级配置；浏览器已在运行则不生效、
+                      以 ignored + warning 列出没被采用的键）
 POST /session/reset   重置页面
 POST /session/refresh 清除当前会话 cookies + storage（共享用户上下文中拒绝执行）
 POST /session/stop    关闭单个会话（managed 最后一个会话关闭时关浏览器；attach 只断开连接）
-POST /run             执行命令批次
-POST /check           预设检验套件
+POST /run             执行命令批次 {commands: [{action, ...}], compact?, report?}
+POST /check           预设检验套件 {type: full|panels|dom|perf|a11y|interact|all}
 GET  /sites           站点经验列表
 GET  /site            读取站点经验（?domain= / ?url= / 用户原话，支持自由文本匹配）
 POST /site            追加站点经验 {domain, aliases?, platform?, patterns?, pitfalls?}
 GET  /attach/discover 列出可附着的本机浏览器（含远程调试 TCP 探测状态、应用数据根目录
                       文件夹名、Agent 下一步清单 next_steps）
-POST /attach/select   保存附着偏好 {attach_dir | cdp_endpoint | forget}（重启服务后生效）
-POST /macro/save      保存宏
-POST /macro/run       运行宏
+POST /attach/select   保存附着偏好 {attach_dir | cdp_endpoint | forget}（重启服务后生效；
+                      message 如实说明重启后会不会按它连接——显式配置优先于偏好）
+POST /macro/save      保存宏 {name, commands}
+POST /macro/run       运行宏 {name}
 GET  /macro/list      列出宏
-GET  /auth/profiles   列出所有 profile 元数据（不含 token 内容）
+GET  /auth/profiles   列出所有 profile 元数据（不含 token 内容；纯文件读，不拉浏览器）
 POST /auth/ensure     确保已登录：{profile, login_commands, into} — 失效则执行登录命令并落盘
 GET  /stream          SSE 实时推送
 POST /shutdown        维护端点，实例门控：body 须带当前 instance_id（先 GET /status 取得）；
@@ -211,16 +218,26 @@ POST /shutdown        维护端点，实例门控：body 须带当前 instance_i
                       /run /session/start|reset|refresh|stop /check /auth/ensure
                       /auth/profiles /macro/run 拒绝新请求（ok=false + maintenance=true）；
                       /status /sites /macro/list /attach/* /shutdown 仍可用（排水中
-                      同 instance_id 的关停重试得到 ok:true「正在关停」，过期 id 恒 409）
+                      同 instance_id 的关停重试得到 ok:true「正在关停」，过期 id 恒 409）。
+                      driver 挂死时也不会卡死：关浏览器限时，超时按记录在案的进程树
+                      回收残留后照常退出
 ```
 
 `/status` 的服务实例字段：`instance_id`（进程内 UUID）+ `pid` + `started_at` 用于确认
 连的是同一个实例；`revision` 是核心源码指纹——升级代码后旧服务仍在跑可被识别
 （升级需重启服务生效）；`browser_starting: true` 表示浏览器连接中（attach 时≈等待
-用户在浏览器点「允许」）；`log_file` 是全生命周期日志路径（排障先看）。
+用户在浏览器点「允许」）；`browser_error` 是最近一次浏览器启动失败的原因（`null` =
+没有失败在身）；`sandbox` 是 Chromium 沙箱状态（`on` / `off` / `degraded`，attach
+模式为 `null`）；`log_file` 是全生命周期日志路径（排障先看）。`base_url` / `headless`
+报的是**当前生效**的值：浏览器在跑就是它启动时采用的那一套（请求带入的实例级配置只
+作用于那一次冷启动），否则是服务级配置。
 
-**CLI 退出码**：`0` 成功；`1` 硬失败；`2` 需要用户动作（attach 等待授权弹窗、目标
-浏览器未开/未开调试开关）——处理完重试即可，agent 脚本可据此分支。
+**CLI 退出码**：`0` 成功（浏览器真正可用）；`1` 硬失败（服务起不来——含端口被占 /
+资源预检未通过 / 浏览器启动失败）或命令行用法有误（不认识的参数 / 子命令、整数位不是
+整数，指明是哪一个）；`2` 需要用户动作（attach 等待授权弹窗、目标浏览器未开/未开调试
+开关）或配置有误（配置文件 / 环境变量 / 命令行参数的**取值**有错，指明哪一项）——
+处理完重试即可，agent 脚本可据此分支。服务进程启动即退出时，client 立刻带出退出码与
+服务日志末尾，不空等启动窗口。
 
 CLI 补充：
 
@@ -228,4 +245,34 @@ CLI 补充：
 browser-agent-client find-url [关键词…] [--only bookmarks|history] [--browser <名>]
                                [--limit N] [--since 1d|7h|YYYY-MM-DD] [--sort recent|visits]
 browser-agent-client attach --probe <应用数据根目录下的文件夹>   # 清单外浏览器受控探测
+browser-agent-cleanup [--port 端口] [--orphans-only]
+                       # 目标实例 = --port 指定的那台（没给则是配置端口上的那台，默认 7788）
+                       # 已死实例的残留一律回收；--orphans-only 绝不关停任何活服务
+                       # 清理结果恒退出 0；只有命令行本身写错才退出 2，且不执行任何清理
 ```
+
+两个 CLI 都支持 `-h` / `--help`。
+
+参数解析是严格的：不认识的参数 / 子命令直接退出码 1 并指出是哪一个（不会被悄悄忽略）；
+取值型参数两种写法都认（`--port 8000` / `--port=8000`）。没显式给的参数按配置文件解析，
+client 只把显式给出的参数下发给服务端；`--headless` 只管无头，不碰 `slow_mo`。
+`sites` / `find-url` / `attach` 的位置参数是自由文本，哪怕长得像 http 地址也不会被当成
+`--url`。
+
+## 进程清理与实例记录
+
+- **实例记录**：每个服务实例在 `~/.browser-agent/run/<端口>.json` 记下 pid、端口、
+  实例 id，以及它拉起的浏览器树身份（driver pid + 进程启动时间 / 浏览器 pid / 本次
+  启动独有的 user-data-dir）。同机多实例各写各的文件，互不覆盖。端口是实例的身份：
+  服务启动第一步就是真的绑定并监听端口，拿不到就在产生任何副作用之前退出；HTTP 先
+  开始应答，浏览器在后台拉起。
+- **服务自己收尾**：浏览器一拉起（含半途失败）就登记进程树；关闭没关干净、服务退出、
+  同端口的新实例启动时，都按登记回收残留；确认没有残留才删实例记录。关浏览器限时
+  （8 秒），driver 挂死也不会把服务卡在维护态。
+- **登记先过形状校验再采信**：浏览器按 `--user-data-dir=` 的取值整串相等核对，目录必须像
+  Playwright 的一次性 profile；driver 按 pid + 启动时间 + 命令行特征核对——被手改的记录、
+  被别的进程复用的 pid 都认不出来，也就不会误杀。
+- **清理工具**只认这些记录：在运行的实例只动明确指定的那一台（别的会话可能在用其他
+  端口上的实例），已死实例的残留一律回收；对目标实例做身份三重核对（实例记录 →
+  HTTP /status 的 pid 与实例 id → 进程命令行）后再优雅关停 → 进程树终止 → 强杀。
+  没有记录就不回收（宁可放过），绝不按进程名全局查杀。

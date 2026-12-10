@@ -56,9 +56,12 @@ browser-agent 服务（aiohttp 常驻：资源预检 / 会话级并行调度 / �
 pip install git+https://github.com/Howie-Hoo/browser-agent   # 或克隆仓库后 pip install .
 playwright install chromium
 
-# 启动服务（客户端自动管理，推荐）
+# 启动服务（客户端自动管理，推荐）——返回成功 = 浏览器真正可用
 browser-agent-client start --url=http://localhost:3000 --port=7788   # 默认有头；Linux 无显示环境自动无头
 ```
+
+端口、地址、模式都可以只写在配置里（`~/.browser-agent/browser_agent.yaml`，见[配置](#配置)）：
+没显式传的参数一律按配置解析。
 
 **Python API：**
 
@@ -78,7 +81,8 @@ with BrowserAgentClient(base_url="http://localhost:3000") as client:
     print(report["summary"])
 ```
 
-**CLI：** `status | start | run <json> | check <type> | reset | stop-session | sites [域名] | find-url [关键词…] | attach <目录|--discover|--probe 文件夹|--forget> | shutdown`
+**CLI：** `status | start | run <json> | check <type> | reset | stop-session | sites [域名] | find-url [关键词…] | attach <目录|--discover|--probe 文件夹|--forget> | shutdown`；
+另有 `browser-agent-cleanup [--port 端口] [--orphans-only]`（精确清理本服务登记在案的实例与进程树，绝不按进程名全局查杀）
 
 命令全表（47+ 命令 / 20 个 HTTP 端点）见 [docs/command-reference.md](docs/command-reference.md)；更多安装方式（插件通道 / 一句话让 AI 代装）见[安装与接入](#安装与接入)。
 
@@ -111,11 +115,15 @@ browser-agent-client find-url --since 7d --sort visits   # 最近一周高频访
 | 站点经验积累 | 按域名存储操作经验（平台特征 / 有效模式 / 已知陷阱，带日期）；navigate 自动提示已有经验；`read_site` / `write_site` 命令内闭环；跨会话复用 |
 | 本地浏览器资源检索 | `find-url` / `search_local`：从本机浏览器**书签+历史**检索 URL（公网搜不到的内部系统、之前看过的页面）；多浏览器多 profile、时间窗/频度排序；纯本地只读 |
 | 用户数据外置 | profiles / 站点经验 / 状态 / 下载全在 `~/.browser-agent/`，pip 升级重装不丢；旧数据首次运行自动迁移（只复制不覆盖） |
+| 配置同源且严格 | client 与 server 共用同一份配置解析：优先级为显式给出 > 环境变量 > 配置文件 > 上次 attach 记住的选择 > 默认值；键名与类型严格校验，写错了启动即报错并指出哪一项（不悄悄退回默认值）；配置里的端口 / 地址 / 模式经 client 启动照样生效 |
+| 启动即就绪 | `start` 在两种模式下都以「浏览器真正可用」为成功标准：managed 下 Chromium 起不来不再假成功，原因即时带出（也在 `/status` 的 `browser_error` 里）；服务进程启动即退出（端口被占、配置有误）时立刻带出退出码与服务日志末尾，不空等启动窗口 |
+| Chromium 沙箱 | managed 模式默认开启（此前恒为 `--no-sandbox` 且未写进文档）；以 root 运行时自动关闭，环境不支持时降级并记入 `/status` 的 `sandbox` |
 | 资源预检 fail-fast | 启动前查内存（宿主与 cgroup v2 取较小者），低于 `BROWSER_AGENT_MIN_FREE_MB` 拒绝拉起，防低配机器被 Chromium 压垮（attach 模式跳过）；可用内存按平台原生读取——Linux `/proc/meminfo`、macOS `vm_stat`、Windows `GlobalMemoryStatusEx`，不依赖额外安装 |
-| AI 友好细节 | 恒返 200 + `ok` 字段（协议级拒绝 403/415/409 除外）、失败自动截图 + possible_cause、导航自动附页面摘要 + 站点经验提示、裁剪/JPEG 截图省 token、stealth 防指纹、CLI 退出码 0/1/2（2=需用户动作） |
-| HTTP 来源校验 | 绑 127.0.0.1 之外再加三道门：回环 Host 白名单、拒绝带浏览器 Origin 的请求、带 body 必须 application/json——任意网页无法跨站驱动本机服务（防 CSRF / DNS rebinding） |
-| 全生命周期日志 | `~/.browser-agent/logs/server.log`（2MB×7 滚动）：启动 / 浏览器连接 / 会话 / 命令批 / 空闲回收 / 关停 / 来源拦截全链路；`/status` 的 `log_file` 带路径 |
-| 进程清理 | `browser-agent-cleanup` 幂等清理**本服务自拉的进程树**（三重身份核对：pid 文件 → HTTP 身份 → 命令行；优雅关停 → 进程树终止 → 强杀兜底，Windows 为 `taskkill /T`），服务本体被硬杀后顺带回收 Playwright 孤儿进程；跨平台同一套核对，绝不按进程名全局查杀 |
+| AI 友好细节 | 恒返 200 + `ok` 字段（协议级拒绝 400/403/415/409 除外）、失败自动截图 + possible_cause、导航自动附页面摘要 + 站点经验提示、裁剪/JPEG 截图省 token、stealth 防指纹、CLI 退出码 0/1/2（1=硬失败或命令行用法有误，2=需用户动作或配置有误）、stdout / stderr 统一 UTF-8 |
+| HTTP 入口校验 | 绑 127.0.0.1 之外再加四道门：回环 Host 白名单、拒绝带浏览器 Origin 的请求、带 body 必须 application/json、请求体按端点校验字段（未知字段 / 类型不对 / 缺必填 → 400 并指明字段）——任意网页无法跨站驱动本机服务（防 CSRF / DNS rebinding），坏请求体到不了业务层 |
+| 下载落点安全 | 页面给的文件名不可信：清洗后落在 `~/.browser-agent/downloads/` 内，同名不覆盖，路径不可能越出该目录 |
+| 全生命周期日志 | `~/.browser-agent/logs/server-<端口>.log`（每个实例一份，2MB×7 滚动）：启动 / 浏览器连接 / 会话 / 命令批 / 空闲回收 / 关停 / 来源拦截全链路；`/status` 的 `log_file` 带路径 |
+| 实例记录与进程清理 | 每个服务实例在 `~/.browser-agent/run/<端口>.json` 记下 pid、端口、实例 id 与它拉起的浏览器树身份（driver pid / 浏览器 pid / 本次启动独有的 user-data-dir）——同机多实例各写各的，互不覆盖；端口被占就不启动。**谁拉起谁清理**：浏览器一拉起就登记，关闭没关干净、服务退出、同端口新实例启动时都按登记回收残留；关浏览器限时，driver 挂死也不会把服务卡在维护态。`browser-agent-cleanup [--port 端口]` 只认这些记录：身份三重核对（实例记录 → HTTP 身份 → 命令行）后优雅关停 → 进程树终止 → 强杀兜底（Windows 为 `taskkill /T`）；在运行的实例只动明确指定的那一台，已死实例的残留一律回收，`--orphans-only` 绝不关停活服务。别的项目残留的 Playwright 再像也不碰——绝不按进程名全局查杀 |
 
 profile 接入两步法与格式定义见 [SKILL.md](SKILL.md)「认证会话管理」。
 
@@ -151,8 +159,12 @@ pip install git+https://github.com/Howie-Hoo/browser-agent && playwright install
 
 ## 配置
 
-从 `config.example.yaml` 复制一份改名 `browser_agent.yaml`，放到 `~/.browser-agent/`（安装后的全局位置：在任何目录启动服务都读得到；源码直跑也可放仓库根），或用 `BROWSER_AGENT_CONFIG` 指定路径。命令行参数优先级最高；经 client 启动时，没显式
-传的 `--url` / `--slow-mo` 以配置文件为准。
+从 `config.example.yaml` 复制一份改名 `browser_agent.yaml`，放到 `~/.browser-agent/`（安装后的全局位置：在任何目录启动服务都读得到；源码直跑也可放仓库根），或用 `BROWSER_AGENT_CONFIG` 指定路径。
+
+- **优先级**（高 → 低）：命令行 / Python API 显式给出的值 > 环境变量（`BROWSER_AGENT_MODE` / `BROWSER_AGENT_ATTACH_DIR` / `BROWSER_AGENT_CDP_ENDPOINT`）> 配置文件 > 上次 `attach` 记住的选择 > 默认值。client 只把显式给出的参数下发给服务端，没给的按这套规则解析——端口、地址、模式都可以只写在配置里。
+- **严格校验**：只认 `config.example.yaml` 里那些键；键名写错、类型不对、取值越界，server 与 client 启动即退出码 2 并指出哪一项，不会悄悄退回默认值。`base_url` 必须是带协议头的完整地址。
+- **示例即默认值**：`config.example.yaml` 里每一项的取值就是代码默认值（有守卫测试保证两者一致）——照抄它与不配完全一样。
+- **运行时旋钮只走环境变量**（下表）：排队与空闲超时、日志级别、报告目录、资源阈值随部署环境变，不进配置文件。
 
 | 环境变量 | 默认 | 说明 |
 | --- | --- | --- |
@@ -162,12 +174,13 @@ pip install git+https://github.com/Howie-Hoo/browser-agent && playwright install
 | `BROWSER_AGENT_IDLE_SHUTDOWN_SEC` | 900 | 全会话空闲多久回收（秒，0 = 禁用，改动即时生效）：managed 关浏览器；attach 只关自建标签页、**连接保持**（断连需用户重新授权） |
 | `BROWSER_AGENT_TAB_IDLE_SEC` | 1800 | 自建标签页空闲多久自动关闭（秒，0 = 禁用）；收养页、各会话 active 页、在途批会话名下的页除外；批完成后事件驱动扫描 + 心跳兜底 |
 | `BROWSER_AGENT_REPORT_DIR` | 仓库 temp/（安装后为当前目录 temp/） | 执行报告 / 截图 / 元素截图的输出目录（一律返回绝对路径） |
-| `BROWSER_AGENT_LOG_LEVEL` | INFO | 服务全生命周期日志级别（DEBUG 看全部细节；日志在 `~/.browser-agent/logs/server.log`） |
+| `BROWSER_AGENT_LOG_LEVEL` | INFO | 服务全生命周期日志级别（DEBUG 看全部细节；日志在 `~/.browser-agent/logs/server-<端口>.log`，每个实例一份） |
 | `BROWSER_AGENT_CONFIG` | — | 配置文件路径覆盖 |
 | `BROWSER_AGENT_HOME` | `~/.browser-agent` | 用户数据根目录（profiles / 站点经验 / 状态 / 下载） |
-| `BROWSER_AGENT_MODE` | managed | `attach` 强制附着模式 |
+| `BROWSER_AGENT_MODE` | — | `attach` / `managed`；不设时：配置了（或上次 attach 记住了）附着目标就是 attach |
 | `BROWSER_AGENT_ATTACH_READY_SEC` | 20 | attach 启动后等浏览器真正连上的窗口（秒）：期间打印授权弹窗提示；超时不杀服务，CLI 以退出码 2 告知需要用户动作 |
-| `BROWSER_AGENT_ATTACH_DIR` | — | attach：浏览器用户数据目录（覆盖 attach.env 偏好） |
+| `BROWSER_AGENT_CONNECT_TIMEOUT_MS` | 120000 | attach 连接 CDP 端点的超时（毫秒）——给足用户在浏览器里点「允许」的时间 |
+| `BROWSER_AGENT_ATTACH_DIR` | — | attach：浏览器用户数据目录（优先于配置文件里的 `attach_dir` 与 attach.env 偏好） |
 | `BROWSER_AGENT_CDP_ENDPOINT` | — | attach：显式 CDP 端点（高级） |
 
 ## 升级与数据迁移

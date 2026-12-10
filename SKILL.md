@@ -30,6 +30,11 @@ description: Python Playwright 浏览器操作代理：AI 驱动、语义感知�
   是域名/URL，也可以是**用户原话**（「去小红书搜xx」能直接对上 `xiaohongshu.com`
   的经验——「URL 必须带 token、得从搜索进」这类先验恰恰决定入口怎么选）
 - `browser_starting`：浏览器连接中（attach 时≈等待用户在浏览器点「允许」）
+- `browser_error`：最近一次浏览器启动失败的**原因**（`null` = 没有失败在身）——浏览器
+  起不来时先看它：没装浏览器 / 资源不足 / attach 目标不可用都在这里，不必翻日志
+- `sandbox`：Chromium 沙箱状态（managed 模式）：`on` 开启 / `off` 用户或 root 关闭 /
+  `degraded` 环境不支持、已降级为无沙箱运行（`reason` 带原因）
+- `config_file`：生效的配置文件路径（空 = 全部默认值）
 - `log_file`：服务全生命周期日志路径（排障先看这里）
 - `user_data_dir`：用户数据目录（profiles / 站点经验 / 状态，升级不丢）
 
@@ -197,7 +202,8 @@ Chromium 单实例常驻数百 MB 内存；低配机器余量不足时强行启�
 都要用户在浏览器里点一次允许**——因此服务采用长驻单连接：附着时点一次，之后所有操作
 复用；client 的 `start`/`attach` 在 attach 模式会等浏览器真正连上（2s 未连上即打印
 授权提示，窗口 `BROWSER_AGENT_ATTACH_READY_SEC` 默认 20s；超时**不杀服务**，CLI 退出码
-2 告知需要用户动作，处理完下一个请求自动重试）。空闲回收
+2 告知需要用户动作，处理完下一个请求自动重试）。attach 目标不可用（开关没开 / 端点
+死）时会直接带原因返回，原因同时在 `/status` 的 `browser_error` 里。空闲回收
 （`BROWSER_AGENT_IDLE_SHUTDOWN_SEC`，默认 900s，0=禁用）在 attach 模式
 **只关超时会话的自建标签页、连接保持不断**：既防孤儿标签页，又不用重新授权。
 
@@ -214,7 +220,7 @@ Chromium 单实例常驻数百 MB 内存；低配机器余量不足时强行启�
 ```bash
 browser-agent-client attach --discover        # 列出本机浏览器（含远程调试开关状态）
 browser-agent-client attach "<数据目录>"      # 保存偏好并以 attach 模式启动
-browser-agent-client attach --forget          # 回到 managed 模式
+browser-agent-client attach --forget          # 清除记住的选择（下次按配置指定的模式启动）
 ```
 
 前置：用户在其浏览器打开 `chrome://inspect/#remote-debugging` 勾选
@@ -228,7 +234,12 @@ browser-agent-client attach --forget          # 回到 managed 模式
 多任务（并行测试 / 多个 AI 会话）共享同一个服务与浏览器实例，互不干扰：
 
 - **复用**：服务只拉起一个浏览器实例，浏览器级配置（headless/viewport/代理）在实例
-  存活期间固定；实例级配置冲突时新会话收到 `warning` 说明未生效
+  存活期间固定。`/session/start` 可带入实例级配置（`base_url` / `headless` / `slow_mo` /
+  `viewport_w` / `viewport_h`），**只作用于它触发的那一次浏览器冷启动**——不改服务级
+  配置（浏览器空闲回收后，下一次冷启动仍按服务配置来）；浏览器已在运行时这些值不
+  生效，响应以 `ignored` + `warning` 如实列出没被采用的键（要改先 `shutdown`）。
+  `/status` 的 `base_url` / `headless` 报的是当前生效的那一套。client 下发给服务端的
+  同样只有显式给出的值
 - **隔离**：每个 `session_id` 一个独立 browser context（cookie/localStorage 互不干扰），
   各持自己的 page 集与 active tab；`BrowserAgentClient(session_id=...)` 自动生成并透传；
   **不带 session_id 的旧客户端归入 default 会话**（完全向后兼容）
@@ -273,35 +284,70 @@ python -m browser_agent.server --port=7788
 python -m browser_agent.client start --port=7788
 ```
 
+**`start` 的成功标准是「浏览器真正可用」**（两种模式一个口径）：服务应答后还会等
+浏览器连上；起不来就带原因失败，不会服务一起来就报成功。退出码：`0` 浏览器可用；
+`1` 硬失败（服务起不来 / 端口被占 / 资源预检未通过 / managed 浏览器启动失败）；
+`2` 需要用户动作（attach 等授权弹窗、目标浏览器未开调试开关）或配置有误。原因都
+打在输出里：服务进程启动即退出（端口被占、配置有误）时**立刻**带出退出码与服务日志
+末尾，不空等 30 秒再报一句「启动超时」。
+
+没显式给的参数一律按配置解析（端口、地址、模式都是）：client 只把你**显式给出**的
+参数下发给服务端，其余由服务端用同一套配置规则决定——所以用不着为了「不覆盖配置」
+而刻意省略参数，也用不着为了「让配置生效」而重启服务。`--headless` 只管无头，不碰
+延迟（`slow_mo` 由 `--slow-mo` 或配置决定）。参数写错了直接退出码 1 并指出是哪一个
+（不认识的参数不会被悄悄忽略）；取值型参数两种写法都认：`--port 8000` / `--port=8000`。
+
+**Chromium 沙箱默认开启**：本服务用来访问任意网站，关沙箱等于把当前用户权限交给一个
+被攻破的渲染进程。以 root 运行时自动关闭；环境确实不支持（容器的 seccomp / AppArmor
+策略、内核未放开 user namespaces）时降级为无沙箱运行，并记进 `/status` 的 `sandbox`。
+确需关闭用配置项 `browser.no_sandbox: true`。
+
 ## 配置文件 `browser_agent.yaml`
 
 从 `config.example.yaml` 复制一份改名 `browser_agent.yaml`，放在用户数据目录
 `~/.browser-agent/`（安装后的全局位置：在任何目录启动服务都读得到，升级不丢）；
 源码直跑时放仓库根也可以；或用环境变量 `BROWSER_AGENT_CONFIG` 指定任意路径。
-查找顺序：环境变量 → 仓库根 → 用户数据目录；命令行参数优先级最高。
 
-**经 client 启动时哪些配置生效**：client 只把你显式给出的参数下发给服务——不传
-`--url` / `--slow-mo` 时，配置里的 `browser.base_url` / `browser.slow_mo` 生效；传了
-则命令行优先。端口例外：client 必须知道端口才能通信，`--port` 总是由 client 决定
-（要改端口就给 client 传 `--port`）。
+**优先级**（高 → 低）：命令行 / Python API **显式给出**的值 > 环境变量
+（`BROWSER_AGENT_MODE` / `BROWSER_AGENT_ATTACH_DIR` / `BROWSER_AGENT_CDP_ENDPOINT`）>
+本文件 > 上次 `attach` 记住的选择 > 默认值。client 与 server 用的是同一套规则：
+client 只把显式给出的参数下发给服务端，没给的就按这里解析——所以端口、地址、模式
+都可以只写在配置里，经 client 启动照样生效。
+
+**写错了直接报错**：只认下面这些键，键名与类型严格校验；YAML 语法错、不认识的键、
+类型不对、取值越界，server 与 client 启动即退出码 2 并指出是哪一项，不会悄悄退回
+默认值让你以为生效了。`base_url` 必须是带协议头的完整地址（`localhost:3000` 这种
+漏写协议的会被拒——它不会在启动时报错，只会在之后每次导航时报一个像「网络不通」的错）。
+下面的取值就是代码默认值（与 `config.example.yaml` 一致）：
 
 ```yaml
 browser:
-  mode: managed          # managed | attach
-  attach_dir: ""         # attach：浏览器用户数据目录（留空按偏好/环境变量/唯一浏览器解析）
-  cdp_endpoint: ""       # attach：显式 CDP 端点（高级用法）
-  headless: false       # Linux 无显示环境下 managed 模式自动改 true
-  base_url: "http://localhost:3000"
-  slow_mo: 0
-  ignore_https_errors: true
+  mode: managed          # managed | attach；不写时：有附着目标（配置的或上次 attach 记住的）就是 attach
+  attach_dir: ""         # attach：浏览器用户数据目录（支持 ~）
+  cdp_endpoint: ""       # attach：显式 CDP 端点（优先于 attach_dir）
+  headless: false        # Linux 无显示环境下 managed 模式自动改 true
+  base_url: "http://localhost:3000"   # 带协议头的完整地址（http:// https:// file: data:）
   viewport: {width: 1440, height: 900}
-server: {port: 7788}
-proxy: {server: ""}
+  timeout: 30000         # 页面操作默认超时（毫秒）
+  slow_mo: 0
+  ignore_https_errors: false   # 自签名证书的测试环境可设 true
+  no_sandbox: false      # Chromium 沙箱默认开启；仅在环境确实不支持时才设 true
+  record_video_dir: ""   # 录制：留空 = 不录制
+  record_har_path: ""
+server:
+  port: 7788             # 监听地址恒为 127.0.0.1，不可配置（仅本机可用是安全边界）
+proxy:
+  server: ""             # 代理服务器；username / password 为代理认证（凭证只落本文件）
+  username: ""
+  password: ""
 stealth: {enabled: true} # attach 模式自动禁用
 storage:
-  auto_load_state: false
-  auto_save_state: true  # 活跃页在共享用户上下文时自动跳过（不导出用户全部登录态）
+  auto_load_state: true  # 启动时是否加载 ~/.browser-agent/state.json（文件存在才加载）
+  auto_save_state: false # 关浏览器前是否保存登录态（活跃页在共享用户上下文时自动跳过）
 ```
+
+**运行时旋钮不在这里配**：排队与空闲超时、日志级别、报告目录、资源阈值随部署环境
+变，只走环境变量（见 README 的环境变量表）。
 
 **用户数据目录**：profiles / 站点经验 / state.json / downloads 全在
 `~/.browser-agent/`（`BROWSER_AGENT_HOME` 可覆盖），pip 升级重装不丢；旧版落在包目录
@@ -358,8 +404,10 @@ curl -s -X POST http://127.0.0.1:7788/run \
 ```
 
 - 带 body 的请求必须 `Content-Type: application/json`（否则 415）；
-- 请求体顶层必须是 JSON 对象：数组、字符串、`null` 或非法 JSON 一律 400，不会执行
-  任何命令（`{"commands": [...]}` 才对，直接发 `[{...}]` 不行）；
+- 请求体按端点校验字段：顶层必须是 JSON 对象；不认识的字段、类型不对、缺必填字段
+  一律 400，报错里写明是哪个字段、应为哪种类型（可用字段也一并列出）——拼错的字段名
+  不会被当成没传。例：`/run` 的 `commands` 必须是非空命令对象数组，每项带字符串
+  `action`（直接发 `[{...}]` 或用已下线的 `steps` 都会被拒）；
 - 带浏览器 `Origin` 头的请求一律 403——浏览器页面不是本服务的客户端（防任意网页
   跨站驱动本机服务，attach 模式下那等于交出用户登录态）；
 - `Host` 必须是本机回环主机名（防 DNS rebinding 读走响应）；
@@ -368,8 +416,10 @@ curl -s -X POST http://127.0.0.1:7788/run \
   新实例）。业务端点恒返 200（成败看 `ok`），协议级拒绝（400/403/415/409）除外。
 
 **CLI 退出码**（agent 脚本可分支，不必解析输出文本；stdout / stderr 均为 UTF-8，失败原因
-见 stderr）：`0` 成功；`1` 硬失败（原因已打到输出里）；`2` 需要用户动作——服务已在但浏览器未连上（attach 等授权弹窗、目标浏览器未开/未开
-调试开关），处理完重试即可。
+见 stderr）：`0` 成功；`1` 硬失败——服务起不来（含端口被占）/ 资源预检未通过 / 浏览器
+启动失败，或**命令行用法有误**（不认识的参数 / 子命令、整数位不是整数，指明是哪一个）；
+`2` 需要用户动作或配置有误——attach 等授权弹窗、目标浏览器未开调试开关，或配置文件 /
+环境变量 / 命令行参数的**取值**有错（指明哪一项），处理完重试即可。
 
 ---
 
@@ -380,11 +430,14 @@ curl -s -X POST http://127.0.0.1:7788/run \
 | Stealth 防指纹 | 自动注入 playwright-stealth（attach 模式自动禁用） |
 | 调试端口防护 | attach 模式下自建页/收养页（页级）与自建 context（context 级，覆盖弹窗）自动拦截页面脚本对本机 CDP 调试端口的 **http** 探测——常见自动化检测面，反风控；WebSocket 握手不在拦截范围 |
 | HTTP 来源校验 | 绑 127.0.0.1 之外再加三道门：回环 Host 白名单、拒绝一切带 Origin 的请求、带 body 必须 application/json——任意网页无法跨站驱动本机服务（防 CSRF / DNS rebinding），拦截记录进服务日志 |
-| 全生命周期日志 | `~/.browser-agent/logs/server.log`（2MB×7 滚动）：启动/浏览器连接/会话/命令批/空闲回收/关停/来源拦截全链路；`/status` 的 `log_file` 字段带路径 |
+| 全生命周期日志 | `~/.browser-agent/logs/server-<端口>.log`（每个实例一份，2MB×7 滚动）：启动/浏览器连接/会话/命令批/空闲回收/关停/来源拦截全链路；`/status` 的 `log_file` 字段带路径；命令批意外崩溃时完整 traceback 以 ERROR 级落在这里 |
+| Chromium 沙箱 | managed 模式默认开启；以 root 运行或配置 `no_sandbox` 时关闭；环境不支持时降级并记入 `/status` 的 `sandbox` |
+| 下载落点安全 | 页面给的文件名不可信：清洗后落在 `~/.browser-agent/downloads/` 内，同名不覆盖（加 `(2)`、`(3)`…），路径不可能越出该目录 |
+| 请求体字段校验 | 入口按端点校验字段（未知字段 / 类型不对 / 缺必填 → 400 并指明字段），坏请求体到不了业务层 |
 | AI 自愈 Selector | 点击 Timeout 时自动尝试文字模糊匹配 |
 | 失败诊断截图 | 失败步骤自动附加截图 + possible_cause |
 | navigate 自动摘要 | 导航成功自动附加 page_summary；已积累域名附 site_experience |
-| 强制 200 响应 | 业务端点恒返 200（成败看 ok 字段）；协议级拒绝（来源校验 403/415、关停实例门 409）用真实状态码 |
+| 强制 200 响应 | 业务端点恒返 200（成败看 ok 字段）；协议级拒绝（请求体 400、来源校验 403/415、关停实例门 409）用真实状态码 |
 
 ---
 
@@ -505,25 +558,68 @@ POST /run {"commands":[
 
 ## 浏览器进程清理（按需兜底）
 
-`browser-agent-cleanup` 幂等清理**本服务自拉的进程树**（server → playwright
+`browser-agent-cleanup` 幂等清理**本服务登记在案的实例与进程树**（server → playwright
 driver → Chromium），跨平台（macOS / Linux / Windows 同一入口）：
 
 ```bash
-browser-agent-cleanup        # pip 安装后；仓库内直跑 python -m browser_agent.cleanup
+browser-agent-cleanup                    # 目标 = 配置端口上的实例（默认 7788）；已死实例的残留一律回收
+browser-agent-cleanup --port 7810        # 目标 = 端口 7810 上的实例
+browser-agent-cleanup --orphans-only     # 兜底模式：绝不关停任何活服务，只回收已死实例的残留
 ```
 
-它做三重身份核对（pid 文件 → HTTP /status 身份 → 进程命令行），防 PID 复用误杀无辜
-进程；顺序是优雅关停（带 instance_id 的 /shutdown）→ 等待退出 → 进程树 SIGTERM →
-SIGKILL 兜底（Windows 为 `taskkill /T` → `/F`）。服务本体已被硬杀、只剩 pid 文件时，
-顺带回收其遗留的 Playwright 孤儿进程。**绝不按进程名全局查杀**——那会命中机器上
-其他项目的 Playwright、杀掉其他 agent 会话正在共享的本服务，attach 模式下误断连接
-还要用户重新授权。
+两个 CLI 都支持 `-h` / `--help`。
 
-接入建议（多任务共享服务是常态，默认**不要**在会话结束时清理）：
+**实例记录**：每个服务实例在 `~/.browser-agent/run/<端口>.json` 记下自己的 pid、端口、
+实例 id，以及它拉起的浏览器树身份（driver pid、浏览器 pid、本次启动独有的
+user-data-dir）。同机多实例各写各的文件，互不覆盖。清理工具只认这些记录——没有记录
+就不回收（宁可放过）。
 
-- **独占服务的测试场景**（该项目自己拉服务跑 E2E）：pytest conftest 里 atexit +
-  session 结束 fixture 调 `browser-agent-cleanup`，覆盖 pytest 被 kill 的残留；
-- **多会话共享服务的日常使用**：不接自动清理——服务空闲会自动回收浏览器
-  （`BROWSER_AGENT_IDLE_SHUTDOWN_SEC`），孤儿进程再手动清；
-- 若用裸 Playwright API（不经本服务），fixture teardown 显式
-  `browser.close(); playwright.stop()`。
+**清理范围**：
+- **在运行的实例只动明确指定的那一台**（`--port` 给了就是它，没给就是配置端口）——
+  同机别的会话可能正在用其他端口上的实例，它们原样不动，只会提示 `--port` 怎么写；
+- **已死实例的残留一律回收**（它们确定无人认领），不管是不是清理目标；
+- 对目标实例：身份三重核对（实例记录 → HTTP /status 的 pid 与实例 id → 进程命令行），
+  防 PID 复用误杀无辜进程；顺序是优雅关停（带 instance_id 的 /shutdown）→ 等待退出 →
+  进程树 SIGTERM → SIGKILL 兜底（Windows 为 `taskkill /T` → `/F`）。
+
+**服务自己也会收尾**（多数时候用不着清理工具）：
+- driver 挂死时浏览器关不掉——以前 `/shutdown` 被受理后服务会卡在「关浏览器」这一步，
+  永久停在维护态。现在关浏览器限时（8 秒），超时按记录在案的进程树
+  回收，然后照常退出；
+- 服务退出前先确认自己登记的浏览器树已收干净，才删实例记录（确认不了就把记录留着）；
+- 同端口的新实例启动时，顺手回收前任实例被硬杀后留下的孤儿；
+- 端口是实例的身份：启动第一步就是真的绑定并监听端口，拿不到就在产生任何副作用之前
+  退出——不会盖掉在跑实例的记录，也不会碰它刚拉起的浏览器。HTTP 先开始应答，浏览器在
+  后台拉起。两个会话同一时刻各自 `start` 时端口归先到的那台，后到的 client 直接复用它，
+  两边都成功。
+
+浏览器树残留**只回收记录在案的**，而登记本身先过形状校验再采信——实例记录是要拿去发
+终止信号的名单：浏览器按 `--user-data-dir=` 的取值**整串相等**核对（不是子串），目录
+必须像 Playwright 的一次性 profile；driver 按 pid + 进程启动时间 + 命令行特征核对。
+别的项目残留的 Playwright 进程命令行再像也不碰，被手改的记录、被别的进程复用的 pid
+也认不出来。实测上
+服务被硬杀后 driver 与浏览器通常会自行退出，真正会留下孤儿的是 driver 被冻结 / 挂死
+的情况。attach 模式只有 driver 是本服务拉起的，用户自己的浏览器永不在回收范围内。
+
+清理结果恒退出 0（它只是兜底，不该成为新的失败源）；只有命令行本身写错了才退出 2，
+且**不执行任何清理**——把 `--orphans-only` 拼错时悄悄忽略它，等于对正在用的服务做了一次
+完整清理。`browser-agent-cleanup --help` 看用法。
+
+**谁拉起谁清理**：服务是机器级多会话共享的单例，别的会话可能正在用它——只有自己拉起的
+才在结束时负责收尾。`BrowserAgentClient.started_by_me` 就是这个事实：`start_service`
+真正拉起了服务进程才为 True（服务已在运行的分支不置位）。
+
+```python
+with BrowserAgentClient() as client:
+    client.ensure_service_running()
+    ...  # 干活
+    if client.started_by_me:      # 别人拉起的服务留给别人
+        client.shutdown()
+```
+
+没这个事实时可退而用 `browser-agent-cleanup --orphans-only`（比如会话收尾 hook）：
+服务在跑就什么都不动，服务已死才回收它记录在案的进程树残留并清实例记录。
+
+**绝不按进程名全局查杀**：`pkill -f playwright` 这类命令会命中机器上其他项目的
+Playwright、杀掉其他 agent 会话正在共享的本服务，attach 模式下误断连接还要用户
+重新授权。
