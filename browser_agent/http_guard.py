@@ -38,6 +38,7 @@ from typing import Any, Callable, Optional, Tuple
 
 import aiohttp.web as web
 
+from . import config
 from . import logs
 from .run_check import CHECK_TYPES
 
@@ -114,10 +115,6 @@ def Bool() -> Field:
     return Field("布尔值", lambda v: isinstance(v, bool))
 
 
-def Int(lo: int, hi: int) -> Field:
-    return Field(f"{lo}–{hi} 的整数", lambda v: type(v) is int and lo <= v <= hi)
-
-
 def Enum(*values: str) -> Field:
     return Field(" / ".join(values), lambda v: v in values)
 
@@ -136,9 +133,16 @@ def StrOrStrList() -> Field:
                  lambda v: isinstance(v, str) or (isinstance(v, list) and all(isinstance(i, str) for i in v)))
 
 
+def Configured(field: str) -> Field:
+    """与配置项同规则的字段（类型与取值范围取自 config.FIELDS——同一份规格，
+    配置文件与请求体不会一边放宽一边收紧）。"""
+    return Field(config.FIELDS[field].typ, config.FIELDS[field].check)
+
+
 _SESSION = {"session_id": Str(), "owner": Str(), "context": Enum("isolated", "user")}
-_INSTANCE = {"base_url": Str(), "headless": Bool(), "slow_mo": Int(0, 60000),
-             "viewport_w": Int(1, 10000), "viewport_h": Int(1, 10000)}
+# /session/start 的实例级配置：与配置文件里的同名项同一份规格
+_INSTANCE = {name: Configured(name) for name in
+             ("base_url", "headless", "slow_mo", "viewport_w", "viewport_h")}
 
 ROUTE_SCHEMAS: dict = {
     ("POST", "/run"): {
@@ -162,6 +166,7 @@ ROUTE_SCHEMAS: dict = {
     # instance_id 不设必填：缺省 / 失配由关停实例门自己回 409（那是它的契约）
     ("POST", "/shutdown"): {"instance_id": Str()},
 }
+
 # 宏名与 profile 名同理是必填的业务键：缺了由处理函数按业务语义报错更清楚，
 # schema 只管形状——所以 /macro/save、/macro/run、/auth/ensure 的 name / profile
 # 不标 required。

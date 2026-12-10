@@ -22,7 +22,7 @@ dev = ["pytest>=8.0"]
 
 [project.scripts]
 browser-agent-server = "browser_agent.server:main"
-browser-agent-client = "browser_agent.client:main"
+browser-agent-client = "browser_agent.cli:main"
 browser-agent-cleanup = "browser_agent.cleanup:main"
 
 [tool.setuptools]

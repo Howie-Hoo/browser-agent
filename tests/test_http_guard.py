@@ -7,7 +7,6 @@
 运行：pytest tests/test_http_guard.py -q
 """
 import asyncio
-import json
 import os
 import sys
 
@@ -17,7 +16,11 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
 from aiohttp.test_utils import TestClient, TestServer  # noqa: E402
 
-from browser_agent import server as browser_server  # noqa: E402
+from browser_agent import app_state  # noqa: E402
+from browser_agent import instance  # noqa: E402
+from browser_agent import routes  # noqa: E402  HTTP 处理函数
+from browser_agent import server  # noqa: E402  进程入口（build_app）
+from browser_agent import shutdown  # noqa: E402
 from browser_agent.http_guard import (  # noqa: E402
     ROUTE_SCHEMAS, body_rejection, guard_rejection, normalize_body,
 )
@@ -130,10 +133,10 @@ def test_every_post_route_has_a_schema(app) -> None:
 def app(monkeypatch, isolated_home):
     async def _noop_shutdown():
         return
-    # 集成测试不真关停进程（_do_shutdown 里有 SIGTERM）
-    monkeypatch.setattr(browser_server, "_do_shutdown", _noop_shutdown)
-    browser_server._state.maintenance = False
-    return browser_server.build_app()
+    # 集成测试不真关停进程（do_shutdown 里有 SIGTERM）
+    monkeypatch.setattr(shutdown, "do_shutdown", _noop_shutdown)
+    app_state.STATE.maintenance = False
+    return server.build_app()
 
 
 def _run(app, coro_fn):
@@ -209,20 +212,20 @@ def test_shutdown_gate_rejects_wrong_or_missing_instance_id(app):
         return (r1.status, b1.get("ok"), b1.get("instance_id"),
                 r2.status, b2.get("ok"))
     s1, ok1, cur_id, s2, ok2 = _run(app, check)
-    assert s1 == 409 and ok1 is False and cur_id == browser_server._INSTANCE_ID
+    assert s1 == 409 and ok1 is False and cur_id == instance.INSTANCE_ID
     assert s2 == 409 and ok2 is False
-    assert browser_server._state.maintenance is False  # 拒绝不动维护态
+    assert app_state.STATE.maintenance is False  # 拒绝不动维护态
 
 
 def test_shutdown_gate_accepts_current_instance_id(app):
     async def check(client):
         r = await client.post("/shutdown",
-                              json={"instance_id": browser_server._INSTANCE_ID})
+                              json={"instance_id": instance.INSTANCE_ID})
         return r.status, (await r.json()).get("ok")
     status, ok = _run(app, check)
     assert status == 200 and ok is True
-    assert browser_server._state.maintenance is True
-    browser_server._state.maintenance = False
+    assert app_state.STATE.maintenance is True
+    app_state.STATE.maintenance = False
 
 
 # ── 全路由攻防矩阵：每个端点 × {正常, 伪 Origin, 伪 Host, text/plain} ────
@@ -248,8 +251,8 @@ _GET_ROUTES = ["/status", "/", "/sites", "/site?domain=example.com",
 
 def _bogus_attach_state(monkeypatch):
     """attach 指向不存在的目录：ensure 快速失败，不启动任何浏览器。"""
-    monkeypatch.setitem(browser_server._state.config, "mode", "attach")
-    monkeypatch.setitem(browser_server._state.config, "attach_dir",
+    monkeypatch.setitem(app_state.STATE.config, "mode", "attach")
+    monkeypatch.setitem(app_state.STATE.config, "attach_dir",
                         "/nonexistent-ba-guard-matrix")
     # 封闭性：discover 端点打桩，矩阵测试不读真机浏览器目录
     from browser_agent import browser_attach
@@ -314,14 +317,14 @@ def test_body_guard_reads_body_once_and_handler_still_gets_it(app, isolated_home
 def test_bad_fields_never_reach_the_handler(app, monkeypatch):
     """字段不合规的请求体在入口就被拒：处理函数一次都不该被调用（以前会砸穿成 500）。"""
     calls = []
-    real_run = browser_server.handle_run
+    real_run = routes.handle_run
 
     async def _spy(request):
         calls.append(1)
         return await real_run(request)
 
-    monkeypatch.setattr(browser_server, "handle_run", _spy)
-    app2 = browser_server.build_app()
+    monkeypatch.setattr(routes, "handle_run", _spy)
+    app2 = server.build_app()
 
     async def check(client):
         out = []
@@ -354,7 +357,7 @@ def test_empty_body_with_json_content_type_passes_body_guard(app):
         return r.status, (await r.json()).get("rejected")
     status, rejected = _run(app, check)
     assert status == 409 and rejected is None
-    assert browser_server._state.maintenance is False
+    assert app_state.STATE.maintenance is False
 
 
 def test_route_matrix_all_get_routes_guarded(app, monkeypatch):

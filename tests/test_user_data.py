@@ -95,8 +95,3 @@ def test_legacy_pid_file_removed_once(isolated_home, monkeypatch, tmp_path):
     user_data.data_dir()
     assert legacy.exists()
 
-
-def test_pid_file_respects_isolated_home(isolated_home):
-    """pid_file() 惰性求值——只在调用时才解析（且跟随 BROWSER_AGENT_HOME）。"""
-    path = user_data.pid_file()
-    assert path.startswith(str(isolated_home))

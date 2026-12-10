@@ -7,6 +7,8 @@
 # BROWSER_AGENT_ATTACH_DIR / BROWSER_AGENT_CDP_ENDPOINT）> 本文件 > 上次 attach 记住的选择 > 默认值。
 #
 # 只认下面这些键，键名与类型严格校验：写错了启动即报错并指出是哪一项，不会悄悄退回默认值。
+# 每一项的取值就是代码默认值——照抄本文件与不配完全一样，要改哪项改哪项
+# （tests 里有守卫：这里的取值必须与默认值一致，防止文档与代码各说各话）。
 # 运行时旋钮（排队与空闲超时、日志级别、报告目录、资源阈值）不在这里配，只走环境变量。
 
 browser:
@@ -23,7 +25,8 @@ browser:
   # 无头模式：false = 有头（可见窗口），true = 无头。
   # 无显示的 Linux（SSH / CI / 容器）下 managed 模式自动改无头，不必在这里设
   headless: false
-  # 默认打开的目标地址（client 启动时显式传了 --url 则以 --url 为准）
+  # 默认打开的目标地址：必须是带协议头的完整地址（http:// https:// file: data:），
+  # 相对路径靠它拼接。client 启动时显式传了 --url 则以 --url 为准
   base_url: "http://localhost:3000"
   # 视口尺寸
   viewport:
@@ -33,8 +36,8 @@ browser:
   timeout: 30000
   # 慢动作延迟（毫秒，0 = 无延迟，调试时可设为 100-500）
   slow_mo: 0
-  # 是否忽略 HTTPS 证书错误
-  ignore_https_errors: true
+  # 是否忽略 HTTPS 证书错误（自签名证书的测试环境可设 true；默认不忽略）
+  ignore_https_errors: false
   # Chromium 沙箱默认开启。本服务是用来访问任意网站的，关掉沙箱等于把当前用户权限
   # 交给一个被攻破的渲染进程——仅在环境确实不支持沙箱时才设 true（以 root 运行时
   # 会自动关闭并在 /status 里如实记录）
@@ -60,7 +63,7 @@ stealth:
   enabled: true
 
 storage:
-  # 启动时是否自动加载上次保存的登录态（~/.browser-agent/state.json）
-  auto_load_state: false
-  # 关闭浏览器前是否自动保存登录态（活跃页在共享用户上下文时自动跳过）
-  auto_save_state: true
+  # 启动时是否自动加载已保存的登录态（~/.browser-agent/state.json，文件存在才加载）
+  auto_load_state: true
+  # 关闭浏览器前是否自动保存登录态（默认不保存；开启后活跃页在共享用户上下文时自动跳过）
+  auto_save_state: false

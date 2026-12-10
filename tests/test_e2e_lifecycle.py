@@ -1,12 +1,12 @@
 """E2E 生命周期闭环 — CLI 全链路 / attach 就绪等待与退出码 / 精确清理真机（优雅+强杀）/
-经验前置闭环 / 新命令面实战（go_back、JPEG 截图、多文件上传、list_frames、隔离求值）。
+关停不断链（driver 挂死）/ 多实例互不覆盖 / 经验前置闭环 / 新命令面实战
+（go_back、JPEG 截图、多文件上传、list_frames、隔离求值）。
 
 RUN_E2E=1 运行（需要真实浏览器与本机端口）；不打 RUN_E2E 自动跳过。
 绝不触碰真实用户数据：BROWSER_AGENT_HOME 一律指向临时目录。
 """
 import json
 import os
-import re
 import subprocess
 import sys
 import tempfile
@@ -21,6 +21,8 @@ pytestmark = pytest.mark.skipif(not os.getenv("RUN_E2E"), reason="需要 RUN_E2E
 from e2e_helpers import (Service, fresh_home, cleanup_home, start_page_server,  # noqa: E402
                          ok_step, run_cli, descendant_pids, wait_pid_gone,
                          suspend_process, resume_process, pid_alive)
+from browser_agent import records  # noqa: E402
+from browser_agent import utils as ba_utils  # noqa: E402
 
 PAGE_PORT = 18801
 SVC_PORT = 18802
@@ -31,6 +33,13 @@ FORCE_PORT = 18806
 ORPHAN_PORT = 18807
 CFG_PORT = 18808
 CFG_PORT_ONLY = 18809
+FROZEN_PORT = 18810      # driver 挂死时的优雅关停
+BUSY_PORT = 18811        # 端口被占：第二个实例不启动、在跑实例的记录不动
+PRED_PORT = 18812        # 前任实例硬杀留下的孤儿：新实例启动时回收
+MULTI_A = 18813          # 多实例：清理只动目标实例
+MULTI_B = 18814
+RACE_PORT = 18815        # 两个会话同时冷启动
+DRAIN_PORT = 18816       # 旧实例还在排水时就重启
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
@@ -97,7 +106,7 @@ def test_cli_full_lifecycle(pages):
 
         # 日志链完整：启动 → 批起止 → 关停受理 → 退出清理
         # （shutdown 响应先于排水返回，最后一条事件稍后落盘 → 轮询等待）
-        log_path = os.path.join(home, "logs", "server.log")
+        log_path = _log_file(home, CLI_PORT)
         deadline = time.time() + 15
         log = ""
         while time.time() < deadline:
@@ -204,22 +213,38 @@ def test_cli_reads_the_port_from_the_config_file():
         cleanup_home(home)
 
 
+def _log_file(home: str, port: int) -> str:
+    """用例自己的临时 HOME 下、该端口实例的日志文件（每个实例一份：server-<端口>.log）。"""
+    return os.path.join(home, "logs", f"server-{port}.log")
+
+
+def _record(home: str, port: int) -> str:
+    """用例自己的临时 HOME 下的实例记录路径（records.path_for 解析的是 pytest 进程的
+    BROWSER_AGENT_HOME——那里可能是用户的真实目录，绝不能拿它去读写）。"""
+    return os.path.join(home, records.DIR_NAME, f"{port}.json")
+
+
+def _run_cleanup(home: str, *args: str, timeout: float = 120.0) -> subprocess.CompletedProcess:
+    """真实子进程跑清理工具（会话收尾 hook 的调用方式）。"""
+    env = dict(os.environ, BROWSER_AGENT_HOME=home, PYTHONPATH=REPO)
+    return subprocess.run([sys.executable, "-m", "browser_agent.cleanup", *args],
+                          capture_output=True, encoding="utf-8", timeout=timeout,
+                          env=env, cwd=REPO, check=False)
+
+
 def test_orphans_only_hook_never_touches_a_live_service(pages):
     """会话收尾 hook 的兜底模式：服务在跑就什么都不动（它是机器级多会话共享的单例）。"""
     home = fresh_home("ba-orphans-only-")
     s = Service(ORPHAN_PORT, home, extra_args=[f"--url={pages}"])
-    s.start()
     try:
+        s.start()
         _wait_browser_active(s)
-        _wait_tree_recorded(home)
-        r = subprocess.run(
-            [sys.executable, "-m", "browser_agent.cleanup", "--orphans-only"],
-            capture_output=True, encoding="utf-8", timeout=120, check=False,
-            env=dict(os.environ, BROWSER_AGENT_HOME=home, PYTHONPATH=REPO), cwd=REPO)
+        _wait_tree_recorded(home, ORPHAN_PORT)
+        r = _run_cleanup(home, "--orphans-only")
         assert r.returncode == 0, r.stdout + r.stderr
         assert "归它自己管" in r.stdout and "回收" not in r.stdout, r.stdout
         assert s.get("/status").get("browser_active") is True       # 服务与浏览器分毫未动
-        assert os.path.exists(os.path.join(home, "browser_agent.pid"))
+        assert os.path.exists(_record(home, ORPHAN_PORT))        # 实例记录也原样保留
     finally:
         s.shutdown()
         cleanup_home(home)
@@ -355,13 +380,6 @@ def _wait_browser_active(s: Service, timeout: float = 30.0) -> None:
     raise AssertionError("浏览器未在期限内就绪")
 
 
-def _run_cleanup(home: str, timeout: float = 120.0) -> subprocess.CompletedProcess:
-    env = dict(os.environ, BROWSER_AGENT_HOME=home, PYTHONPATH=REPO)
-    return subprocess.run([sys.executable, "-m", "browser_agent.cleanup"],
-                          capture_output=True, encoding="utf-8", timeout=timeout,
-                          env=env, cwd=REPO, check=False)
-
-
 def test_cleanup_graceful_reaps_whole_tree(pages: str) -> None:
     """优雅路径：真实 Chromium 进程树（server→driver→Chrome）随服务一并退出。"""
     home = fresh_home("ba-clean-gr-")
@@ -372,13 +390,13 @@ def test_cleanup_graceful_reaps_whole_tree(pages: str) -> None:
         chrome_kids = descendant_pids(s.proc.pid)
         assert chrome_kids, "应有 playwright/Chromium 子进程树"
         server_pid = s.proc.pid
-        r = _run_cleanup(home, timeout=60)
+        r = _run_cleanup(home, "--port", str(CLEAN_PORT), timeout=60)
         assert r.returncode == 0, r.stdout + r.stderr
         assert "优雅关停" in r.stdout
         assert wait_pid_gone(server_pid), "服务进程应退出"
         for p in chrome_kids:
             assert wait_pid_gone(p, 10), f"子进程 {p} 未随进程树退出（孤儿残留）"
-        assert not os.path.exists(os.path.join(home, "browser_agent.pid"))
+        assert not os.path.exists(_record(home, CLEAN_PORT))    # 实例记录随实例退场
     finally:
         s.proc = None   # 已由清理收尾，避免 shutdown 再 kill 报噪声
         s.http.close()
@@ -398,7 +416,7 @@ def test_cleanup_force_kills_unresponsive_server(pages: str) -> None:
         suspend_process(server_pid)
         time.sleep(0.5)
         try:
-            r = _run_cleanup(home, timeout=150)
+            r = _run_cleanup(home, "--port", str(FORCE_PORT), timeout=150)   # 挂死：探测超时 + 等待窗 + 强杀
         finally:
             try:
                 resume_process(server_pid)  # 若已被强杀则忽略（进程已不存在）
@@ -413,9 +431,9 @@ def test_cleanup_force_kills_unresponsive_server(pages: str) -> None:
         cleanup_home(home)
 
 
-def _wait_tree_recorded(home: str, timeout: float = 40.0) -> dict:
-    """等服务把浏览器树记进 pid 文件（拉起浏览器之后在工作线程里记）。"""
-    path = os.path.join(home, "browser_agent.pid")
+def _wait_tree_recorded(home: str, port: int, timeout: float = 40.0) -> dict:
+    """等服务把浏览器树记进实例记录 run/<端口>.json（拉起浏览器之后在工作线程里记）。"""
+    path = _record(home, port)
     deadline = time.time() + timeout
     tree = {}
     while time.time() < deadline:
@@ -444,7 +462,7 @@ def test_cleanup_reaps_leftovers_after_hard_kill(pages: str) -> None:
     s.start()
     try:
         _wait_browser_active(s)
-        tree = _wait_tree_recorded(home)
+        tree = _wait_tree_recorded(home, ORPHAN_PORT)
         driver_pid, browser_pid = tree["driver_pid"], tree["browser_pid"]
         assert pid_alive(driver_pid) and pid_alive(browser_pid)
         assert {p.pid for p in proc_tree.tree_leftovers(tree)} >= {driver_pid, browser_pid}
@@ -455,14 +473,255 @@ def test_cleanup_reaps_leftovers_after_hard_kill(pages: str) -> None:
         time.sleep(1.5)
         assert pid_alive(driver_pid) and pid_alive(browser_pid), "孤儿应仍在（这正是要回收的）"
 
-        r = _run_cleanup(home)
+        r = _run_cleanup(home)                     # 不点名：已死实例的残留不管是不是目标都回收
         assert r.returncode == 0, r.stdout + r.stderr
         assert "回收" in r.stdout and str(driver_pid) in r.stdout and str(browser_pid) in r.stdout, r.stdout
         for pid, name in ((driver_pid, "driver"), (browser_pid, "浏览器")):
             assert wait_pid_gone(pid, 30), f"回收后 {name}（pid {pid}）仍在"
         assert proc_tree.tree_leftovers(tree) == []
-        assert not os.path.exists(os.path.join(home, "browser_agent.pid"))
+        assert not os.path.exists(_record(home, ORPHAN_PORT))
     finally:
         s.proc = None
         s.http.close()
         cleanup_home(home)
+
+
+def test_shutdown_stays_unbroken_when_the_driver_is_frozen(pages: str) -> None:
+    """driver 挂死时的 /shutdown：以前被受理后服务卡在「关浏览器」这一步，永久停在维护态、
+    拒绝一切请求（实测复现）。现在关浏览器限时放弃 → 按登记回收残留 → 删记录 → 退出，
+    全程自己走完，不必等外部清理工具来强杀。"""
+    home = fresh_home("ba-life-frozen-")
+    s = Service(FROZEN_PORT, home, extra_args=[f"--url={pages}"])
+    driver = browser = 0
+    tree = {}
+    try:
+        s.start()
+        _wait_browser_active(s)
+        tree = _wait_tree_recorded(home, FROZEN_PORT)
+        driver, browser = tree["driver_pid"], tree["browser_pid"]
+        suspend_process(driver)          # 冻结 driver：它的 close 永不返回
+        time.sleep(0.5)
+        st = s.get("/status")
+        s.http.post(f"{s.base}/shutdown", json={"instance_id": st["instance_id"]}, timeout=10)
+        assert wait_pid_gone(s.proc.pid, ba_utils.SERVICE_EXIT_STUCK_SEC + 10), \
+            f"driver 挂死时服务应在 {ba_utils.SERVICE_EXIT_STUCK_SEC}s 内自行退出，而不是卡死"
+        for pid, name in ((driver, "driver"), (browser, "浏览器")):
+            assert wait_pid_gone(pid, 15), f"退出后 {name}（pid {pid}）仍在——残留无人认领"
+        assert not os.path.exists(_record(home, FROZEN_PORT))
+        log = open(_log_file(home, FROZEN_PORT), encoding="utf-8").read()
+        # 日志链如实：限时放弃 → 按登记回收（启动导航卡住时走「补登记再回收」）→ 收尾完成
+        assert "未能正常关闭" in log and "回收" in log and "服务退出清理完成" in log
+    finally:
+        _kill_tree_quietly(s, tree)
+        cleanup_home(home)
+
+
+def _kill_tree_quietly(s: Service, tree: dict) -> None:
+    """用例中途失败时的兜底：只结束本用例起的进程（服务进程组 + 记录在案的那一棵）。"""
+    import signal
+    import shutil
+    if s.proc is not None and s.proc.poll() is None:
+        try:
+            if os.name != "nt":
+                os.killpg(s.proc.pid, signal.SIGKILL)
+            else:
+                s.proc.kill()
+        except OSError:
+            pass
+    for key in ("driver_pid", "browser_pid"):
+        pid = (tree or {}).get(key) or 0
+        if pid and pid_alive(pid):
+            try:
+                resume_process(pid)      # 被冻结的进程先放行，才处理得了信号
+            except OSError:
+                pass
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except OSError:
+                pass
+    if os.path.isdir(s.home):
+        shutil.rmtree(s.home, ignore_errors=True)
+
+
+def test_second_instance_on_a_busy_port_never_touches_the_running_one(pages: str) -> None:
+    """端口是实例的身份：被占用就不启动。以前这个失败了的实例会盖掉在跑实例的 pid 记录、
+    退出时又把它删掉——那台服务从此对清理工具「隐身」。"""
+    home = fresh_home("ba-life-busy-")
+    s = Service(BUSY_PORT, home, extra_args=[f"--url={pages}"])
+    try:
+        s.start()
+        _wait_browser_active(s)
+        _wait_tree_recorded(home, BUSY_PORT)
+        before = json.load(open(_record(home, BUSY_PORT), encoding="utf-8"))
+        env = dict(os.environ, BROWSER_AGENT_HOME=home, PYTHONPATH=REPO)
+        p = subprocess.run(
+            [sys.executable, "-m", "browser_agent.server", f"--port={BUSY_PORT}"],
+            capture_output=True, encoding="utf-8", errors="replace", timeout=60, check=False,
+            env=env, cwd=REPO)
+        assert p.returncode == 2, p.stdout + p.stderr
+        assert f"端口 {BUSY_PORT} 已被占用" in p.stdout + p.stderr
+        assert "Traceback" not in p.stdout + p.stderr
+        assert json.load(open(_record(home, BUSY_PORT), encoding="utf-8")) == before
+        assert s.get("/status").get("browser_active") is True          # 在跑的实例分毫未动
+        assert "服务启动失败" in open(_log_file(home, BUSY_PORT), encoding="utf-8").read()
+    finally:
+        s.shutdown()
+        cleanup_home(home)
+
+
+def test_cli_start_on_an_occupied_port_fails_fast_with_the_reason(pages: str) -> None:
+    """端口被别的程序占着（不响应 HTTP）：client 不再空等 30s 报一句「启动超时」，
+    服务进程一退出就带出退出码与日志末尾的原因。"""
+    import socket
+    home = fresh_home("ba-life-cli-busy-")
+    with socket.socket() as squatter:
+        if os.name != "nt":
+            # 上一个用例的服务刚优雅退出：它在这些连接上是主动关闭方，本地端口还在
+            # TIME_WAIT——不带 SO_REUSEADDR 的 bind 会被自己人挡住
+            squatter.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        squatter.bind(("127.0.0.1", BUSY_PORT))
+        squatter.listen(1)                       # 只监听不应答：不是本服务，也不报身份
+        try:
+            t0 = time.monotonic()
+            code, out = _cli(home, "start", "--headless", port=BUSY_PORT, timeout=90)
+            elapsed = time.monotonic() - t0
+            assert code == 1, out
+            assert f"端口 {BUSY_PORT} 已被占用" in out and "退出码 2" in out, out
+            assert elapsed < 25, f"应当在服务进程退出后的窄窗口里就失败，而不是等满启动窗口（实际 {elapsed:.1f}s）"
+        finally:
+            cleanup_home(home)
+
+
+def test_a_new_instance_reaps_what_its_hard_killed_predecessor_left(pages: str) -> None:
+    """前任实例被硬杀、driver 挂死留下的孤儿：同端口的新实例启动时顺手回收——不必等谁
+    来跑清理工具。"""
+    home = fresh_home("ba-life-pred-")
+    s = Service(PRED_PORT, home, extra_args=[f"--url={pages}"])
+    tree = {}
+    try:
+        s.start()
+        _wait_browser_active(s)
+        tree = _wait_tree_recorded(home, PRED_PORT)
+        driver_pid, browser_pid = tree["driver_pid"], tree["browser_pid"]
+        suspend_process(driver_pid)
+        s.proc.kill()
+        s.proc.wait(timeout=15)
+        s.proc = None
+        time.sleep(1.5)
+        assert pid_alive(driver_pid) and pid_alive(browser_pid), "孤儿应仍在（这正是要回收的）"
+
+        code, out = _cli(home, "start", "--headless", f"--url={pages}", port=PRED_PORT, timeout=120)
+        assert code == 0, out                                     # 新实例就绪
+        assert wait_pid_gone(driver_pid, 30) and wait_pid_gone(browser_pid, 30), "前任的孤儿未被回收"
+        new_tree = _wait_tree_recorded(home, PRED_PORT)
+        assert new_tree["driver_pid"] != driver_pid and new_tree["browser_pid"] != browser_pid
+    finally:
+        if s.proc is not None:
+            s.shutdown()
+        else:
+            _shutdown_by_http(PRED_PORT)
+        _kill_tree_quietly(s, tree)
+        cleanup_home(home)
+
+
+def _shutdown_by_http(port: int) -> None:
+    import httpx
+    c = httpx.Client(timeout=15, proxy=None)
+    try:
+        st = c.get(f"http://127.0.0.1:{port}/status").json()
+        c.post(f"http://127.0.0.1:{port}/shutdown", json={"instance_id": st["instance_id"]})
+        _wait_port_closed(port, timeout=ba_utils.SERVICE_EXIT_STUCK_SEC + 10)
+    except Exception:
+        pass
+    finally:
+        c.close()
+
+
+def test_cleanup_only_stops_the_named_instance(pages: str) -> None:
+    """同一份用户数据目录上跑着两台实例：清理只动明确指定的那一台——另一台别的会话
+    可能正在用。不点名时谁都不关，只如实列出。"""
+    home = fresh_home("ba-life-multi-")
+    a = Service(MULTI_A, home, extra_args=[f"--url={pages}"])
+    b = Service(MULTI_B, home, extra_args=[f"--url={pages}"])
+    try:
+        a.start()
+        b.start()
+        _wait_browser_active(a)
+        _wait_browser_active(b)
+        assert os.path.exists(_record(home, MULTI_A)) and os.path.exists(_record(home, MULTI_B))
+
+        r = _run_cleanup(home)                                   # 不点名：目标 = 配置端口（7788），谁都不是
+        assert r.returncode == 0 and "不动它" in r.stdout, r.stdout
+        assert a.get("/status")["browser_active"] and b.get("/status")["browser_active"]
+
+        r = _run_cleanup(home, "--port", str(MULTI_A))
+        assert r.returncode == 0 and "优雅关停" in r.stdout, r.stdout + r.stderr
+        assert wait_pid_gone(a.proc.pid), "被点名的实例应退出"
+        a.proc = None
+        assert not os.path.exists(_record(home, MULTI_A))
+        assert os.path.exists(_record(home, MULTI_B))
+        assert b.get("/status")["browser_active"] is True        # 另一台分毫未动
+    finally:
+        if a.proc is not None:
+            a.shutdown()
+        a.http.close()
+        b.shutdown()
+        cleanup_home(home)
+
+
+def test_two_sessions_cold_starting_at_once_end_up_sharing_one_service(pages: str) -> None:
+    """两个会话同一时刻各自 `client start`：端口归先绑上的那台，后到的服务进程绑定失败、
+    在产生任何副作用之前退出；它的 client 等先到的那台一开始应答就直接复用。两边都成功，
+    机器上只有一台实例，它的记录是它自己的。"""
+    home = fresh_home("ba-life-race-")
+    env = dict(os.environ, BROWSER_AGENT_HOME=home, PYTHONPATH=REPO)
+    cmd = [sys.executable, "-m", "browser_agent.client", "start", "--headless",
+           f"--url={pages}", f"--port={RACE_PORT}"]
+    try:
+        procs = [subprocess.Popen(cmd, env=env, cwd=REPO, stdout=subprocess.PIPE,
+                                  stderr=subprocess.STDOUT, encoding="utf-8") for _ in range(2)]
+        outs = [p.communicate(timeout=120)[0] for p in procs]
+        assert [p.returncode for p in procs] == [0, 0], outs       # 没有任何一边吃到假失败
+        # 「直接复用」只在后到者的进程先退出、先到者才开始应答的时序下出现（单测里有确定性的
+        # 覆盖）；这里只保证至多一方是复用 / 已在运行，即确实只有一台实例被拉起
+        reused = sum("直接复用" in o for o in outs)
+        already = sum("服务已在运行" in o for o in outs)
+        assert reused + already <= 1, outs
+        import httpx
+        with httpx.Client(timeout=5, proxy=None) as c:
+            st = c.get(f"http://127.0.0.1:{RACE_PORT}/status").json()
+            assert st["browser_active"] is True
+        with open(_record(home, RACE_PORT), encoding="utf-8") as f:
+            info = json.load(f)
+        assert info["pid"] == st["pid"] and info["instance_id"] == st["instance_id"]
+    finally:
+        _shutdown_by_http(RACE_PORT)
+        cleanup_home(home)
+
+
+def test_restart_right_after_shutdown_waits_for_the_draining_instance(pages: str) -> None:
+    """别的会话刚发了 shutdown、旧实例还在排水时就重启：等它真正退出再起新的。以前这种
+    情况直接报「正在关停」失败，shutdown 之后紧跟的重启就落空了。"""
+    from browser_agent import client as ba_client
+    home = fresh_home("ba-life-drain-")
+    code, out = run_cli(home, "start", "--headless", f"--url={pages}", port=DRAIN_PORT, timeout=120)
+    assert code == 0, out
+    try:
+        with pytest.MonkeyPatch.context() as mp:
+            mp.setenv("BROWSER_AGENT_HOME", home)                # 进程内的 client 读同一份 HOME
+            c = ba_client.BrowserAgentClient(port=DRAIN_PORT)
+            try:
+                old = c.get_status()["instance_id"]
+                assert c.shutdown() is True
+                assert c.restart_service() is True                # 旧实例还在排水：等它退出
+                assert c.get_status()["instance_id"] != old       # 起来的确实是新实例
+                assert c.get_status()["browser_active"] is True
+            finally:
+                c.shutdown()                                       # 新实例是本进程拉起的：自己收尾
+                c._http.close()
+        _wait_port_closed(DRAIN_PORT, timeout=ba_utils.SERVICE_EXIT_STUCK_SEC + 10)
+        assert not os.path.exists(_record(home, DRAIN_PORT))
+    finally:
+        _shutdown_by_http(DRAIN_PORT)
+        cleanup_home(home)
+

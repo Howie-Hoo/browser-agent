@@ -21,8 +21,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 pytestmark = pytest.mark.skipif(not os.getenv("RUN_E2E"), reason="需要 RUN_E2E=1（真实浏览器）")
 
 from e2e_helpers import (Service, fresh_home, cleanup_home, start_page_server,  # noqa: E402
-                         ok_step, wait_active_batches, find_chrome, wait_devtools_port,
-                         spawn_chrome, stop_chrome, run_cli)
+                         ok_step, wait_active_batches, find_chrome, spawn_chrome, stop_chrome, run_cli)
 
 @pytest.fixture(scope="module")
 def pages():
@@ -125,7 +124,7 @@ def test_guards_in_user_context(svc, pages):
 def test_concurrent_user_sessions_share_context(svc, pages):
     """attach 下两个 user 会话（同一真实 profile context）并发执行——
     并行以 active_batches ≥ 2 为确定性判据；登录态共享（cookie 互通）。"""
-    import threading, time as _t
+    import threading
     results = {}
 
     def _batch(sid, marker):
@@ -136,7 +135,6 @@ def test_concurrent_user_sessions_share_context(svc, pages):
             {"action": "eval_js", "script": "document.cookie"},
         ], sid=sid, context="user")
 
-    t0 = _t.monotonic()
     observed = {}
     obs = threading.Thread(target=lambda: observed.update(n=wait_active_batches(lambda: svc.get("/status"), n=2)),
                            daemon=True)

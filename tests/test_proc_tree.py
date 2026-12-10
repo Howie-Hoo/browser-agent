@@ -3,12 +3,15 @@
 判定逻辑是纯函数（合成进程表，任意平台可测）；另有一组用真实进程验证整条链路
 （起一棵仿 Playwright 的进程树 → 记录 → 父进程被硬杀 → 回收），三个平台各跑各的。
 真进程用例只动测试自己起的进程。
+
+conftest 默认把 reap_tree / terminate_tree / list_processes 换成替身（单测绝不真做
+回收）；本文件里要验证回收链本身的用例标 `real_reaper` 拿回真函数——子原语各自
+打桩，或只动测试自己起的进程。
 运行：pytest tests/test_proc_tree.py -q
 """
 import os
 import subprocess
 import sys
-import textwrap
 import time
 from types import SimpleNamespace
 
@@ -41,14 +44,53 @@ TABLE = [
 
 # ── 进程表解析 ────────────────────────────────────────────
 
-def test_parse_ps_rows() -> None:
+def test_parse_ps_rows_with_start_time() -> None:
+    """带启动时间的列：pid、ppid 之后到 4 位年份为止是启动时间令牌，其后是命令行。"""
+    out = ("  101   100 Thu Nov 12 13:10:29 2026 node /x/playwright/driver run-driver\n"
+           "  102  101 Fri Dec 10 09:00:01 2026 chrome  --user-data-dir=/t/p\n")
+    assert pt.parse_ps(out) == [
+        pt.Proc(101, 100, "node /x/playwright/driver run-driver", "Thu Nov 12 13:10:29 2026"),
+        pt.Proc(102, 101, "chrome  --user-data-dir=/t/p", "Fri Dec 10 09:00:01 2026")]
+
+
+def test_parse_ps_rows_without_start_time() -> None:
+    """精简版 ps（busybox）只有三列：启动时间令牌为空，退回只凭 pid + 命令行特征。"""
     out = "  101   100 node /x/playwright/driver run-driver\n  102  101 chrome  --user-data-dir=/t/p\n"
-    assert pt.parse_ps(out) == [pt.Proc(101, 100, "node /x/playwright/driver run-driver"),
-                                pt.Proc(102, 101, "chrome  --user-data-dir=/t/p")]
+    assert pt.parse_ps(out, with_start=False) == [pt.Proc(101, 100, "node /x/playwright/driver run-driver"),
+                                                  pt.Proc(102, 101, "chrome  --user-data-dir=/t/p")]
+    assert pt.parse_ps("PID PPID COMMAND\nabc def x\n  5 6\n\n  7 8 cmd", with_start=False) == [pt.Proc(7, 8, "cmd")]
 
 
-def test_parse_ps_skips_malformed_lines() -> None:
-    assert pt.parse_ps("PID PPID COMMAND\nabc def x\n  5 6\n\n  7 8 cmd") == [pt.Proc(7, 8, "cmd")]
+def test_ps_runs_in_the_c_locale_whatever_the_callers_environment() -> None:
+    """中文环境下 ps 的日期是本地化格式（「四 11月/12 …」）：两个进程语言环境不同，同一
+    进程的令牌就不相等，driver 会被当成「别人」而漏回收。ps 一律以 C locale 运行。"""
+    assert pt._PS_ENV["LC_ALL"] == "C" and pt._PS_ENV["LANG"] == "C" and pt._PS_ENV["LC_TIME"] == "C"
+
+
+@pytest.mark.real_reaper
+def test_list_processes_reports_unavailable_instead_of_empty(monkeypatch) -> None:
+    """进程表拿不到是「无从确认」，不是「没有残留」——调用方据此决定能不能把登记删掉。"""
+    monkeypatch.setattr(pt, "_linux_processes", lambda: None)
+    monkeypatch.setattr(pt, "_ps_once", lambda columns: None)
+    assert pt.list_processes() is None
+    assert pt.snapshot_tree(100) == pt.empty_tree()
+    seen = []
+    monkeypatch.setattr(pt, "list_processes", lambda: None)
+    assert pt.tree_leftovers({"driver_pid": 101, "profile_dir": PROFILE}) is None
+    assert pt.reap_tree({"driver_pid": 101, "profile_dir": PROFILE}) == [] and seen == []
+
+
+@pytest.mark.real_reaper
+def test_ps_falls_back_to_the_plain_columns_when_lstart_is_unsupported(monkeypatch) -> None:
+    calls = []
+
+    def _ps_once(columns):
+        calls.append(columns)
+        return None if "lstart" in columns else "  101   100 node driver\n"
+    monkeypatch.setattr(pt, "_ps_once", _ps_once)
+    monkeypatch.setattr(pt, "_linux_processes", lambda: None)
+    assert pt.list_processes() == [pt.Proc(101, 100, "node driver", "")]
+    assert calls == [pt._PS_COLUMNS, pt._PS_COLUMNS_PLAIN]
 
 
 def test_descendants_are_parent_first() -> None:
@@ -70,14 +112,59 @@ def test_user_data_dir_is_parsed_from_the_command_line(cmdline: str, expected: s
 
 
 def test_select_tree_finds_driver_and_browser_of_this_server_only() -> None:
-    assert pt.select_tree(100, TABLE) == {"driver_pid": 101, "browser_pid": 102, "profile_dir": PROFILE}
+    assert pt.select_tree(100, TABLE) == {**pt.empty_tree(), "driver_pid": 101, "browser_pid": 102,
+                                          "profile_dir": PROFILE}
     # 换一个 pid（另一个项目的实例）就是另一棵树；与本服务无关
     assert pt.select_tree(200, TABLE)["browser_pid"] == 201
-    # 没有浏览器树的服务（attach 模式 / 尚未拉起）= 空记录
-    assert pt.select_tree(300, TABLE) == {"driver_pid": 0, "browser_pid": 0, "profile_dir": ""}
+    # 没有浏览器树的服务（attach 模式 / 尚未拉起）= 空树
+    assert pt.select_tree(300, TABLE) == pt.empty_tree()
 
 
-# ── 回收：只认记录在案的 ──────────────────────────────────
+def test_select_tree_records_the_drivers_start_time() -> None:
+    """driver 的 pid + 启动时间才是它的身份：pid 被别的 Playwright driver 复用时认得出。"""
+    table = [pt.Proc(100, 1, "python -m browser_agent.server"),
+             pt.Proc(101, 100, DRIVER_CMD, "Thu Nov 12 13:10:29 2026")]
+    assert pt.select_tree(100, table)["driver_start"] == "Thu Nov 12 13:10:29 2026"
+
+
+def test_select_tree_refuses_to_register_a_browser_identity_that_is_not_usable() -> None:
+    """身份不像 Playwright 的一次性 profile（相对路径 / 临时目录之外的目录）就不登记：
+    登记是要拿去发终止信号的名单。"""
+    table = [pt.Proc(100, 1, "python -m browser_agent.server"),
+             pt.Proc(101, 100, "chrome --user-data-dir=relative/dir"),
+             pt.Proc(102, 100, "chrome --user-data-dir=/Users/someone/Library/Application Support/Chrome")]
+    tree = pt.select_tree(100, table)
+    assert tree == pt.empty_tree()
+
+
+@pytest.mark.parametrize("value,valid", [
+    ("/tmp/playwright_chromiumdev_profile-abc123", True),          # Playwright 的一次性 profile
+    ("", False), (None, False), (5, False), (True, False),
+    ("/", False), ("Chrome", False), ("e", False),                   # 手改 / 损坏的登记
+    ("playwright_chromiumdev_profile-abc123", False),                # 相对路径
+    ("/Users/someone/Library/Application Support/Google/Chrome", False),   # 用户日常浏览器的 profile
+    ("C:\\Chrome", False),                                           # 没有 Playwright 的前缀
+])
+def test_valid_profile_dir(value, valid) -> None:
+    assert pt.valid_profile_dir(value) is valid
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows 路径语义")
+def test_windows_absolute_path_with_the_playwright_prefix_is_valid() -> None:
+    assert pt.valid_profile_dir(r"C:\Users\x y\AppData\Local\Temp\playwright_chromiumdev_profile-abc") is True
+    assert pt.valid_profile_dir(r"C:\Chrome") is False
+
+
+def test_a_directory_under_the_system_temp_dir_counts_as_a_playwright_profile(tmp_path, monkeypatch) -> None:
+    """没有前缀、但确实建在系统临时目录下的目录也认（Playwright 换了命名也不至于漏回收）；
+    临时目录之外的同名目录不认。按真实路径比——macOS 的临时目录本身是符号链接。"""
+    monkeypatch.setattr(pt.tempfile, "gettempdir", lambda: str(tmp_path))
+    assert pt.valid_profile_dir(str(tmp_path / "chromium-profile-xyz")) is True
+    assert pt.valid_profile_dir(str(tmp_path / "playwright_chromiumdev_profile-q")) is True
+    assert pt.valid_profile_dir(str(tmp_path.parent / "chromium-profile-xyz")) is False
+    real_parent = os.path.realpath(str(tmp_path.parent))           # 绕过符号链接写同一条路径
+    assert pt.valid_profile_dir(os.path.join(real_parent, os.path.basename(str(tmp_path)), "p")) is True
+
 
 def test_leftovers_match_the_recorded_tree_including_browser_children() -> None:
     tree = pt.select_tree(100, TABLE)
@@ -91,7 +178,35 @@ def test_leftovers_never_touch_other_projects_or_unrecorded_processes(monkeypatc
     others = {p.pid for p in pt.tree_leftovers(tree, TABLE)} & {200, 201, 300}
     assert others == set()
     assert pt.tree_leftovers({}, TABLE) == []            # 没有记录 = 不回收任何人
-    assert pt.tree_leftovers({"driver_pid": 0, "browser_pid": 0, "profile_dir": ""}, TABLE) == []
+    assert pt.tree_leftovers(pt.empty_tree(), TABLE) == []
+
+
+@pytest.mark.real_reaper
+@pytest.mark.parametrize("tree", [
+    {"profile_dir": "/"},                # 手改 / 损坏的登记：若当成子串匹配，全机命令行含 "/" 的进程全会被杀
+    {"profile_dir": "Chrome"},
+    {"profile_dir": "e"},
+    {"profile_dir": 5},
+    {"profile_dir": "/tmp/playwright_chromiumdev_profile-other"},   # 形状合法，但不是登记的那一棵
+    {"driver_pid": "101"},
+    {"driver_pid": True},
+    {"driver_pid": -1},
+    {"driver_pid": 101, "driver_start": 7},              # 启动时间不是字符串：类型不对就不采信
+])
+def test_a_tampered_record_never_selects_anyone(tree, monkeypatch) -> None:
+    """登记文件是要拿去发终止信号的名单：形状不对的值一个进程都不该选中（也不该抛异常）。"""
+    monkeypatch.setattr(pt, "list_processes", lambda: TABLE)
+    assert pt.tree_leftovers(tree) == []
+
+
+def test_profile_dir_must_equal_the_whole_user_data_dir_argument() -> None:
+    """按 `--user-data-dir=` 的取值整串相等来认，不是子串：目录名只是别的进程参数的一
+    部分、或别的进程的目录以它为前缀，都不算。"""
+    table = [pt.Proc(102, 101, BROWSER_CMD),
+             pt.Proc(103, 102, HELPER_CMD),
+             pt.Proc(105, 1, f"chrome --user-data-dir={PROFILE}-suffix --flag=/x/{PROFILE}/y"),
+             pt.Proc(106, 1, f"copy --source={PROFILE}")]
+    assert [p.pid for p in pt.tree_leftovers({"profile_dir": PROFILE}, table)] == [102, 103]
 
 
 def test_leftovers_guard_against_pid_reuse() -> None:
@@ -101,6 +216,26 @@ def test_leftovers_guard_against_pid_reuse() -> None:
                                               "profile_dir": PROFILE}, table)] == [102]
 
 
+def test_driver_pid_reused_by_another_playwright_driver_is_not_ours() -> None:
+    """光凭 pid + 命令行特征认不出 PID 复用：别的项目的 Playwright driver 命令行一模一样，
+    而且它是进程组组长——按 pid 杀会连它的整棵树一起带走。启动时间不同就不是同一个进程。"""
+    tree = {"driver_pid": 101, "driver_start": "Thu Nov 12 13:10:29 2026"}
+    stranger = [pt.Proc(101, 1, DRIVER_CMD, "Fri Dec 12 08:00:00 2026"),
+                pt.Proc(102, 101, "chrome --user-data-dir=/elsewhere/playwright_chromiumdev_profile-zzz")]
+    assert pt.tree_leftovers(tree, stranger) == []
+    ours = [pt.Proc(101, 1, DRIVER_CMD, "Thu Nov 12 13:10:29 2026")]
+    assert [p.pid for p in pt.tree_leftovers(tree, ours)] == [101]
+    # 登记里没有启动时间（拿不到的平台的旧记录）：退回只凭 pid + 命令行特征
+    assert [p.pid for p in pt.tree_leftovers({"driver_pid": 101}, stranger)] == [101]
+
+
+def test_cmdline_port_is_read_from_the_server_command_line() -> None:
+    assert pt.cmdline_port("python -m browser_agent.server --port=7788 --headless") == 7788
+    assert pt.cmdline_port(r"C:\venv\browser-agent-server.exe --port=1") == 1
+    assert pt.cmdline_port("browser-agent-server") == 0            # 按配置文件取端口：命令行里没有
+
+
+@pytest.mark.real_reaper
 def test_reap_terminates_recorded_leftovers_with_escalation(monkeypatch) -> None:
     """先 SIGTERM，仍在的再 SIGKILL；只报确认已消失的。"""
     tree = {"driver_pid": 101, "browser_pid": 102, "profile_dir": PROFILE}
@@ -124,6 +259,7 @@ def test_reap_terminates_recorded_leftovers_with_escalation(monkeypatch) -> None
     assert 104 not in [s[0] for s in signals] and 104 not in [r[0] for r in reaped]   # 列表前已退出
 
 
+@pytest.mark.real_reaper
 def test_reap_reports_only_what_actually_disappeared(monkeypatch) -> None:
     """taskkill / kill 失败、进程还在：不能报喜不报忧。"""
     monkeypatch.setattr(pt, "list_processes", lambda: TABLE)
@@ -133,10 +269,18 @@ def test_reap_reports_only_what_actually_disappeared(monkeypatch) -> None:
     assert pt.reap_tree({"profile_dir": PROFILE}) == []
 
 
-def test_reap_with_empty_record_is_a_no_op(monkeypatch) -> None:
+@pytest.mark.real_reaper
+@pytest.mark.parametrize("tree", [
+    {},                                                   # 什么都没有
+    {"driver_pid": 0, "browser_pid": 0, "profile_dir": ""},   # 空树：服务启动时 / 认不出进程树时写的
+    {"browser_pid": 901, "profile_dir": ""},              # 只有浏览器 pid：没有独有目录就认不了人
+    None,                                                 # 记录损坏
+])
+def test_reap_with_nothing_registered_is_a_no_op(monkeypatch, tree) -> None:
+    """没有登记任何人就不去列进程表（Windows 上列一次进程表要起 PowerShell，1–3 秒）。"""
     listed = []
     monkeypatch.setattr(pt, "list_processes", lambda: listed.append(1) or pytest.fail("不该去列进程表"))
-    assert pt.reap_tree({}) == [] and listed == []
+    assert pt.reap_tree(tree) == [] and pt.tree_leftovers(tree) == [] and listed == []
 
 
 # ── 存活探测 ──────────────────────────────────────────────
@@ -197,15 +341,15 @@ def test_powershell_output_bom_is_stripped(monkeypatch) -> None:
 
 def test_windows_process_table_parses_single_row_and_garbage(monkeypatch) -> None:
     """单进程时 ConvertTo-Json 输出对象而非数组；非 JSON / 空输出一律当空表。"""
-    rows = {"ProcessId": 5, "ParentProcessId": 4, "CommandLine": None}
+    rows = {"ProcessId": 5, "ParentProcessId": 4, "CommandLine": None, "CreationDate": "/Date(1700000000000)/"}
     monkeypatch.setattr(pt, "_powershell", lambda script, timeout: json_dumps(rows))
-    assert pt._windows_processes() == [(5, 4, "")]
+    assert pt._windows_processes() == [pt.Proc(5, 4, "", "/Date(1700000000000)/")]   # 启动时间原样留作令牌
     monkeypatch.setattr(pt, "_powershell", lambda script, timeout: "[{\"ProcessId\": \"bad\"}, 7]")
-    assert pt._windows_processes() == []
+    assert pt._windows_processes() == []                       # 行都不合格：有进程表，只是没一行能用
     monkeypatch.setattr(pt, "_powershell", lambda script, timeout: "<not json>")
-    assert pt._windows_processes() == []
+    assert pt._windows_processes() is None                     # 接口不可用 ≠ 没有进程
     monkeypatch.setattr(pt, "_powershell", lambda script, timeout: "")
-    assert pt._windows_processes() == []
+    assert pt._windows_processes() is None
 
 
 def json_dumps(value) -> str:
@@ -287,6 +431,7 @@ def fake_tree(tmp_path):
         _kill_quietly(launcher)
 
 
+@pytest.mark.real_reaper
 def test_real_tree_is_recorded_from_the_process_table(fake_tree) -> None:
     tree, _ = fake_tree
     assert tree["profile_dir"].endswith("playwright_chromiumdev_profile-e2e")
@@ -294,6 +439,7 @@ def test_real_tree_is_recorded_from_the_process_table(fake_tree) -> None:
     assert {p.pid for p in leftovers} == {tree["driver_pid"], tree["browser_pid"]}
 
 
+@pytest.mark.real_reaper
 def test_real_leftovers_are_reaped_after_the_parent_is_hard_killed(fake_tree) -> None:
     """服务被硬杀后留下的 driver / 浏览器（这里是两个不会自己退出的常驻进程）：
     记录在案 → 回收；没记录的同类进程一个都不碰。"""
@@ -314,3 +460,25 @@ def test_real_leftovers_are_reaped_after_the_parent_is_hard_killed(fake_tree) ->
         assert unrelated.poll() is None               # 别人的同类进程没被动
     finally:
         _kill_quietly(unrelated)
+
+
+# ── Linux：/proc 里的启动时间 ──────────────────────────────
+
+def test_linux_process_table_takes_the_start_time_from_stat(monkeypatch) -> None:
+    """stat 第 22 字段（最后一个 ')' 之后的第 20 个值）是启动以来的时钟滴答数。"""
+    import builtins
+    import io
+    real_open = builtins.open
+
+    class _Entry:
+        name = "4321"
+
+    # ) 之后依次是 state pgrp session tty_nr tpgid flags minflt cminflt majflt cmajflt
+    # utime stime cutime cstime priority nice num_threads itrealvalue starttime …
+    stat = "4321 (node (x)) S 100 " + " ".join(str(i) for i in range(2, 19)) + " 98765 0 0\n"
+    monkeypatch.setattr(pt.os.path, "isdir", lambda path: True)
+    monkeypatch.setattr(pt, "os", SimpleNamespace(path=os.path, scandir=lambda path: iter([_Entry()])))
+    monkeypatch.setattr(builtins, "open",
+                        lambda file, *a, **k: io.BytesIO(stat.encode()) if str(file).endswith("/stat") else real_open(file, *a, **k))
+    monkeypatch.setattr(pt, "command_line", lambda pid: DRIVER_CMD)
+    assert pt._linux_processes() == [pt.Proc(4321, 100, DRIVER_CMD, "98765")]

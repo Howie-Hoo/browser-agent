@@ -22,13 +22,12 @@ from datetime import datetime
 from .utils import log
 
 MIGRATED_MARKER = ".migrated"
-PID_FILE_NAME = "browser_agent.pid"
 
 
 def home_root() -> str:
     """用户数据根路径（纯计算、无副作用——不建目录、不触发迁移）。
 
-    logs.log_path / cleanup._pid_file 等不得带副作用的位置统一从这里取路径；
+    logs.log_path / records.path_for 等不得带副作用的位置统一从这里取路径；
     需要确保存在/迁移时才走 data_dir()。
     """
     return os.getenv("BROWSER_AGENT_HOME") or os.path.join(
@@ -65,13 +64,6 @@ def downloads_dir() -> str:
 
 def state_file() -> str:
     return os.path.join(data_dir(), "state.json")
-
-
-def pid_file() -> str:
-    """服务 pid 文件（运行态与用户数据同落 ~/.browser-agent/——永不写包目录，
-    pip 重装不留 stale pid）。惰性语义由 data_dir() 保证：只在调用时解析，
-    import 期不触碰用户目录（测试的 BROWSER_AGENT_HOME 隔离晚于模块导入）。"""
-    return os.path.join(data_dir(), PID_FILE_NAME)
 
 
 def cookies_file() -> str:
@@ -125,7 +117,7 @@ def _migrate_legacy(root: str) -> list:
 
 
 def _remove_legacy_pid_once() -> None:
-    """清理包目录里的旧 pid 文件（新位置在用户数据目录；每次进程只查一次）。"""
+    """清理包目录里的旧 pid 文件（实例记录现在落用户数据目录 run/<端口>.json；每次进程只查一次）。"""
     global _legacy_pid_checked
     if _legacy_pid_checked:
         return

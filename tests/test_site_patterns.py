@@ -31,7 +31,7 @@ def test_write_creates_dated_sections(store):
     assert res["ok"] and res["appended_entries"] == 3
     text = (store / "example.com.md").read_text(encoding="utf-8")
     today = date.today().isoformat()
-    assert f"domain: example.com" in text
+    assert "domain: example.com" in text
     assert "## 平台特征" in text and "## 有效模式" in text and "## 已知陷阱" in text
     assert f"- ({today}) 列表页 /explore?page=N 可直接翻页" in text
 

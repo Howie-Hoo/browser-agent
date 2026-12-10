@@ -6,7 +6,6 @@ BrowserProxyAI — AI 高级方法 Mixin
 """
 import asyncio
 import base64
-import json
 import os
 import time
 from typing import Optional
@@ -882,7 +881,7 @@ class BrowserProxyAI:
             keywords = js_result.get("keywords", [])
             has_captcha = bool(types) or len(keywords) >= 2
             data_quality = "good" if types else ("partial" if keywords else "good")
-        except Exception as js_err:
+        except Exception:
             types, keywords, has_captcha = [], [], False
             data_quality = "error"
 
@@ -1106,7 +1105,7 @@ class BrowserProxyAI:
                 await self._page.click(click_selector)
                 emit({"type": "hover_submenu", "hovered": hover_selector, "clicked": click_selector, "ok": True})
                 return {"ok": True, "hovered": hover_selector, "clicked": click_selector, "appeared_menus": appeared}
-            except Exception as e:
+            except Exception:
                 return {
                     "ok": False, "hovered": True, "error": f"click_selector '{click_selector}' 不可见",
                     "appeared_menus": appeared,
@@ -1132,7 +1131,7 @@ class BrowserProxyAI:
           network_idle / dom_stable
         兜底：超时时返回当前 URL + 页面摘要，AI 自行判断下一步。
         """
-        import asyncio as _asyncio, time as _time
+        import time as _time
         t0 = _time.monotonic()
         init_url = self._page.url
         try:

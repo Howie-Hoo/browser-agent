@@ -16,6 +16,7 @@ import yaml
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
 from browser_agent import config as cfg  # noqa: E402
+from browser_agent import app_state  # noqa: E402
 from browser_agent import server  # noqa: E402
 
 REPO = os.path.join(os.path.dirname(__file__), "..")
@@ -319,5 +320,22 @@ def test_every_config_field_is_reachable_from_some_source() -> None:
 
 
 def test_appstate_defaults_come_from_the_single_config_source() -> None:
-    assert set(server.AppState().config) == set(cfg.Config().as_dict())
-    assert server.AppState().config["port"] == cfg.Config().port == 7788
+    assert set(app_state.AppState().config) == set(cfg.Config().as_dict())
+    assert app_state.AppState().config["port"] == cfg.Config().port == 7788
+
+
+# ── config.example.yaml 是「默认值的文档」────────────────
+
+def test_example_config_mirrors_the_code_defaults(repo_root) -> None:
+    """示例配置的每一项取值都必须等于代码默认值：照抄它与不配完全一样。
+    文档与代码各说各话时（示例写 ignore_https_errors: true、代码默认 false），用户照示例
+    抄一份就悄悄换了一套行为。"""
+    example = repo_root / "config.example.yaml"
+    assert example.exists(), "示例配置文件缺失"
+    values = cfg.load_config_file(str(example))
+    defaults = cfg.Config().as_dict()
+    assert set(values) == set(k for k in defaults if k not in ("config_file", "headless_auto")), \
+        "示例配置没有覆盖全部配置项"
+    assert values == {k: defaults[k] for k in values}
+    # 示例里出现的键必须全部是代码认得的（load_config_file 已严格校验），且没有注释掉的死键
+    assert "browser_type" not in example.read_text(encoding="utf-8")

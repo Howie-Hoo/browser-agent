@@ -14,8 +14,21 @@ import pytest
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
-from browser_agent import server as browser_server  # noqa: E402
-from browser_agent.server import AppState, DEFAULT_SESSION  # noqa: E402
+from browser_agent import app_state  # noqa: E402  运行态（AppState / STATE / 浏览器树登记）
+from browser_agent import executor  # noqa: E402  命令批执行
+from browser_agent import instance  # noqa: E402  实例身份
+from browser_agent import logs  # noqa: E402
+from browser_agent import routes  # noqa: E402  HTTP 处理函数
+from browser_agent import shutdown  # noqa: E402  关停流程
+from browser_agent.app_state import AppState, DEFAULT_SESSION  # noqa: E402
+from browser_agent import proc_tree  # noqa: E402
+from browser_agent import records  # noqa: E402
+
+
+@pytest.fixture(autouse=True)
+def _no_registered_tree(monkeypatch):
+    """每个用例从「没有登记任何浏览器树」开始（进程表本身由 conftest 全局替身）。"""
+    monkeypatch.setattr(records, "_tree", records.empty_tree())
 
 
 class FakePage:
@@ -94,6 +107,7 @@ class FakeProxy:
 
     async def stop(self):
         self.stopped = True
+        return True               # 与真实 BrowserProxy.stop 同契约：True = 干净关闭
 
 
 def _make_state(monkeypatch=None):
@@ -106,8 +120,8 @@ def _make_state(monkeypatch=None):
     proxy._active_tab = "default"
     s.proxy = proxy
 
-    async def _noop_ensure(cfg=None):
-        return
+    async def _noop_ensure(launch=None):
+        return False              # 浏览器已在运行：带入的实例级配置未被采用
 
     if monkeypatch is not None:
         monkeypatch.setattr(s, "ensure_proxy", _noop_ensure)
@@ -127,13 +141,11 @@ def run(coro):
 
 def test_new_session_gets_isolated_context():
     state = _make_state()
-    sess, created, warning = run(state.ensure_session("task-a", owner="pytest-a"))
-    assert created and sess.sid == "task-a"
+    sess, created, applied = run(state.ensure_session("task-a", owner="pytest-a"))
+    assert created and sess.sid == "task-a" and applied is False
     assert "task-a" in state.proxy._contexts
     # default 会话 page 与 task-a 的 page 分属不同 context
     assert state.proxy._pages["default"].context is not state.proxy._pages["task-a"].context
-    # 没传实例级配置的普通新会话不该收到「未生效」的警告（以前无条件返回）
-    assert warning is None
 
 
 def test_switch_routes_active_tab_per_session():
@@ -218,7 +230,7 @@ def test_attach_idle_sweep_keeps_connection(monkeypatch):
     state.proxy.mode = "attach"
     run(state.ensure_session("task-a"))
     state.proxy._pages["task-a::tab1"] = FakePage(state.proxy._contexts["task-a"])
-    old = time.time() - browser_server.IDLE_SHUTDOWN_SEC - 1
+    old = time.time() - app_state.IDLE_SHUTDOWN_SEC - 1
     for s in state.sessions.values():
         s.last_active = old
     run(state.idle_recycle())
@@ -245,7 +257,7 @@ def test_idle_recycle_disabled_by_env_zero(monkeypatch):
 def test_idle_recycle_closes_browser_when_all_stale():
     state = _make_state()
     run(state.ensure_session("task-a"))
-    old = time.time() - browser_server.IDLE_SHUTDOWN_SEC - 1
+    old = time.time() - app_state.IDLE_SHUTDOWN_SEC - 1
     for s in state.sessions.values():
         s.last_active = old
     run(state.idle_recycle())
@@ -256,7 +268,7 @@ def test_idle_recycle_skipped_when_any_active():
     state = _make_state()
     run(state.ensure_session("task-a"))
     sess_b, _, _ = run(state.ensure_session("task-b"))
-    old = time.time() - browser_server.IDLE_SHUTDOWN_SEC - 1
+    old = time.time() - app_state.IDLE_SHUTDOWN_SEC - 1
     state.sessions["task-a"].last_active = old
     sess_b.touch()  # task-b 刚活动过
     run(state.idle_recycle())
@@ -268,10 +280,10 @@ def test_idle_recycle_skipped_when_any_active():
 
 def test_session_lock_times_out_when_held(monkeypatch):
     """锁被占 → 超时返回 None；释放 → 可获取（失败路径不持有锁）。"""
-    monkeypatch.setattr(browser_server, "QUEUE_TIMEOUT_SEC", 0.1)
+    monkeypatch.setattr(app_state, "QUEUE_TIMEOUT_SEC", 0.1)
 
     async def _scenario():
-        state = browser_server._state
+        state = app_state.STATE
         lock = state.session_lock("busy-sid")
         await lock.acquire()  # 模拟该会话的命令批正在执行
         try:
@@ -289,7 +301,7 @@ def test_session_locks_are_per_session():
     """不同会话各持各的锁：A 持锁不阻塞 B（跨会话并行的前提）。"""
 
     async def _scenario():
-        state = browser_server._state
+        state = app_state.STATE
         a = await state._acquire_session_lock("sid-a")
         try:
             b = await state._acquire_session_lock("sid-b", timeout_sec=0.2)
@@ -303,10 +315,10 @@ def test_session_locks_are_per_session():
 
 def test_session_lock_zero_timeout_means_direct(monkeypatch):
     """QUEUE_TIMEOUT_SEC=0 → 直取模式（不做超时控制），空闲锁立即获取。"""
-    monkeypatch.setattr(browser_server, "QUEUE_TIMEOUT_SEC", 0)
+    monkeypatch.setattr(app_state, "QUEUE_TIMEOUT_SEC", 0)
 
     async def _scenario():
-        state = browser_server._state
+        state = app_state.STATE
         acquired = await state._acquire_session_lock("direct-sid")
         assert acquired is not None
         acquired.release()
@@ -318,9 +330,9 @@ def test_session_lock_zero_timeout_means_direct(monkeypatch):
 
 
 def test_sid_from_body_defaults_to_default():
-    assert browser_server._sid_from_body({}) == DEFAULT_SESSION
-    assert browser_server._sid_from_body({"session_id": ""}) == DEFAULT_SESSION
-    assert browser_server._sid_from_body({"session_id": "task-a"}) == "task-a"
+    assert routes._sid_from_body({}) == DEFAULT_SESSION
+    assert routes._sid_from_body({"session_id": ""}) == DEFAULT_SESSION
+    assert routes._sid_from_body({"session_id": "task-a"}) == "task-a"
 
 
 # ── 路由 ContextVar：wait_for 子任务写必须回传（Python ≥3.10 一致）──
@@ -383,17 +395,17 @@ def test_shared_context_refusal_rules():
     state = _make_state()
     run(state.ensure_session("task-a"))  # isolated
     # isolated 会话：独占 context，允许
-    assert state._shared_context_refusal("task-a") is None
+    assert state.shared_context_refusal("task-a") is None
     # default 会话（user 模式）单占 default context：legacy 行为，允许
-    assert state._shared_context_refusal(DEFAULT_SESSION) is None
+    assert state.shared_context_refusal(DEFAULT_SESSION) is None
     # 出现第二个 user 模式会话 → 共享，双方都被拒
     run(state.ensure_session("shared-1", context_mode="user"))
-    assert state._shared_context_refusal("shared-1") is not None
-    assert state._shared_context_refusal(DEFAULT_SESSION) is not None
+    assert state.shared_context_refusal("shared-1") is not None
+    assert state.shared_context_refusal(DEFAULT_SESSION) is not None
     # attach（共享 default context 标记）→ 即便只有一个 user 会话也拒绝
     state2 = _make_state()
     state2.proxy._shared_default_context = True
-    assert state2._shared_context_refusal(DEFAULT_SESSION) is not None
+    assert state2.shared_context_refusal(DEFAULT_SESSION) is not None
 
 
 # ── 标签页键归属（多会话不撞键）─────────────────────────
@@ -460,19 +472,19 @@ class _FakeReq:
 def test_shutdown_requires_matching_instance_id(monkeypatch):
     """实例身份门：不带/带错 instance_id → 409 拒绝且不进维护态。"""
     s = AppState()
-    monkeypatch.setattr(browser_server, "_state", s)
-    resp = asyncio.run(browser_server.handle_shutdown(_FakeReq({})))
+    monkeypatch.setattr(app_state, "STATE", s)
+    resp = asyncio.run(shutdown.handle_shutdown(_FakeReq({})))
     body = json.loads(resp.text)
     assert body["ok"] is False and resp.status == 409
-    assert body["instance_id"] == browser_server._INSTANCE_ID
+    assert body["instance_id"] == instance.INSTANCE_ID
     assert s.maintenance is False
 
 
 def test_shutdown_sets_maintenance_flag(monkeypatch):
     s = AppState()
-    monkeypatch.setattr(browser_server, "_state", s)
-    resp = asyncio.run(browser_server.handle_shutdown(
-        _FakeReq({"instance_id": browser_server._INSTANCE_ID})))
+    monkeypatch.setattr(app_state, "STATE", s)
+    resp = asyncio.run(shutdown.handle_shutdown(
+        _FakeReq({"instance_id": instance.INSTANCE_ID})))
     body = json.loads(resp.text)
     assert body["ok"] is True
     assert s.maintenance is True
@@ -482,9 +494,9 @@ def test_run_refused_while_maintaining(monkeypatch):
     """维护拒绝由中间件统一实施——经中间件调用 handler 验证。"""
     s = AppState()
     s.maintenance = True
-    monkeypatch.setattr(browser_server, "_state", s)
-    resp = asyncio.run(browser_server._maintenance_middleware(
-        _FakeReq(), browser_server.handle_run))
+    monkeypatch.setattr(app_state, "STATE", s)
+    resp = asyncio.run(routes.maintenance_middleware(
+        _FakeReq(), routes.handle_run))
     body = json.loads(resp.text)
     assert body["ok"] is False and body["maintenance"] is True
     assert "关停" in body["error"]
@@ -494,7 +506,7 @@ def test_maintenance_open_routes_still_served(monkeypatch):
     """白名单路由（/status /sites 等）在维护期照常应答。"""
     s = AppState()
     s.maintenance = True
-    monkeypatch.setattr(browser_server, "_state", s)
+    monkeypatch.setattr(app_state, "STATE", s)
     for path in ("/status", "/sites", "/macro/list", "/attach/discover"):
         req = _FakeReq()
         req.path = path
@@ -502,9 +514,9 @@ def test_maintenance_open_routes_still_served(monkeypatch):
 
         async def _handler(request):
             served["hit"] = True
-            return browser_server._json({"ok": True})
+            return routes.json_response({"ok": True})
 
-        asyncio.run(browser_server._maintenance_middleware(req, _handler))
+        asyncio.run(routes.maintenance_middleware(req, _handler))
         assert served.get("hit") is True, path
 
 
@@ -518,18 +530,18 @@ def test_crash_is_logged_in_full_and_reported_concisely(monkeypatch, path, handl
     """以前只把 traceback 的倒数第二行回给调用方、服务日志里什么都没有——
     出错了却查不到在哪错的。"""
     logged = []
-    monkeypatch.setattr(browser_server.logs, "log", lambda msg, level="info": logged.append((level, msg)))
+    monkeypatch.setattr(logs, "log", lambda msg, level="info": logged.append((level, msg)))
     state = _make_state()
     state.proxy.current_url = "http://page.example/"     # 页面有内容：不在导航处提前出错
 
     async def _boom(*args, **kwargs):
         raise RuntimeError("something broke inside")
 
-    monkeypatch.setattr(browser_server, "_state", state)
-    monkeypatch.setattr(browser_server, "execute_commands", _boom)
-    monkeypatch.setattr(browser_server, "execute_check", _boom)
+    monkeypatch.setattr(app_state, "STATE", state)
+    monkeypatch.setattr(executor, "execute_commands", _boom)
+    monkeypatch.setattr(executor, "execute_check", _boom)
     req = _FakeReq({"commands": [{"action": "get_title"}], "type": "dom"})
-    resp = asyncio.run(getattr(browser_server, handler)(req))
+    resp = asyncio.run(getattr(routes, handler)(req))
     body = json.loads(resp.text)
     assert resp.status == 200 and body["ok"] is False            # 业务失败仍是 200
     assert body["error"] == f"{crash}: RuntimeError: something broke inside"
@@ -571,8 +583,8 @@ def test_close_idle_tabs_closes_stale_self_created_only():
 
 
 def test_recycle_idle_tabs_uses_session_active_tabs_as_protected(monkeypatch):
-    from browser_agent.server import Session
-    monkeypatch.setattr(browser_server, "TAB_IDLE_SEC", 60)
+    from browser_agent.app_state import Session
+    monkeypatch.setattr(app_state, "TAB_IDLE_SEC", 60)
     now = time.monotonic()
     p = _proxy_with_pages(
         pages={"s1::extra": None, "s1::t1": None, "user-tab": None},
@@ -586,7 +598,7 @@ def test_recycle_idle_tabs_uses_session_active_tabs_as_protected(monkeypatch):
 
 
 def test_recycle_idle_tabs_disabled_by_zero(monkeypatch):
-    monkeypatch.setattr(browser_server, "TAB_IDLE_SEC", 0)
+    monkeypatch.setattr(app_state, "TAB_IDLE_SEC", 0)
     now = time.monotonic()
     p = _proxy_with_pages(pages={"b": None}, adopted=set(), times={"b": now - 9999})
     s = AppState()
@@ -597,8 +609,8 @@ def test_recycle_idle_tabs_disabled_by_zero(monkeypatch):
 def test_recycle_idle_tabs_skips_inflight_session_pages(monkeypatch):
     """锁被持有（批在途）的会话名下页面整组跳过——批中途 switch_tab 的
     目标页要等批结束才回写 active_tab，期间不能被回收（并发竞态守卫）。"""
-    from browser_agent.server import Session
-    monkeypatch.setattr(browser_server, "TAB_IDLE_SEC", 60)
+    from browser_agent.app_state import Session
+    monkeypatch.setattr(app_state, "TAB_IDLE_SEC", 60)
     now = time.monotonic()
     p = _proxy_with_pages(pages={"s2::stale": None, "s2": None},
                           adopted=set(),
@@ -622,11 +634,11 @@ def test_maintenance_refuses_refresh_stop_and_auth_profiles(monkeypatch):
     stop（防与关停并发 stop）、auth/profiles（防排水期拉起浏览器）。"""
     s = AppState()
     s.maintenance = True
-    monkeypatch.setattr(browser_server, "_state", s)
-    for handler in (browser_server.handle_session_refresh,
-                    browser_server.handle_session_stop,
-                    browser_server.handle_auth_profiles):
-        resp = asyncio.run(browser_server._maintenance_middleware(
+    monkeypatch.setattr(app_state, "STATE", s)
+    for handler in (routes.handle_session_refresh,
+                    routes.handle_session_stop,
+                    routes.handle_auth_profiles):
+        resp = asyncio.run(routes.maintenance_middleware(
             _FakeReq(), handler))
         body = json.loads(resp.text)
         assert body["ok"] is False and body["maintenance"] is True, handler
@@ -635,13 +647,13 @@ def test_maintenance_refuses_refresh_stop_and_auth_profiles(monkeypatch):
 # ── /session/start：实例级配置只在冷启动生效 ─────────────────
 
 def _post_session_start(body):
-    return asyncio.run(browser_server.handle_session_start(_FakeReq(body)))
+    return asyncio.run(routes.handle_session_start(_FakeReq(body)))
 
 
 def test_session_start_ignores_instance_config_while_browser_is_running(monkeypatch):
     """浏览器已在运行：请求体里的实例级配置不生效、不落盘，并如实列出被忽略的键。"""
     state = _make_state()
-    monkeypatch.setattr(browser_server, "_state", state)
+    monkeypatch.setattr(app_state, "STATE", state)
     before = dict(state.config)
     body = {"session_id": "late", "base_url": "http://changed.example", "slow_mo": 77}
     resp = _post_session_start(body)
@@ -655,33 +667,54 @@ def test_session_start_ignores_instance_config_while_browser_is_running(monkeypa
 def test_session_start_without_instance_config_raises_no_warning(monkeypatch):
     """什么都没传的普通新会话：不再收到「实例级配置未生效」的警告。"""
     state = _make_state()
-    monkeypatch.setattr(browser_server, "_state", state)
+    monkeypatch.setattr(app_state, "STATE", state)
     out = json.loads(_post_session_start({"session_id": "plain"}).text)
     assert out["ok"] is True and "warning" not in out and "ignored" not in out
 
 
 def test_session_start_same_values_are_not_reported_as_ignored(monkeypatch):
     state = _make_state()
-    monkeypatch.setattr(browser_server, "_state", state)
+    monkeypatch.setattr(app_state, "STATE", state)
     body = {"session_id": "same", "base_url": state.config["base_url"], "headless": state.config["headless"]}
     out = json.loads(_post_session_start(body).text)
     assert out["ok"] is True and "ignored" not in out
 
 
-def test_session_start_applies_instance_config_on_cold_start(monkeypatch):
-    """浏览器未运行（冷启动）：实例级配置生效——这正是它唯一的用途。"""
+def test_session_start_passes_instance_config_only_to_the_cold_start(monkeypatch):
+    """浏览器未运行（冷启动）：请求带入的实例级配置交给这次拉起——且只交给它。
+    服务级配置分毫不动（以前是写进全局配置：浏览器空闲回收后，下一个会话的冷启动
+    就沿用了别人请求里的地址）。"""
     state = AppState()
-    monkeypatch.setattr(browser_server, "_state", state)
+    monkeypatch.setattr(app_state, "STATE", state)
     seen = {}
+    real_ensure = state.ensure_proxy
 
-    async def _ensure_session(sid, owner="", context_mode="isolated"):
-        seen["called"] = True
-        return None, False, None            # 让处理函数在应用配置后收尾
+    async def _ensure_proxy(launch=None):
+        seen["launch"] = launch
+        return await real_ensure(launch)
+    monkeypatch.setattr(state, "ensure_proxy", _ensure_proxy)
+    monkeypatch.setattr(app_state, "BrowserProxy", _LaunchedProxy)
+    before = dict(state.config)
+    out = json.loads(_post_session_start(
+        {"session_id": "cold", "base_url": "http://cold.example", "headless": True, "slow_mo": 9}).text)
+    assert out["ok"] is True and "ignored" not in out and "warning" not in out
+    assert seen["launch"] == {"base_url": "http://cold.example", "headless": True, "slow_mo": 9}
+    assert state.config == before                                # 服务级配置没被请求改写
+    assert state.browser_config["base_url"] == "http://cold.example"   # 当前浏览器的实际配置
+    assert out["base_url"] == "http://cold.example" and out["headless"] is True
 
-    monkeypatch.setattr(state, "ensure_session", _ensure_session)
-    out = json.loads(_post_session_start({"session_id": "cold", "slow_mo": 9, "viewport_w": 800}).text)
-    assert out["ok"] is False and seen["called"] is True
-    assert state.config["slow_mo"] == 9 and state.config["viewport_w"] == 800
+
+def test_running_browser_config_is_what_later_requests_are_compared_against(monkeypatch):
+    """浏览器已在运行：请求带的值与**正在运行的那个浏览器**比。值本来就一致就不算被忽略。"""
+    state = _make_state()
+    state.browser_config = {**state.config, "base_url": "http://launched.example", "headless": True}
+    monkeypatch.setattr(app_state, "STATE", state)
+    same = json.loads(_post_session_start({"session_id": "a", "base_url": "http://launched.example",
+                                           "headless": True}).text)
+    assert same["ok"] and "ignored" not in same
+    other = json.loads(_post_session_start({"session_id": "b", "base_url": "http://other.example",
+                                            "headless": False}).text)
+    assert other["ignored"] == ["base_url", "headless"] and "未生效" in other["warning"]
 
 
 # ── 配置 → 浏览器启动参数 ─────────────────────────────────
@@ -708,8 +741,8 @@ def test_ensure_proxy_forwards_the_whole_config_to_the_browser(monkeypatch, isol
             seen.update(kwargs)
             raise _Abort()
 
-    monkeypatch.setattr(browser_server, "_state", state)
-    monkeypatch.setattr(browser_server, "BrowserProxy", _Recorder)
+    monkeypatch.setattr(app_state, "STATE", state)
+    monkeypatch.setattr(app_state, "BrowserProxy", _Recorder)
     monkeypatch.setattr(bau, "check_system_resources", lambda: (True, ""))
     with pytest.raises(_Abort):
         asyncio.run(state.ensure_proxy())
@@ -719,7 +752,7 @@ def test_ensure_proxy_forwards_the_whole_config_to_the_browser(monkeypatch, isol
                     "record_video_dir": "/tmp/v", "record_har_path": "/tmp/v/a.har",
                     "no_storage": True, "no_sandbox": True, "ignore_https_errors": True,
                     "mode": "managed", "attach_dir": "", "cdp_endpoint": "",
-                    "stealth_enabled": False, "storage_guard": state._shared_context_refusal}
+                    "stealth_enabled": False, "storage_guard": state.shared_context_refusal}
     assert state.browser_error and "browser_error" not in seen   # 失败原因留在运行态
     assert state.browser_starting is False                        # 失败也要复位「启动中」
 
@@ -740,19 +773,77 @@ def test_browser_error_is_cleared_after_a_successful_launch(monkeypatch):
         async def start(self):
             pass
 
-    monkeypatch.setattr(browser_server, "_state", state)
-    monkeypatch.setattr(browser_server, "BrowserProxy", _Working)
+    monkeypatch.setattr(app_state, "STATE", state)
+    monkeypatch.setattr(app_state, "BrowserProxy", _Working)
     asyncio.run(state.ensure_proxy())
     assert state.proxy is not None and state.browser_error is None
+
+
+class _LaunchedProxy(FakeProxy):
+    """ensure_proxy 成功路径需要的最小替身：带 start()，且已有 default context 与初始页。"""
+
+    def __init__(self, **kwargs):
+        super().__init__()
+        default_ctx = FakeContext("default")
+        self._contexts["default"] = default_ctx
+        self._pages["default"] = FakePage(default_ctx)
+        self._active_tab = "default"
+
+    async def start(self):
+        pass
+
+
+class _AttachedProxy(_LaunchedProxy):
+    mode = "attach"          # 连的是用户的浏览器：不归我们回收
+
+
+def _launch_with(monkeypatch, proxy_cls, snapshot):
+    """走一遍真实的 ensure_proxy（成功路径），进程表用给定的快照替代。"""
+    state = AppState()
+    monkeypatch.setattr(app_state, "STATE", state)
+    monkeypatch.setattr(app_state, "BrowserProxy", proxy_cls)
+    monkeypatch.setattr(proc_tree, "snapshot_tree", lambda server_pid: dict(snapshot))
+    asyncio.run(state.ensure_proxy())
+    return state
+
+
+def test_attach_launch_records_only_the_driver_and_survives_an_empty_snapshot(monkeypatch):
+    """attach 模式连的是用户日常浏览器：只有 driver 是本服务拉起的，登记里不该出现浏览器。
+    这一步以前在浏览器连上之后对空记录取键抛 KeyError：浏览器已连上，请求却报失败——
+    认不出进程树时登记为空树即可，绝不能把一次成功的启动变成失败。"""
+    state = _launch_with(monkeypatch, _AttachedProxy, {})      # 完全认不出：空 dict
+    assert state.proxy is not None and state.browser_error is None
+    assert records.current_tree() == records.empty_tree()
+
+    state = _launch_with(monkeypatch, _AttachedProxy, {"driver_pid": 11, "browser_pid": 0, "profile_dir": ""})
+    assert records.current_tree() == {**proc_tree.empty_tree(), "driver_pid": 11}
+    with open(records.path_for(state.config["port"]), encoding="utf-8") as f:
+        info = json.load(f)
+    assert info["pid"] == os.getpid() and info["instance_id"] == instance.INSTANCE_ID
+    assert info["tree"] == {**proc_tree.empty_tree(), "driver_pid": 11}
+
+
+def test_managed_launch_records_the_tree_in_the_instance_record(monkeypatch):
+    seen = {}
+    monkeypatch.setattr(proc_tree, "reap_tree",
+                        lambda tree: seen.update(reaped=dict(tree)) or [])
+    monkeypatch.setattr(records, "_tree", {"driver_pid": 1, "browser_pid": 2, "profile_dir": "/old"})
+    state = _launch_with(monkeypatch, _LaunchedProxy, {
+        "driver_pid": 11, "browser_pid": 12, "profile_dir": "/tmp/playwright_chromiumdev_profile-t"})
+    assert seen["reaped"] == {"driver_pid": 1, "browser_pid": 2, "profile_dir": "/old"}  # 上一次的登记先被核一遍
+    assert records.current_tree() == {**proc_tree.empty_tree(), "driver_pid": 11, "browser_pid": 12,
+                                      "profile_dir": "/tmp/playwright_chromiumdev_profile-t"}
+    with open(records.path_for(state.config["port"]), encoding="utf-8") as f:
+        assert json.load(f)["tree"] == records.current_tree()
 
 
 def test_status_exposes_browser_error_and_config_sources(monkeypatch):
     state = _make_state()
     state.browser_error = "Executable doesn't exist"
     state.config.update({"config_file": "/x/browser_agent.yaml", "headless_auto": True})
-    monkeypatch.setattr(browser_server, "_state", state)
+    monkeypatch.setattr(app_state, "STATE", state)
     monkeypatch.setattr(state.proxy, "current_url", None, raising=False)
     monkeypatch.setattr(state.proxy, "sandbox_info", lambda: None, raising=False)
-    out = json.loads(asyncio.run(browser_server.handle_status(_FakeReq())).text)
+    out = json.loads(asyncio.run(routes.handle_status(_FakeReq())).text)
     assert out["browser_error"] == "Executable doesn't exist"
     assert out["config_file"] == "/x/browser_agent.yaml" and out["headless_auto"] is True

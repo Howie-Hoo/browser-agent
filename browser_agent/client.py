@@ -1,61 +1,96 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
+"""浏览器代理客户端 (Browser Agent Client) — 与服务通信的 Python API，AI 代理的标准入口。
+
+    from browser_agent.client import BrowserAgentClient
+    client = BrowserAgentClient(port=7788, base_url="http://localhost:3000")
+    client.ensure_service_running()
+    report = client.run(commands)
+    client.shutdown()
+
+命令行界面在 cli.py（pip 安装后的 browser-agent-client）；`python -m browser_agent.client`
+同样进入命令行界面。
 """
-浏览器代理客户端 (Browser Agent Client)
-AI 代理与浏览器代理服务通信的标准入口。
-
-CLI（pip 安装后为 browser-agent-client；未安装用 python -m browser_agent.client）：
-  browser-agent-client status
-  browser-agent-client start [--url=http://...] [--headless] [--port=7788]
-  browser-agent-client run <json文件或JSON字符串>
-  browser-agent-client check <类型>
-  browser-agent-client reset
-  browser-agent-client stop-session        关闭本客户端会话（多任务共享服务时用它代替 shutdown）
-  browser-agent-client sites               列出已积累的站点经验
-  browser-agent-client sites <域名或URL>   读取该站点经验
-  browser-agent-client find-url [关键词…] [--only bookmarks|history] [--browser <名>]
-                                [--limit N] [--since 1d|7h|YYYY-MM-DD] [--sort recent|visits]
-                                          本地检索浏览器书签/历史（内部系统、之前看过的页面）
-  browser-agent-client attach --discover   列出可附着的本机浏览器（含远程调试开关状态）
-  browser-agent-client attach --probe <文件夹>  探测清单外浏览器（应用数据根目录下的文件夹名）
-  browser-agent-client attach <数据目录>   保存附着偏好并以 attach 模式启动服务
-  browser-agent-client attach --forget     清除附着偏好
-  browser-agent-client shutdown
-
-退出码（agent 可据此分支，不必解析输出文本）：
-  0  成功
-  1  硬失败（服务未起 / 命令批失败 / 参数错误）
-  2  需要用户动作——服务已在但浏览器未连上（attach 等待授权弹窗、目标浏览器
-     未开/未开调试开关）；处理完用户侧重试即可
-
-Python API：
-  from browser_agent.client import BrowserAgentClient
-  client = BrowserAgentClient(port=7788, base_url="http://localhost:3000")
-  client.ensure_service_running()
-  report = client.run(commands)
-  client.shutdown()
-"""
-import sys
 import json
 import os
+import subprocess
+import sys
 import time
 import uuid
-import subprocess
 from typing import Optional, Union
 
 from . import SERVICE_NAME as _SERVICE_NAME
-from .config import ATTACH, MANAGED, ConfigError, resolve_config
-from .utils import SERVER_DRAIN_SEC, check_system_resources, use_utf8_stdio
+from .config import ATTACH, MANAGED, resolve_config
+from .utils import SERVICE_EXIT_STUCK_SEC, check_system_resources, use_utf8_stdio
 
 use_utf8_stdio()
 
 _PKG_DIR = os.path.dirname(os.path.abspath(__file__))
 
+# 等服务进程应答的窗口（每 0.5s 探一次）
+SERVICE_READY_SEC = 30.0
+_POLL_SEC = 0.5
+# 重启时等旧实例退出的余量（加在服务退出最长时限 SERVICE_EXIT_STUCK_SEC 之上）
+RESTART_MARGIN_SEC = 5
+# 我们拉起的服务进程因「端口被占」退出后，等端口上那台（同时冷启动的另一个会话拉起的）
+# 服务开始应答的窗口；探测用短超时——只认已经在应答的，不为慢启动干等
+CONCURRENT_START_GRACE_SEC = 6.0
+_ANSWER_PROBE_SEC = 0.5
+# managed 就绪窗口：Chromium 冷启动一般 1–3 秒，给足余量
+MANAGED_READY_SEC = 60.0
 
-def _attach_pending(status: Optional[dict]) -> bool:
-    """「attach 且浏览器未连上」谓词——/status 字段知识的单点（三个调用方共用）。"""
-    return bool(status and status.get("browser_mode") == "attach"
-                and not status.get("browser_active"))
+# 端口上是谁（/status 的结论，四个调用方共用一套判断）
+DOWN, OURS, CLOSING, FOREIGN = "down", "ours", "closing", "foreign"
+
+try:
+    import httpx
+except ImportError:
+    print("[错误] 缺少 httpx，请执行: pip install httpx", file=sys.stderr)
+    sys.exit(1)
+
+
+def _log(msg: str) -> None:
+    print(f"[客户端] {msg}", flush=True)
+
+
+def _err(msg: str) -> None:
+    print(f"[错误] {msg}", file=sys.stderr, flush=True)
+
+
+def classify(status: Optional[dict]) -> str:
+    """端口上是谁：ours 本服务在跑 / closing 本服务正在关停 / foreign 别的服务 / down 没有应答。"""
+    if status is None:
+        return DOWN
+    if status.get("service") != _SERVICE_NAME:
+        return FOREIGN
+    return CLOSING if status.get("maintenance") else OURS
+
+
+def attach_pending(status: Optional[dict]) -> bool:
+    """「attach 且浏览器未连上」谓词——/status 字段知识的单点（就绪等待与退出码判定共用）。"""
+    return bool(status and status.get("service") == _SERVICE_NAME
+                and status.get("browser_mode") == "attach" and not status.get("browser_active"))
+
+
+def _ready_message(status: dict) -> str:
+    """浏览器就绪的提示语。attach 的「浏览器已附着 ✓」是文档与手工验证清单里的
+    标准措辞（agent 与用户都认它），不要改掉。"""
+    if status.get("browser_mode") == "attach":
+        return "浏览器已附着 ✓（登录态可用）"
+    return "浏览器已就绪 ✓"
+
+
+def _env_seconds(name: str, default: float) -> float:
+    """环境变量形式的秒数窗口（坏值回默认值——窗口坏了不该让启动直接失败）。"""
+    try:
+        return float(os.getenv(name, str(default)))
+    except ValueError:
+        return default
+
+
+def attach_ready_sec() -> float:
+    """attach 就绪窗口：新式开关下每条新调试连接都要用户在浏览器点「允许」。"""
+    return _env_seconds("BROWSER_AGENT_ATTACH_READY_SEC", 20.0)
 
 
 def _server_env() -> dict:
@@ -70,43 +105,8 @@ def _server_env() -> dict:
     return env
 
 
-def _env_seconds(name: str, default: float) -> float:
-    """环境变量形式的秒数窗口（坏值回默认值——窗口坏了不该让启动直接失败）。"""
-    try:
-        return float(os.getenv(name, str(default)))
-    except ValueError:
-        return default
-
-
-# attach 就绪窗口：新式开关下每条新调试连接都要用户在浏览器点「允许」
-def _attach_ready_sec() -> float:
-    return _env_seconds("BROWSER_AGENT_ATTACH_READY_SEC", 20.0)
-
-
-# managed 就绪窗口：Chromium 冷启动一般 1–3 秒，给足余量
-MANAGED_READY_SEC = 60.0
-
-try:
-    import httpx
-except ImportError:
-    print("[错误] 缺少 httpx，请执行: pip install httpx", file=sys.stderr)
-    sys.exit(1)
-
-
-def _log(msg: str):
-    print(f"[客户端] {msg}", flush=True)
-
-
-def _err(msg: str):
-    print(f"[错误] {msg}", file=sys.stderr, flush=True)
-
-
-# ─────────────────────────────────────────────────────────
-# Client
-# ─────────────────────────────────────────────────────────
 class BrowserAgentClient:
-    """
-    浏览器代理客户端（AI 代理与服务通信的标准入口）。
+    """浏览器代理客户端（AI 代理与服务通信的标准入口）。
 
     参数：
         port:       服务端口。缺省 None = 按配置解析（显式给出 > 环境变量 > 配置文件
@@ -190,27 +190,42 @@ class BrowserAgentClient:
         :param launch: 本次启动额外显式下发的配置（`attach <目录 / 端点>` 用）。
         :returns: True = 浏览器可用；False = 起不来或没等到（原因已打到输出里）。
         """
-        s = self.get_status()
-        if s is not None and s.get("service") == _SERVICE_NAME:
+        status = self.get_status()
+        verdict = classify(status)
+        if verdict == OURS:
             _log("服务已在运行")
             # 维持「返回 True = 浏览器真可用」的契约：浏览器没连上（attach 等授权）
             # 或已被空闲回收时，在这里补一次就绪等待 / 重新拉起，不假成功
-            return self._await_browser_ready(s)
+            return self._await_browser_ready(status)
+        if verdict == CLOSING:
+            # 排水中的旧实例不能当成「已在运行」复用：它马上就要退出，带过去的新配置也不会生效
+            _err(f"端口 {self.port} 上的服务正在关停（排水排除在途命令批），等它退出后再启动")
+            return False
+        if verdict == FOREIGN:
+            _err(f"端口 {self.port} 已被其他服务占用，不启动")
+            return False
 
-        overrides = {**self.overrides, **(launch or {})}
-        attach_mode = overrides.get("mode") == ATTACH
-        if not attach_mode and resolve_config(overrides).mode == MANAGED:
+        cfg = resolve_config({**self.overrides, **(launch or {})})
+        if cfg.mode == MANAGED:
             # 资源预检 fail-fast：低配机器余量不足时拒绝拉起 Chromium，防整机被压垮。
             # attach 模式不拉浏览器、几乎零内存开销，跳过预检
             ok, detail = check_system_resources()
             if not ok:
                 _log(f"资源预检未通过：{detail}")
                 return False
+        # 启动日志报的是**解析后**的地址与模式（配置文件里的也是它们）：以前报的是 client
+        # 自己的参数，配置成 attach 时日志写着「有头」，服务却按 attach 起了
+        _log(f"启动服务 → :{cfg.port} | {cfg.base_url} | "
+             f"{'attach' if cfg.mode == ATTACH else ('无头' if cfg.headless else '有头')}")
 
-        _log(f"启动服务 → :{self.port} | {self.base_url or '地址由服务端配置决定'} | "
-             f"{'attach' if attach_mode else ('无头' if self.headless else '有头')}")
-        # 只下发显式给出的实例级配置：没给的不传，服务端按配置文件 / 偏好 / 默认值决定
-        cmd = [sys.executable, "-m", "browser_agent.server", f"--port={self.port}"]
+        proc = self._spawn_server(self._launch_command(cfg.port, launch))
+        self.started_by_me = True
+        return self._await_service(proc)
+
+    def _launch_command(self, port: int, launch: Optional[dict]) -> list:
+        """拉起服务的命令行：只下发显式给出的实例级配置，没给的不传（服务端按配置
+        文件 / 偏好 / 默认值决定）。端口必给——client 要靠它通信。"""
+        cmd = [sys.executable, "-m", "browser_agent.server", f"--port={port}"]
         if self.base_url:
             cmd.append(f"--url={self.base_url}")
         if self.slow_mo is not None:
@@ -224,7 +239,10 @@ class BrowserAgentClient:
                 cmd.append(f"--cdp-endpoint={launch['cdp_endpoint']}")
             elif launch.get("mode") == ATTACH and not launch.get("attach_dir"):
                 cmd.append("--attach")
+        return cmd
 
+    @staticmethod
+    def _spawn_server(cmd: list):
         # 独立进程组/会话：服务与启动它的终端解耦（关终端/退出 agent 会话不带走
         # 共享服务），也让「精确清理整棵进程树」（server → playwright driver →
         # Chromium）成为可能——服务日志由自身写入 ~/.browser-agent/logs/，不依赖 stdout
@@ -236,19 +254,64 @@ class BrowserAgentClient:
             kwargs["start_new_session"] = True
         kwargs["stdout"] = subprocess.DEVNULL
         kwargs["stderr"] = subprocess.DEVNULL
+        return subprocess.Popen(cmd, env=_server_env(), **kwargs)
 
-        subprocess.Popen(cmd, env=_server_env(), **kwargs)
-        self.started_by_me = True
-
-        for i in range(60):
-            time.sleep(0.5)
+    def _await_service(self, proc) -> bool:
+        """等服务应答，再等浏览器就绪。服务进程先退出了（端口被占、配置有误、缺依赖…）
+        就立即带原因失败——不必空等满窗口，再报一句笼统的「启动超时」。"""
+        for i in range(int(SERVICE_READY_SEC / _POLL_SEC)):
+            time.sleep(_POLL_SEC)
+            exited = proc.poll() is not None
             if self.is_running():
-                _log(f"服务就绪 ✓ ({(i+1)*0.5:.1f}s)")
+                if exited:
+                    # 我们拉起的进程已经退出，端口上应答的是同时启动的另一个会话拉起的那台：
+                    # 复用它，但「谁拉起谁清理」的事实要说准——它不是本进程拉起的
+                    _log("端口上已是同时启动的另一个服务实例：直接复用")
+                    self.started_by_me = False
+                else:
+                    _log(f"服务就绪 ✓ ({(i + 1) * _POLL_SEC:.1f}s)")
                 return self._await_browser_ready()
-        _err("服务启动超时（30s）")
-        from . import logs
-        _err(f"服务日志: {logs.log_path()}（启动/连接失败原因见此文件）")
+            if exited:
+                return self._server_exited(proc)
+        _err(f"服务启动超时（{SERVICE_READY_SEC:.0f}s 内未应答）")
+        self._show_log_tail()
         return False
+
+    def service_answers(self) -> bool:
+        """端口上是否有本服务在应答（短超时探测）。"""
+        try:
+            r = self._http.get(f"{self._base}/status", timeout=_ANSWER_PROBE_SEC)
+            return r.json().get("service") == _SERVICE_NAME
+        except Exception:
+            return False
+
+    def _server_exited(self, proc) -> bool:
+        """我们拉起的服务进程退出了。
+
+        退出码 2 是服务端判定「配置有误或端口被占」。配置这边已用同一套规则校验过，
+        所以多半是端口：两个会话同时冷启动时端口归先拿到的那台，我们这台只是绑定
+        失败——等一等，那台一开始应答就直接复用，不必让调用方吃一次假失败。
+        没等到就带退出码与日志末尾如实失败。
+        """
+        if proc.returncode == 2:
+            deadline = time.monotonic() + CONCURRENT_START_GRACE_SEC
+            while time.monotonic() < deadline:
+                if self.service_answers():
+                    _log("端口已被同时启动的另一个服务实例占用：那台已在应答，直接复用")
+                    self.started_by_me = False       # 在跑的那台不是本进程拉起的
+                    return self._await_browser_ready()
+                time.sleep(_POLL_SEC)
+        _err(f"服务进程启动失败（退出码 {proc.returncode}）")
+        self._show_log_tail()
+        return False
+
+    def _show_log_tail(self) -> None:
+        """服务起不来时把日志末尾带出来：client 拉起的服务 stderr 是丢弃的，这个端口的
+        实例日志是原因唯一的去处，agent 不必再去翻。"""
+        from . import logs
+        _err(f"服务日志: {logs.log_path(self.port)}")
+        for line in logs.tail(self.port):
+            _err(f"  {line}")
 
     def _await_browser_ready(self, status: Optional[dict] = None) -> bool:
         """等浏览器真正可用——两种模式一个口径，返回 True 才算 `start` 成功。
@@ -263,10 +326,10 @@ class BrowserAgentClient:
         """
         s = status if status is not None else self.get_status()
         if s and s.get("browser_active"):
-            _log("浏览器已就绪 ✓")
+            _log(_ready_message(s))
             return True
         attach = bool(s and s.get("browser_mode") == "attach")
-        ready_sec = _attach_ready_sec() if attach else MANAGED_READY_SEC
+        ready_sec = attach_ready_sec() if attach else MANAGED_READY_SEC
         # 触发连接 / 拉起：default 会话的建立即发起 CDP 附着或 Chromium 冷启动
         # （attach 的授权窗口最长 120s 在服务侧）；浏览器已被空闲回收时也走这里
         try:
@@ -280,7 +343,7 @@ class BrowserAgentClient:
         while time.monotonic() < deadline:
             s = self.get_status()
             if s and s.get("browser_active"):
-                _log("浏览器已就绪 ✓（登录态可用）" if attach else "浏览器已就绪 ✓")
+                _log(_ready_message(s))
                 return True
             if not attach and s and s.get("browser_error") and not s.get("browser_starting"):
                 _err(f"浏览器启动失败：{s['browser_error']}")
@@ -305,7 +368,7 @@ class BrowserAgentClient:
                      "服务保持运行：完成授权或打开目标浏览器后，下一个请求会自动重试")
             from . import logs
             _err(f"排障: browser-agent-client attach --discover 查看状态；"
-                 f"服务日志 {logs.log_path()}")
+                 f"服务日志 {logs.log_path(self.port)}")
         else:
             _err(f"浏览器在 {ready_sec:.0f}s 内未就绪；服务保持运行，稍后重试或查看服务日志")
         return False
@@ -313,16 +376,15 @@ class BrowserAgentClient:
     def ensure_service_running(self) -> bool:
         """检测 → 验证服务身份 → 按需自动启动（AI 代理发命令前的标准调用）。"""
         status = self.get_status()
-        if status is not None:
-            if status.get("service") == _SERVICE_NAME:
-                _log(f"服务已就绪（会话: {status.get('session_id','-')}）")
-                return True
+        verdict = classify(status)
+        if verdict == OURS:
+            _log(f"服务已就绪（会话: {status.get('session_id', '-')}）")
+            return True
+        if verdict == FOREIGN:
             _err(f"端口 {self.port} 已被其他服务占用（service={status.get('service')}）")
             return False
-
         if not self.auto_start:
-            return True # 在不自启动的调试模式下，始终放行进行 HTTP 尝试
-
+            return True  # 在不自启动的调试模式下，始终放行进行 HTTP 尝试
         return self.start_service()
 
     # ── 执行 ──────────────────────────────────────────────
@@ -359,12 +421,17 @@ class BrowserAgentClient:
         except Exception as e:
             return {"ok": False, "error": f"服务通信异常: {e}", "steps": [], "screenshots": [], "errors": []}
 
+        self._report_outcome(result)
+        return result
+
+    @staticmethod
+    def _report_outcome(result: dict) -> None:
+        """把服务的结果要点打出来。会话级失败（浏览器启动失败 / 排队超时 / 执行崩溃…）
+        没有 summary：原因必须打出来，不能只留一个非零退出码让 agent 无从下手。"""
         summary = result.get("summary")
         if summary:
             _log(summary)
         if not result.get("ok") and result.get("error"):
-            # 会话级失败（浏览器启动失败 / 排队超时 / 执行崩溃…）没有 summary：
-            # 原因必须打出来，不能只留一个非零退出码让 agent 无从下手
             _err(result["error"])
         if result.get("report_file"):
             _log(f"报告: {result['report_file']}")
@@ -373,7 +440,6 @@ class BrowserAgentClient:
         for s in result.get("steps", []):
             if not s.get("ok"):
                 _err(f"  步骤 {s['step']} [{s['action']}] 失败: {s.get('error','')}")
-        return result
 
     def check(self, check_type: str = "full") -> dict:
         """运行预设检验套件：full | panels | dom | perf | a11y | interact | all"""
@@ -390,15 +456,7 @@ class BrowserAgentClient:
         except Exception as e:
             return {"ok": False, "error": str(e)}
 
-        summary = result.get("summary")
-        if summary:
-            _log(summary)
-        if not result.get("ok") and result.get("error"):
-            # 会话级失败（浏览器启动失败 / 排队超时 / 执行崩溃…）没有 summary：
-            # 原因必须打出来，不能只留一个非零退出码让 agent 无从下手
-            _err(result["error"])
-        if result.get("report_file"):
-            _log(f"报告: {result['report_file']}")
+        self._report_outcome(result)
         return result
 
     def session_start(self, url: str = "", context: Optional[str] = None) -> dict:
@@ -406,11 +464,13 @@ class BrowserAgentClient:
 
         :param context: "isolated"（默认）或 "user"（共享 default context；
                         attach 模式=用户真实 profile，登录态免费）
+        实例级配置只下发显式给出的；它们只在该请求触发浏览器冷启动时生效（浏览器
+        已在运行时不采用），响应以 `ignored` + `warning` 如实列出没被采用的键。
         """
         if not self.ensure_service_running():
             return {"ok": False, "error": "服务未运行"}
         payload = {"session_id": self.session_id, "owner": self.owner}
-        # 同 start_service：只下发显式给出的实例级配置（服务端按「键在场才采用」处理）
+        # 同 start_service：只下发显式给出的实例级配置
         target_url = url or self.base_url
         if target_url:
             payload["base_url"] = target_url.rstrip("/")
@@ -533,11 +593,16 @@ class BrowserAgentClient:
 
         关停是实例身份门控的维护操作：先 GET /status 取当前 instance_id，
         再随关停请求提交——服务被替换过（旧 id 失配）会得到 409 而不是误杀新实例。
+        端口上不是本服务就不发请求：别人的服务不归这里关。
         """
         status = self.get_status()
-        if status is None:
+        verdict = classify(status)
+        if verdict == DOWN:
             _log("服务未运行")
             return True
+        if verdict == FOREIGN:
+            _err(f"端口 {self.port} 上不是本服务（service={status.get('service')}），不动它")
+            return False
         _log("关闭服务...")
         try:
             r = self._http.post(f"{self._base}/shutdown",
@@ -548,20 +613,29 @@ class BrowserAgentClient:
             return False
 
     def restart_service(self, launch: Optional[dict] = None) -> bool:
-        """关闭并重启整个服务（用于切换附着目标 / headless 等实例级配置）。
+        """关闭并重启整个服务（用于切换附着目标等实例级配置）。
 
         :param launch: 透传给 start_service 的显式配置。
         """
-        if not self.is_running():
-            return self.start_service(launch)
-        _log("重启服务...")
-        self.shutdown()
+        verdict = classify(self.get_status())
+        if verdict not in (OURS, CLOSING):
+            return self.start_service(launch)       # 没在跑：起一台；端口是别人的：如实拒绝
+        if verdict == OURS:
+            _log("重启服务...")
+            self.shutdown()
+        # CLOSING：它已经在关停了（比如别的会话刚发的 shutdown），不必再发一次——
+        # 但要等它真正退出，新实例才绑得上端口
         # 等旧实例真正退出再启动：排水期间 /status 仍应答（维护态设计），
         # 固定 sleep 会把排水中的旧服务误判为「已在运行」→ 假成功、后继无人
-        deadline = time.time() + SERVER_DRAIN_SEC + 15  # 服务排水上限 + 浏览器关闭余量
-        while time.time() < deadline:
-            if self.get_status() is None:
-                break
+        window = SERVICE_EXIT_STUCK_SEC + RESTART_MARGIN_SEC      # 服务退出最长时限 + 余量
+        deadline = time.monotonic() + window
+        while self.get_status() is not None:
+            if time.monotonic() >= deadline:
+                # 旧实例到期没退出（多半卡在关停排水）：如实失败。把它当成「已在运行」
+                # 复用会报出一个假成功——它连的还是旧目标，而且马上就要退出
+                _err(f"旧服务未在 {window:.0f}s 内退出（仍处于关停排水），未重启；"
+                     f"稍后重试，或用 browser-agent-cleanup --port {self.port} 处理")
+                return False
             time.sleep(0.3)
         return self.start_service(launch)
 
@@ -588,199 +662,7 @@ class BrowserAgentClient:
         raise ValueError(f"无法解析命令类型: {type(commands)}")
 
 
-# ─────────────────────────────────────────────────────────
-# CLI
-# ─────────────────────────────────────────────────────────
-# 取值型旗标：支持 "--flag 值" 与 "--flag=值" 两种写法（文档示例用空格式）
-_VALUE_FLAGS = {"--port", "--url", "--slow-mo", "--only", "--browser",
-                "--limit", "--since", "--sort", "--probe"}
-
-
-def _parse_args(args):
-    sub = args[0] if args else "status"
-    # url / slow_mo 缺省 None：不传就不覆盖服务端配置（browser.base_url / browser.slow_mo）；
-    # --headless 保持「无头即无延迟」的既有语义，显式下发 slow_mo=0
-    # port / url / slow_mo 缺省 None：不传就按配置文件解析（server.port / browser.base_url / slow_mo）
-    pos, opts = [], {"port": None, "url": None, "headless": False, "slow_mo": None}
-    i = 1
-    while i < len(args):
-        a = args[i]
-        if a == "--headless":
-            opts["headless"] = True; opts["slow_mo"] = 0
-        elif a.startswith("--"):
-            name, sep, val = a.partition("=")
-            if not sep and name in _VALUE_FLAGS and i + 1 < len(args):
-                val = args[i + 1]  # 空格式取值
-                i += 1
-            if sep or val:
-                if name == "--port":
-                    opts["port"] = int(val)
-                elif name == "--slow-mo":
-                    opts["slow_mo"] = int(val)
-                elif name in ("--url", "--only", "--browser", "--since",
-                              "--sort", "--probe", "--limit"):
-                    # limit 保持字符串：int 校验统一交给 from_params（坏值干净报错）
-                    opts[name.lstrip("-").replace("-", "_")] = val
-        elif a.startswith("http://") or a.startswith("https://"):
-            opts["url"] = a
-        elif not a.startswith("-"):
-            pos.append(a)
-        i += 1
-    return sub, pos, opts
-
-
-def _print_find_url(result: dict, sort: str = "recent") -> None:
-    """格式化输出本地检索结果（书签/历史分节，| 分隔字段）。"""
-    if not result.get("ok"):
-        _err(result.get("error", "检索失败"))
-        if result.get("remedy"):
-            _log(f"处理步骤: {result['remedy']}")
-        return
-    bookmarks = result.get("bookmarks", [])
-    history = result.get("history", [])
-    if bookmarks:
-        print(f"[书签] {len(bookmarks)} 条")
-        for b in bookmarks:
-            segs = [b.get("name") or "(无标题)", b.get("url", "")]
-            if b.get("folder"):
-                segs.append(b["folder"])
-            print("  " + " | ".join(segs))
-    if bookmarks and history:
-        print()
-    if history:
-        print(f"[历史] {len(history)} 条（{'按访问次数' if sort == 'visits' else '按最近访问'}）")
-        for h in history:
-            segs = [h.get("title") or "(无标题)", h.get("url", ""),
-                    h.get("visited_at_iso", "")]
-            if h.get("visit_count", 0) > 1:
-                segs.append(f"visits={h['visit_count']}")
-            print("  " + " | ".join(segs))
-    if not bookmarks and not history:
-        print("（无匹配结果）")
-
-
-def _needs_user_action(client: "BrowserAgentClient") -> bool:
-    """服务已在但浏览器未连上（attach 等授权/目标浏览器不可用）→ 退出码 2。"""
-    s = client.get_status()
-    return bool(s and s.get("service") == _SERVICE_NAME and _attach_pending(s))
-
-
-def main():
-    args = sys.argv[1:]
-    if not args:
-        print(__doc__)
-        sys.exit(0)
-
-    sub, pos, opts = _parse_args(args)
-
-    # 要与服务打交道的子命令：配置有问题在这里就报错（退出码 2 + 指明哪一项），
-    # 不带着错误配置去启动任何东西。纯本地操作（find-url、attach 的发现 / 探测 / 清除
-    # 偏好）不依赖服务配置，不受影响
-    local_only = sub == "find-url" or (
-        sub == "attach" and any(a in args[1:] for a in ("--discover", "--probe", "--forget")))
-    if not local_only:
-        try:
-            resolve_config({"port": opts["port"], "base_url": opts["url"], "slow_mo": opts["slow_mo"]})
-        except ConfigError as e:
-            _err(f"配置有误：{e}")
-            sys.exit(2)
-
-    with BrowserAgentClient(
-        port=opts["port"], base_url=opts["url"],
-        headless=opts["headless"], slow_mo=opts["slow_mo"],
-    ) as client:
-        if sub == "status":
-            s = client.get_status()
-            if s:
-                print(json.dumps(s, ensure_ascii=False, indent=2))
-            else:
-                print(f"服务未运行（端口 {opts['port']}）")
-                sys.exit(1)
-
-        elif sub == "start":
-            if client.start_service():
-                sys.exit(0)
-            sys.exit(2 if _needs_user_action(client) else 1)
-
-        elif sub == "run":
-            if not pos:
-                _err("用法: browser-agent-client run <json文件或JSON字符串>")
-                sys.exit(1)
-            result = client.run(pos[0])
-            sys.exit(0 if result.get("ok") else 1)
-
-        elif sub == "check":
-            result = client.check(pos[0] if pos else "full")
-            sys.exit(0 if result.get("ok") else 1)
-
-        elif sub == "shutdown":
-            sys.exit(0 if client.shutdown() else 1)
-
-        elif sub == "reset":
-            result = client.reset_session()
-            sys.exit(0 if result.get("ok") else 1)
-
-        elif sub == "stop-session":
-            result = client.stop_session()
-            sys.exit(0 if result.get("ok") else 1)
-
-        elif sub == "sites":
-            if pos:
-                result = client.read_site(pos[0])
-                if result.get("matched"):
-                    print(f"# {result['domain']}（更新于 {result.get('updated','-')}，匹配方式 {result.get('match_type')}）")
-                    print(result.get("content", "（无内容）"))
-                else:
-                    print(json.dumps(result, ensure_ascii=False, indent=2))
-            else:
-                result = client.sites()
-                print(json.dumps(result, ensure_ascii=False, indent=2))
-            sys.exit(0 if result.get("ok") else 1)
-
-        elif sub == "find-url":
-            result = client.find_url(
-                pos, only=opts.get("only"), browser=opts.get("browser"),
-                limit=opts.get("limit", 20), since=opts.get("since"),
-                sort=opts.get("sort", "recent"))
-            _print_find_url(result, sort=opts.get("sort", "recent"))
-            sys.exit(0 if result.get("ok") else 1)
-
-        elif sub == "attach":
-            # --discover 列出本机浏览器；--probe 探测清单外浏览器（空格/等值两种
-            # 写法都经 _parse_args 归一为 opts["probe"]）；--forget 清除偏好；
-            # 带参数 = 保存偏好并启动
-            discover = "--discover" in args[1:]
-            forget = "--forget" in args[1:]
-            probe = opts.get("probe")  # 空格/等值两种写法已由 _parse_args 归一
-            if discover:
-                res = client.attach_discover()
-                print(json.dumps(res, ensure_ascii=False, indent=2))
-                sys.exit(0)
-            if probe is not None or "--probe" in args[1:]:
-                folder = probe or (pos[0] if pos else "")
-                if not folder:
-                    _err("用法: browser-agent-client attach --probe <应用数据根目录下的文件夹>")
-                    sys.exit(1)
-                res = client.attach_probe(folder)
-                print(json.dumps(res, ensure_ascii=False, indent=2))
-                sys.exit(0 if res.get("ok") else 1)
-            if forget:
-                from . import browser_attach
-                browser_attach.save_preference(attach_dir="", cdp_endpoint="")
-                _log("附着偏好已清除（下次 start 按配置文件 / 环境变量指定的模式启动，"
-                     "都没写就是 managed 模式）")
-                sys.exit(0)
-            target = pos[0] if pos else ""
-            if client.attach(target):
-                sys.exit(0)
-            sys.exit(2 if _needs_user_action(client) else 1)
-
-        else:
-            _err(f"未知子命令: {sub}")
-            print("可用: status | start | run | check | reset | stop-session | sites | "
-                  "find-url | attach | shutdown")
-            sys.exit(1)
-
-
 if __name__ == "__main__":
-    main()
+    from .cli import main as _cli_main
+
+    sys.exit(_cli_main())

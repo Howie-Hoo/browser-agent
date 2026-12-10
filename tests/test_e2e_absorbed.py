@@ -120,8 +120,8 @@ def test_status_instance_identity_fields(svc):
     assert s1["maintenance"] is False
     assert s1["pid"] == svc.proc.pid, "pid 应为服务进程真实 pid"
     # revision 与测试进程按同一算法计算的一致（同一份源码）
-    import browser_agent.server as bs
-    assert s1["revision"] == bs._RUNNING_REVISION
+    from browser_agent import instance
+    assert s1["revision"] == instance.REVISION
 
 
 # ── maintenance：排水期拒新批（确定性构造）────────────────

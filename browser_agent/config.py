@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import os
 import sys
+import urllib.parse
 from dataclasses import asdict, dataclass
 from typing import Any, Callable, Mapping, Optional
 
@@ -56,9 +57,32 @@ _BOOL = _Spec("布尔值（true / false）", lambda v: isinstance(v, bool))
 _STR = _Spec("字符串", lambda v: isinstance(v, str))
 _MODE = _Spec("managed 或 attach", lambda v: v in (MANAGED, ATTACH))
 
+
+def _is_absolute_url(value: Any) -> bool:
+    """完整的绝对地址：带协议头（http / https / file / data），前后不留空白。
+
+    地址是每次导航与相对路径拼接的基准，写残了（`localhost:3000` 漏了协议头）
+    不会在启动时报错，只会在之后每一次导航时报一个像「网络不通」的错——
+    配置的错误就该在配置这一层指出来。
+    """
+    if not isinstance(value, str) or not value or value != value.strip():
+        return False
+    try:
+        parts = urllib.parse.urlsplit(value)
+    except ValueError:          # 非法的 IPv6 地址（http://[::1）：校验函数只说「不合格」，不抛
+        return False
+    if parts.scheme not in ("http", "https", "file", "data"):
+        return False
+    if parts.scheme in ("http", "https"):
+        return bool(parts.netloc)
+    return bool(value.split(":", 1)[1])
+
+
+_URL = _Spec("完整的绝对地址（http:// https:// file: data:）", _is_absolute_url)
+
 FIELDS: dict = {
     "port": _int_range(1, 65535),
-    "base_url": _STR,
+    "base_url": _URL,
     "headless": _BOOL,
     "slow_mo": _int_range(0, 60000),
     "viewport_w": _int_range(1, 10000),
@@ -299,6 +323,31 @@ def resolve_config(overrides: Optional[Mapping[str, Any]] = None) -> Config:
     return Config(**values, config_file=path, headless_auto=headless_auto)
 
 
+# ── 命令行参数取值 ────────────────────────────────────────
+
+def flag_value(arg: str, argv: list, i: int) -> tuple:
+    """`--flag=值` 与 `--flag 值` 两种写法取值 → (值, 下一个下标)。
+
+    空格式从下一个参数取；没有可取的（到头了，或下一个也是 -- 参数）返回
+    (None, i)——调用方按自己的方式报「缺少取值」，不要把 `--url --headless`
+    解析成「地址是 --headless」。
+    """
+    _name, sep, value = arg.partition("=")
+    if sep:
+        return value, i
+    if i + 1 < len(argv) and not argv[i + 1].startswith("--"):
+        return argv[i + 1], i + 1
+    return None, i
+
+
+def flag_int(value: str, name: str) -> int:
+    """整数参数：转不了抛 ValueError（消息带参数名与原值），由各入口换成自己的报错口径。"""
+    try:
+        return int(value)
+    except ValueError:
+        raise ValueError(f"参数 {name} 应为整数，收到 {value!r}") from None
+
+
 # ── 服务端命令行参数 ──────────────────────────────────────
 
 # 开关（无值）→ (字段, 取值)
@@ -334,16 +383,15 @@ def parse_server_args(argv: list) -> dict:
             if name not in _SERVER_VALUE_FLAGS:
                 raise ConfigError(f"不认识的服务端参数 {arg}（可用：{' / '.join(sorted(_SERVER_SWITCHES) + sorted(_SERVER_VALUE_FLAGS))}）")
             if not sep:
-                i += 1
-                if i >= len(argv):
+                value, i = flag_value(arg, argv, i)
+                if value is None:
                     raise ConfigError(f"参数 {name} 缺少取值")
-                value = argv[i]
             field = _SERVER_VALUE_FLAGS[name]
             if field in _INT_FIELDS:
                 try:
-                    value = int(value)
-                except ValueError:
-                    raise ConfigError(f"参数 {name} 应为整数，收到 {value!r}") from None
+                    value = flag_int(value, name)
+                except ValueError as e:
+                    raise ConfigError(str(e)) from None
             out[field] = value
             if name in ("--attach-dir", "--cdp-endpoint"):
                 out["mode"] = ATTACH

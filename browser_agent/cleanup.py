@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""残留进程精确清理（跨平台）— 只清本服务自拉的进程树，绝不做进程名全局查杀。
+"""残留进程精确清理（跨平台）— 只清本服务登记在案的实例与进程树，绝不做进程名全局查杀。
 
 为什么禁用 `pkill -f` 类全局查杀：
 - `playwright/driver` 这样的模式会命中机器上**所有项目**的 Playwright 实例；
@@ -8,48 +8,50 @@
 - attach 模式断连后重连需用户在浏览器重新授权，误杀的代价远不止重启。
 
 清理对象按**身份三重核对**锁定（防 PID 复用误杀无辜进程）：
-1. pid 文件（~/.browser-agent/browser_agent.pid）记录的 pid + port；
-2. HTTP /status 确认 service=browser_agent 且 pid 一致（服务还响应时）；
+1. 实例记录（~/.browser-agent/run/<端口>.json）记录的 pid + 端口 + 实例 id；
+2. HTTP /status 确认 service=browser_agent 且 pid、实例 id 一致（服务还响应时）；
 3. 进程命令行包含 browser_agent.server / browser-agent-server（服务无响应时的兜底）。
    命令行来源按平台取：Linux 读 procfs，macOS 走 ps，Windows 走 PowerShell CIM——
    三平台走同一条核对路径，拿不到命令行就放过（不退化成「pid 活着就杀」）。
 
-浏览器树残留（driver / Chromium）只回收 **pid 文件里记录在案** 的那一棵：服务拉起
-浏览器后会把 driver pid、浏览器 pid 与本次启动独有的 user-data-dir 记进 pid 文件
-（proc_tree 模块）。以前靠「命令行带 playwright 字样 + 父链已断」全机扫描——那也
-是一种按名全局查杀，别的项目残留的 Playwright 同样会被扫到。没有记录就不回收。
+浏览器树残留（driver / Chromium）只回收 **记录里登记在案** 的那一棵：服务拉起
+浏览器后会把 driver pid、浏览器 pid 与本次启动独有的 user-data-dir 记进实例记录
+（proc_tree / records 模块）。没有登记就不回收。
 
-顺序：优雅关停（带 instance_id 的 POST /shutdown）→ 等待退出 → 仍在则对
-进程组 SIGTERM → 仍在则 SIGKILL。Windows 用 `taskkill /T` 树杀。
-幂等：无残留即空操作；清理入口始终退出 0（它只是兜底，不该成为新的失败源）。
+处理范围：
+- 机器上**已死**实例的残留：一律回收并清理记录（它们确定无人认领）；
+- **在运行**的实例只处理明确指定的那一台：`--port` 给了就是它，没给就是配置里的
+  端口（默认 7788）。其余在跑的实例不动——同机可能有别的会话正在用；
+- `--orphans-only`：兜底模式（会话收尾 hook 用）——绝不关停活服务：服务已死就回收
+  其进程树残留并清记录，服务在跑则什么都不动。
 
-孤儿回收时机：所有「机器上已无本服务」的出口（记录已死 / 刚关停成功 / pid 文件
-损坏）统一回收记录在案的残留——它只可能是历史遗留或本次关停漏网；「不动它」类
-出口（端口上是别人的服务）不回收，别人的进程归别人管。
+对目标实例：优雅关停（带 instance_id 的 POST /shutdown）→ 等待退出 → 仍在则对
+进程树 SIGTERM → SIGKILL。Windows 用 `taskkill /T` 树杀。
+幂等：无残留即空操作；清理结果恒退出 0（它只是兜底，不该成为新的失败源），
+只有命令行本身写错了才退出 2——且不执行任何清理（不认识的参数不许被悄悄忽略）。
 
---orphans-only：兜底模式（会话收尾 hook 用）——绝不关停活服务（服务是机器级
-多会话共享单例，hook 无「谁拉起」事实）：服务已死就回收其进程树残留并清 pid 文件；
-服务在跑则什么都不动（它的进程树归它自己管）。
-
-用法：browser-agent-cleanup [--orphans-only]（pip 安装后）或 python -m browser_agent.cleanup
+用法：browser-agent-cleanup [--port 端口] [--orphans-only]
+     （pip 安装后）或 python -m browser_agent.cleanup
 """
 from __future__ import annotations
 
 import json
-import os
 import sys
 import urllib.request
 
 from . import SERVICE_NAME as _SERVICE_NAME
 from . import proc_tree
-from .user_data import PID_FILE_NAME, home_root
+from . import records
+from .config import Config, ConfigError, flag_int, flag_value, resolve_config
 from .proc_tree import is_alive
-from .utils import SERVER_DRAIN_SEC, read_json, use_utf8_stdio
+from .utils import SERVICE_EXIT_STUCK_SEC, use_utf8_stdio
 
 use_utf8_stdio()
 
-# 优雅关停等待 = 服务排水上限 + 落盘/退出余量（与 server._do_shutdown 同源推导）
-_GRACEFUL_WAIT_SEC = SERVER_DRAIN_SEC + 2.0
+# 优雅关停等待 = 服务退出最长时限（含「有建会话卡在不响应的 driver 上」的兜底路径；
+# 排水 + 等锁 + 关浏览器 + 回收，utils 里同源推导）。给短了会把「正在按自己的节奏
+# 退出」的服务误判成挂死，白走一遍强杀
+_GRACEFUL_WAIT_SEC = SERVICE_EXIT_STUCK_SEC
 _TERM_WAIT_SEC = 5.0
 
 # 本机回环请求必须绕过任何代理环境变量（http_proxy 等）：走代理探测 127.0.0.1
@@ -57,14 +59,8 @@ _TERM_WAIT_SEC = 5.0
 _OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
 
-def _pid_file() -> str:
-    # 纯读路径（home_root 无副作用）：清理工具不得触发目录创建/迁移
-    return os.path.join(home_root(), PID_FILE_NAME)
-
-
-def _read_pid_info() -> dict | None:
-    info = read_json(_pid_file(), None)
-    return info if info and info.get("pid") else None
+def _say(msg: str) -> None:
+    print(f"[清理] {msg}", flush=True)
 
 
 def _http_get_json(port: int, path: str, timeout: float = 2.0):
@@ -75,36 +71,54 @@ def _http_get_json(port: int, path: str, timeout: float = 2.0):
         return None
 
 
-def _status_verdict(status, pid: int) -> bool | None:
-    """/status 对「pid 是否为本服务」的判定：True 确认；False 端口上不是这个实例
-    （别的服务 / pid 不符 / 报文不是对象）；None 没有可用响应（无服务或非 JSON）。
+def _claimed_by_other_port(port: int, pid: int) -> int:
+    """别的端口的实例记录是否也写着这个 pid（= pid 现在属于那一台，本记录已过期）。"""
+    for other_port, info in records.entries():
+        if other_port != port and isinstance(info, dict) and str(info.get("pid")) == str(pid):
+            return other_port
+    return 0
+
+
+def _status_verdict(status, pid: int, instance_id: str = "") -> bool | None:
+    """/status 对「pid 是否为记录里的那个实例」的判定：True 确认；False 端口上不是它
+    （别的服务 / pid 不符 / 实例已被替换 / 报文不是对象）；None 没有可用响应。
     端口上可能是任何程序在应答——报文形状不可信，坏报文只许导致「放过」。"""
     if status is None:
         return None
     if not isinstance(status, dict) or status.get("service") != _SERVICE_NAME:
         return False
     try:
-        return int(status.get("pid") or 0) == pid
+        if int(status.get("pid") or 0) != pid:
+            return False
     except (TypeError, ValueError):
         return False
+    reported = str(status.get("instance_id") or "")
+    if instance_id and reported and reported != instance_id:
+        return False
+    return True
 
 
-def _is_our_server(pid: int, port: int) -> tuple[bool, str, dict | None]:
-    """身份核对：返回 (是否本服务, 结论说明, /status 响应)。宁可放过不可错杀。"""
+def _is_our_server(pid: int, port: int, instance_id: str = "") -> tuple[bool, str, dict | None]:
+    """身份核对：返回 (是否记录里的那个实例, 结论说明, /status 响应)。宁可放过不可错杀。"""
     status = _http_get_json(port, "/status")
-    verdict = _status_verdict(status, pid)
+    verdict = _status_verdict(status, pid, instance_id)
     if verdict is True:
         return True, "HTTP /status 身份确认", status
     if verdict is False:
-        return False, f"端口 {port} 上的服务与 pid 文件不符（已被替换？），不动它", None
+        return False, f"端口 {port} 上的服务与记录不符（实例已被替换？），不动它", None
     # 服务不响应（挂死/半死）——退回命令行核对（三平台同一条路径）
     cmdline = proc_tree.command_line(pid)
     if not cmdline:
         # 与「PID 被复用」是两回事：读不到多半是权限（提权启动的服务）或系统接口
-        # 不可用，照实说——别让人据此以为 pid 文件是残留而手工删掉
+        # 不可用，照实说——别让人据此以为记录是残留而手工删掉
         return False, (f"读不到 pid {pid} 的命令行（权限不足或系统接口不可用），"
                        "无法核对身份，不动它"), None
     if proc_tree.is_our_server_cmdline(cmdline):
+        declared = proc_tree.cmdline_port(cmdline)
+        if declared and declared != port:
+            # 它是别的端口上的实例（本记录的 pid 已被复用）：按配置文件取端口的实例
+            # 命令行里没有 --port，这种认不出来——所以另有「别的记录也写着这个 pid」的核对
+            return False, f"pid {pid} 是端口 {declared} 上的服务实例（PID 已被复用），不动它", None
         return True, "进程命令行确认", None
     return False, f"pid {pid} 的命令行不含本服务标记（PID 可能已被复用），不动它", None
 
@@ -112,7 +126,7 @@ def _is_our_server(pid: int, port: int) -> tuple[bool, str, dict | None]:
 def _graceful_shutdown(port: int, status: dict | None = None) -> bool:
     """带 instance_id 的优雅关停（与 client.shutdown 同一语义）。
 
-    status：身份核对阶段已取到的 /status 响应（同一 pid 刚验证过，重取只会
+    status：身份核对阶段已取到的 /status 响应（同一实例刚验证过，重取只会
     引入换实例的歧义）；缺省（无响应路径）时才自己取。
     """
     if status is None:
@@ -130,21 +144,14 @@ def _graceful_shutdown(port: int, status: dict | None = None) -> bool:
         return False
 
 
-def _drop_stale_pid_file() -> None:
-    try:
-        os.remove(_pid_file())
-    except OSError:
-        pass
-
-
 def _tree_of(info: dict | None) -> dict:
-    """pid 文件里记录在案的浏览器树（没有记录 / 形状不对 = 空树，即不回收任何人）。"""
-    tree = (info or {}).get("tree")
-    return dict(tree) if isinstance(tree, dict) else {}
+    """记录里登记的浏览器树，先过形状校验：没有登记 / 被手改 / 形状不对 = 空树，
+    不回收任何人（这份记录是要拿去发终止信号的名单，不能照单全收）。"""
+    return proc_tree.sanitize_tree((info or {}).get("tree"))
 
 
 def _reap_recorded_tree(info: dict | None) -> list:
-    """回收 pid 文件里记录在案的浏览器树残留，并汇报（无残留静默）。"""
+    """回收记录里登记的浏览器树残留，并汇报（无残留静默）。"""
     reaped = proc_tree.reap_tree(_tree_of(info))
     if reaped:
         _say(f"回收 {len(reaped)} 个本服务残留的浏览器进程（记录在案的进程树）：")
@@ -153,69 +160,68 @@ def _reap_recorded_tree(info: dict | None) -> list:
     return reaped
 
 
-def _reap_and_drop(info: dict | None) -> int:
-    """「机器上已无本服务」出口的统一收尾：回收记录在案的残留 + 清 pid 文件。"""
+def _reap_and_drop(port: int, info: dict | None) -> None:
+    """「这台实例已不在」出口的统一收尾：回收登记的残留 + 删记录。
+
+    删记录带着它的实例 id 做比对：从判定「已死」到收尾的这段时间里，端口上可能已经
+    起了新的实例（client.restart_service 就是这个节奏）——新实例的记录不能被这里顺手删掉。
+    """
     _reap_recorded_tree(info)
-    _drop_stale_pid_file()
-    return 0
+    records.remove(port, str((info or {}).get("instance_id") or ""))
 
 
-def _say(msg: str) -> None:
-    print(f"[清理] {msg}", flush=True)
-
-
-def cleanup(orphans_only: bool = False) -> int:
-    info = _read_pid_info()
-    if not info:
-        # 没有记录就没有归属已知的进程树：不扫全机（别的项目的进程不归这里管）
-        _say("无 pid 记录，无需清理")
-        return 0
-
+def _clean_record(port: int, info: dict | None, target: int | None, orphans_only: bool) -> None:
+    """处理一份实例记录。target = 允许关停的那台实例的端口（None = 不关停任何活服务）。"""
+    if info is None:
+        _say(f"端口 {port}：实例记录损坏——删除，不据此动任何进程")
+        records.remove(port)
+        return
     try:
         pid = int(info["pid"])
     except (KeyError, TypeError, ValueError):
-        _say("pid 文件损坏（pid 不可解析）——删除后退出，不据此杀任何进程")
-        return _reap_and_drop(info)
+        _say(f"端口 {port}：实例记录损坏（pid 不可解析）——删除记录，不据此杀任何服务进程")
+        _reap_and_drop(port, info)
+        return
 
-    if orphans_only:
-        # 兜底模式：绝不关停活服务；残留只认记录在案的
-        if not is_alive(pid):
-            _say("服务已不在：回收其进程树残留并清理 pid 文件")
-            return _reap_and_drop(info)
-        _say("服务在跑：它的进程树归它自己管，不动服务")
-        return 0
+    if target is not None and port != target:
+        # 另一台实例：在跑就不动（别的会话可能正在用），已死就回收它的残留
+        if is_alive(pid):
+            _say(f"端口 {port}：实例在运行（pid {pid}），不是清理目标，不动它"
+                 f"（要处理它用 --port {port}）")
+        else:
+            _say(f"端口 {port}：实例（pid {pid}）已退出，回收其进程树残留并清理记录")
+            _reap_and_drop(port, info)
+        return
+
+    other = _claimed_by_other_port(port, pid)
+    if other:
+        # pid 还「活着」，但活着的已是别的端口上的实例：这份记录过期了，轮不到这里去动它
+        _say(f"端口 {port}：记录里的 pid {pid} 现在属于端口 {other} 上的实例（PID 已被复用），不动它")
+        return
 
     if not is_alive(pid):
-        # 服务本体已死：它拉起的 driver / Chromium 可能成了孤儿——这正是清理工具
-        # 存在的理由；只回收 pid 文件里记录在案的那一棵
-        _say(f"pid {pid} 已退出：回收其进程树残留，清理 stale pid 文件")
-        return _reap_and_drop(info)
+        # 实例本体已死：它拉起的 driver / Chromium 可能成了孤儿——这正是清理工具
+        # 存在的理由；只回收记录里登记在案的那一棵
+        _say(f"端口 {port}：pid {pid} 已退出，回收其进程树残留，清理残留记录")
+        _reap_and_drop(port, info)
+        return
 
-    try:
-        port = int(info.get("port") or 0)
-    except (TypeError, ValueError):
-        port = 0
-    if not port:
-        # 我们自己写的 pid 文件必有 port；缺 port = 手改 / 旧版 / 半写坏文件。
-        # 没有端口就无法做 HTTP 身份核对——绝不凭裸 pid 杀整组（PID 复用
-        # 会误杀无关进程），宁可放过。服务还活着，它的进程树也归它管
-        _say("pid 文件缺 port，无法核对服务身份，跳过（宁可放过不可错杀）；"
-             "确认无残留后可手动删除该 pid 文件")
-        return 0
+    if orphans_only:
+        # 兜底模式：绝不关停活服务；它的进程树归它自己管
+        _say(f"端口 {port}：服务在跑（pid {pid}），它的进程树归它自己管，不动服务")
+        return
 
-    ours, why, status = _is_our_server(pid, port)
+    ours, why, status = _is_our_server(pid, port, str(info.get("instance_id") or ""))
     if not ours:
-        _say(f"跳过：{why}")
-        return 0
+        _say(f"端口 {port}：跳过：{why}")
+        return
 
-    _say(f"目标: pid {pid}（端口 {port}，{why}）")
+    _say(f"端口 {port}：目标 pid {pid}（{why}）")
     if _graceful_shutdown(port, status):
         _say("已请求优雅关停（排水 → 关浏览器 → 退出），等待退出…")
         if proc_tree.wait_gone(pid, _GRACEFUL_WAIT_SEC):
             _say("已退出 ✓")
-            # 优雅路径无进程组信号兜底：driver 先死于 server 时，孤儿 Chromium
-            # 脱离 server 的关闭管辖——收尾时回收记录在案的残留
-            return _reap_and_drop(info)
+            return _reap_and_drop(port, info)
         _say("优雅关停未在期限内完成，升级为进程树终止")
     else:
         _say("服务无响应，直接进程树终止")
@@ -223,15 +229,72 @@ def cleanup(orphans_only: bool = False) -> int:
     proc_tree.terminate_tree(pid)
     if proc_tree.wait_gone(pid, _TERM_WAIT_SEC):
         _say("已退出 ✓")
-        return _reap_and_drop(info)
+        return _reap_and_drop(port, info)
     proc_tree.terminate_tree(pid, force=True)
     _say("已强制终止（SIGKILL / taskkill /F）")
-    return _reap_and_drop(info)
+    _reap_and_drop(port, info)
+
+
+def _default_target() -> int:
+    """没给 --port 时的清理目标：配置里的端口（默认 7788）。配置有误时退回默认端口——
+    清理结果恒退出 0，配置坏了也还得能清。"""
+    try:
+        return resolve_config().port
+    except ConfigError:
+        return Config().port
+
+
+def cleanup(port: int | None = None, orphans_only: bool = False) -> int:
+    """按实例记录清理。port：只看这个端口的记录；没给则看全部记录，并把配置端口上
+    的实例当作可关停的目标。"""
+    entries = records.entries()
+    if port is not None:
+        entries = [e for e in entries if e[0] == port]
+        if not entries:
+            _say(f"端口 {port} 没有实例记录，无需清理")
+            return 0
+    elif not entries:
+        # 没有记录就没有归属已知的进程树：不扫全机（别的项目的进程不归这里管）
+        _say("无实例记录，无需清理")
+        return 0
+    target = None if orphans_only else (port if port is not None else _default_target())
+    for rec_port, info in entries:
+        _clean_record(rec_port, info, target, orphans_only)
+    return 0
 
 
 def main(argv: list | None = None) -> int:
+    """命令行入口。参数解析是严格的：不认识的参数直接退出码 2、**不执行任何清理**——
+    会话收尾 hook 把 `--orphans-only` 拼错时，悄悄忽略它会变成一次完整的清理，
+    把用户正在用的服务关掉。"""
     args = sys.argv[1:] if argv is None else list(argv)
-    return cleanup(orphans_only="--orphans-only" in args)
+    port, orphans_only = None, False
+    i = 0
+    while i < len(args):
+        arg = args[i]
+        if arg == "--orphans-only":
+            orphans_only = True
+        elif arg in ("-h", "--help"):
+            print(__doc__)
+            return 0
+        elif arg == "--port" or arg.startswith("--port="):
+            value, i = flag_value(arg, args, i)
+            if value is None:
+                return _usage_error("--port 需要一个端口号（如 --port 7788）")
+            try:
+                port = flag_int(value, "--port")
+            except ValueError as e:
+                return _usage_error(str(e))
+        else:
+            return _usage_error(f"不认识的参数 {arg}")
+        i += 1
+    return cleanup(port=port, orphans_only=orphans_only)
+
+
+def _usage_error(msg: str) -> int:
+    print(f"[清理] {msg}\n用法: browser-agent-cleanup [--port 端口] [--orphans-only]",
+          file=sys.stderr)
+    return 2
 
 
 if __name__ == "__main__":

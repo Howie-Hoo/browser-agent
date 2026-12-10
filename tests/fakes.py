@@ -4,7 +4,6 @@ test_local_search / test_proxy_commands 共用：Local State + Bookmarks + Histo
 三件套与 default_roots 隔离都只写一份。
 """
 import json
-import os
 import sqlite3
 import time
 

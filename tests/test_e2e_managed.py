@@ -6,9 +6,9 @@
 覆盖面对照 docs/command-reference.md：导航/点击/表单/等待/DOM/感知/截图/
 标签页/iframe/持久化/profile/断言/宏/check 套件/会话与守卫/站点经验/排队。
 """
+import json
 import os
 import sys
-import time
 
 import pytest
 
@@ -252,6 +252,23 @@ def test_profile_roundtrip(svc, pages):
     assert ok_step(r, 6)["count"] == 0
     svc.post("/session/stop", {"session_id": "prof-e2e"})
 
+    # 默认路径（into="new" + navigate）要真的导航到 profile 的 origin：以前这一步用了一个
+    # 不存在的名字，NameError 被吞进日志——默认路径从没导航过，响应却报成功
+    prof_dir = os.path.join(svc.home, "profiles")
+    os.makedirs(prof_dir, exist_ok=True)
+    with open(os.path.join(prof_dir, "e2e-nav.json"), "w", encoding="utf-8") as f:
+        json.dump({"name": "e2e-nav", "auth": {"origin": f"{pages}/second"},
+                   "storage_state": {"cookies": [], "origins": []}}, f)
+    r2 = svc.run([
+        {"action": "load_profile", "name": "e2e-nav"},       # 默认：建隔离 context 并导航到 origin
+        {"action": "get_url"},
+        {"action": "delete_profile", "name": "e2e-nav"},
+    ], sid="prof-e2e-nav")
+    assert r2["ok"], [s.get("error") for s in r2["steps"] if not s["ok"]]
+    # 步骤 0 是空白页触发的自动导航；1 = load_profile，2 = get_url（读的是 profile 那个新页）
+    assert ok_step(r2, 2)["url"].rstrip("/") == f"{pages}/second"
+    svc.post("/session/stop", {"session_id": "prof-e2e-nav"})
+
 
 # ── 站点经验闭环 ──────────────────────────────────────────
 
@@ -377,7 +394,7 @@ def test_parallel_batches_across_sessions(svc, pages):
 
 def test_same_session_batches_serialize(svc, pages):
     """同一会话的两个批串行：后批等待前批（页面状态有序变更）。"""
-    import threading, time as _time
+    import threading
     results = {}
     order = []
 

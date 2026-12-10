@@ -22,7 +22,7 @@ if hasattr(sys.stdout, "reconfigure"):
 if hasattr(sys.stderr, "reconfigure"):
     sys.stderr.reconfigure(encoding="utf-8")
 
-from .utils import log, emit
+from .utils import BROWSER_STOP_SEC, log, emit
 from .proxy_ai import BrowserProxyAI
 from .proxy_input import BrowserProxyInput
 from .proxy_tabs import BrowserProxyTabs
@@ -434,7 +434,24 @@ class BrowserProxy(BrowserProxyAI, BrowserProxyTabs, BrowserProxyAuth,
             "debug_port": self._attached_port,
         }
 
-    async def stop(self) -> None:
+    async def stop(self) -> bool:
+        """关闭浏览器与 driver。返回 True = 干净关闭；False = 超时放弃（不抛异常）。
+
+        driver 挂死时 Playwright 的 close 永不返回——实测冻结 driver 后 POST /shutdown
+        被受理，服务却卡在关浏览器这一步，永久停在维护态、拒绝一切请求。所以限时
+        等待；放弃之后残留的进程由服务端按记录在案的进程树回收（records 模块）。
+        """
+        try:
+            await asyncio.wait_for(self._close_all(), timeout=BROWSER_STOP_SEC)
+            log("已断开浏览器连接（用户浏览器保持运行）" if self._shared_default_context else "浏览器已关闭")
+            return True
+        except asyncio.TimeoutError:
+            log(f"⚠️ 浏览器在 {BROWSER_STOP_SEC}s 内未关闭（driver 无响应），放弃等待")
+        except Exception as e:
+            log(f"⚠️ 关闭浏览器时出错（残留进程由进程树回收兜底）: {e}")
+        return False
+
+    async def _close_all(self) -> None:
         if self._browser:
             if self._shared_default_context:
                 # attach：只关自建标签页（adopt_tab 收养的用户页除外），
@@ -451,7 +468,6 @@ class BrowserProxy(BrowserProxyAI, BrowserProxyTabs, BrowserProxyAuth,
             await self._browser.close()
         if self._playwright:
             await self._playwright.stop()
-        log("已断开浏览器连接（用户浏览器保持运行）" if self._shared_default_context else "浏览器已关闭")
 
     async def close_idle_tabs(self, idle_sec: float, protected: set) -> list:
         """关闭超时无活动的**自建**标签页（收养页与 protected 集合除外）。

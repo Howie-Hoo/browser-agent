@@ -14,7 +14,6 @@ import pytest
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
-from browser_agent import browser_attach as ba  # noqa: E402
 from browser_agent.proxy import BrowserProxy  # noqa: E402
 from browser_agent import proxy  # noqa: E402
 from fakes import make_fake_browser  # noqa: E402

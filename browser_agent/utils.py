@@ -6,13 +6,17 @@ BrowserProxy 辅助工具 — log / emit / 系统资源预检。
 """
 from __future__ import annotations
 
+import errno
 import json
 import os
 import re
+import socket
 import subprocess
 import sys
+from typing import Optional, Tuple
 
 from . import logs
+from . import proc_tree
 
 
 def use_utf8_stdio() -> None:
@@ -214,9 +218,51 @@ def read_json(path: str, default=None):
     return data if isinstance(data, dict) else default
 
 
-# 服务端关停排水上限（server._do_shutdown 消费；client 重启等待窗与 cleanup
-# 优雅关停等待窗按它推导——改这里，三处同步，杜绝"魔法余量"各自漂移）
+# ── 关停时限（服务 / client / cleanup 三处同源，杜绝"魔法余量"各自漂移）──────
+# 服务端关停排水上限：等在途命令批收尾的最长时间
 SERVER_DRAIN_SEC = 10
+# 关浏览器时等「登记锁 / 浏览器锁」的时间：拿不到说明有建会话 / 拉起浏览器卡在了一个
+# 不再应答的 driver 上，不能再等——排水阶段已经等过它
+SHUTDOWN_LOCK_WAIT_SEC = 2.0
+# 浏览器关闭的等待上限（BrowserProxy.stop）：driver 挂死时 Playwright 的 close 永不返回
+BROWSER_STOP_SEC = 8
+# 一轮「按登记回收」最长的耗时：先 SIGTERM 等一轮，仍在的强杀再等一轮
+REAP_WORST_SEC = 2 * proc_tree.GRACE_SEC
+# 服务从收到关停请求到进程退出的最长时限 = 排水 + 等锁 + 关浏览器 + 一轮回收
+SERVICE_EXIT_SEC = SERVER_DRAIN_SEC + SHUTDOWN_LOCK_WAIT_SEC + BROWSER_STOP_SEC + REAP_WORST_SEC
+# 有建会话 / 拉起浏览器卡在不响应的 driver 上时，关停要多一轮「补登记再回收」
+SERVICE_EXIT_STUCK_SEC = SERVICE_EXIT_SEC + REAP_WORST_SEC
+
+
+# ── 监听套接字 ────────────────────────────────────────────
+_WSAEADDRINUSE = 10048
+_LISTEN_BACKLOG = 128          # 与 aiohttp 的 TCPSite 缺省值一致
+
+
+def bind_listener(port: int) -> Tuple[Optional[socket.socket], str]:
+    """绑定并监听 127.0.0.1:<端口> → (套接字, "")，套接字交给 aiohttp 当监听套接字；
+    拿不到 → (None, 原因)（端口已被占用 / 无法绑定）。
+
+    端口是实例的身份：先拿到它，再做其余一切（写实例记录、回收前任残留、拉浏览器）。
+    以前是「探测一下端口空不空，再交给 aiohttp 去绑」——探测与真正绑定之间有个窗口，
+    两个会话同时冷启动时，后到的实例正是在这个窗口里盖掉先到实例的记录、回收掉它
+    刚拉起的浏览器。现在绑定本身就是检查：没拿到端口的实例在产生任何副作用之前就退出。
+    POSIX 带 SO_REUSEADDR（TIME_WAIT 里的连接不算占用，与 aiohttp 一致）；Windows 上
+    SO_REUSEADDR 允许与在听的套接字重复绑定，不能加。
+    """
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        if os.name != "nt":
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        sock.bind(("127.0.0.1", int(port)))
+        sock.listen(_LISTEN_BACKLOG)
+    except OSError as e:
+        sock.close()
+        # Windows 上是 WSAEADDRINUSE（10048）；Python 通常把它映射到 errno，两个都认
+        if e.errno == errno.EADDRINUSE or getattr(e, "winerror", None) == _WSAEADDRINUSE:
+            return None, f"端口 {port} 已被占用"
+        return None, f"127.0.0.1:{port} 无法绑定（{e}）"
+    return sock, ""
 
 
 # ── 下载落点 ──────────────────────────────────────────────
