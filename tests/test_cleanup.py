@@ -9,6 +9,7 @@ import json
 import os
 import socket
 import sys
+import tempfile
 from pathlib import Path
 
 import pytest
@@ -19,8 +20,9 @@ from browser_agent import cleanup  # noqa: E402
 from browser_agent import proc_tree  # noqa: E402
 from browser_agent import records  # noqa: E402
 
-TREE = {**proc_tree.empty_tree(), "driver_pid": 900, "browser_pid": 901,
-        "profile_dir": "/tmp/playwright_chromiumdev_profile-x"}
+# 一次性的 Playwright profile 目录：绝对路径（Windows 上 "/tmp/…" 不是绝对路径，校验不认）
+_PROFILE = os.path.join(tempfile.gettempdir(), "playwright_chromiumdev_profile-x")
+TREE = {**proc_tree.empty_tree(), "driver_pid": 900, "browser_pid": 901, "profile_dir": _PROFILE}
 NO_TREE = records.empty_tree()      # 没有树登记的记录里写的就是这棵空树
 OUR_STATUS = {"service": "browser_agent", "pid": 4321, "instance_id": "inst-A"}
 

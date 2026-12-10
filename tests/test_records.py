@@ -7,6 +7,7 @@
 import json
 import os
 import sys
+import tempfile
 from pathlib import Path
 
 import pytest
@@ -16,8 +17,12 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 from browser_agent import proc_tree  # noqa: E402
 from browser_agent import records  # noqa: E402
 
-TREE = {**proc_tree.empty_tree(), "driver_pid": 900, "browser_pid": 901,
-        "profile_dir": "/tmp/playwright_chromiumdev_profile-x"}
+def _profile(name: str) -> str:
+    """一次性的 Playwright profile 目录（绝对路径，三平台一致）。"""
+    return os.path.join(tempfile.gettempdir(), f"playwright_chromiumdev_profile-{name}")
+
+
+TREE = {**proc_tree.empty_tree(), "driver_pid": 900, "browser_pid": 901, "profile_dir": _profile("x")}
 
 
 @pytest.fixture(autouse=True)
@@ -144,11 +149,11 @@ def test_refresh_tree_reaps_the_previous_tree_and_records_the_new_one(monkeypatc
     seen = []
     monkeypatch.setattr(proc_tree, "reap_tree", lambda tree: seen.append(dict(tree)) or [(900, "node")])
     monkeypatch.setattr(proc_tree, "snapshot_tree", lambda server_pid: {
-        "driver_pid": 11, "browser_pid": 12, "profile_dir": "/tmp/playwright_chromiumdev_profile-new"})
+        "driver_pid": 11, "browser_pid": 12, "profile_dir": _profile("new")})
     reaped, tree = records.refresh_tree(4321)
     assert seen == [TREE] and [pid for pid, _ in reaped] == [900]
     assert tree == {**proc_tree.empty_tree(), "driver_pid": 11, "browser_pid": 12,
-                    "profile_dir": "/tmp/playwright_chromiumdev_profile-new"}
+                    "profile_dir": _profile("new")}
     assert records.current_tree() == tree
 
 

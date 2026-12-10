@@ -8,6 +8,7 @@ import asyncio
 import json
 import os
 import sys
+import tempfile
 import time
 
 import pytest
@@ -829,10 +830,12 @@ def test_managed_launch_records_the_tree_in_the_instance_record(monkeypatch):
                         lambda tree: seen.update(reaped=dict(tree)) or [])
     monkeypatch.setattr(records, "_tree", {"driver_pid": 1, "browser_pid": 2, "profile_dir": "/old"})
     state = _launch_with(monkeypatch, _LaunchedProxy, {
-        "driver_pid": 11, "browser_pid": 12, "profile_dir": "/tmp/playwright_chromiumdev_profile-t"})
+        "driver_pid": 11, "browser_pid": 12,
+        "profile_dir": os.path.join(tempfile.gettempdir(), "playwright_chromiumdev_profile-t")})
     assert seen["reaped"] == {"driver_pid": 1, "browser_pid": 2, "profile_dir": "/old"}  # 上一次的登记先被核一遍
     assert records.current_tree() == {**proc_tree.empty_tree(), "driver_pid": 11, "browser_pid": 12,
-                                      "profile_dir": "/tmp/playwright_chromiumdev_profile-t"}
+                                      "profile_dir": os.path.join(tempfile.gettempdir(),
+                                                                  "playwright_chromiumdev_profile-t")}
     with open(records.path_for(state.config["port"]), encoding="utf-8") as f:
         assert json.load(f)["tree"] == records.current_tree()
 

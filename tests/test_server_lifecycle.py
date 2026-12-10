@@ -13,6 +13,7 @@ import os
 import signal
 import socket
 import sys
+import tempfile
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -31,8 +32,9 @@ from browser_agent import server  # noqa: E402  进程入口
 from browser_agent import shutdown  # noqa: E402  关停流程
 from browser_agent import utils  # noqa: E402
 
-TREE = {**proc_tree.empty_tree(), "driver_pid": 900, "browser_pid": 901,
-        "profile_dir": "/tmp/playwright_chromiumdev_profile-x"}
+# 一次性的 Playwright profile 目录：绝对路径（Windows 上 "/tmp/…" 不是绝对路径，校验不认）
+_PROFILE = os.path.join(tempfile.gettempdir(), "playwright_chromiumdev_profile-x")
+TREE = {**proc_tree.empty_tree(), "driver_pid": 900, "browser_pid": 901, "profile_dir": _PROFILE}
 HALF = {**proc_tree.empty_tree(), "driver_pid": 11}
 
 
@@ -503,7 +505,7 @@ def test_predecessor_leftovers_that_survive_the_reap_are_adopted(monkeypatch, fr
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps({"pid": 1, "tree": TREE}), encoding="utf-8")
     _spy_reap(monkeypatch)
-    still_there = [proc_tree.Proc(901, 1, "chrome --user-data-dir=/tmp/playwright_chromiumdev_profile-x")]
+    still_there = [proc_tree.Proc(901, 1, f"chrome --user-data-dir={_PROFILE}")]
     monkeypatch.setattr(proc_tree, "tree_leftovers", lambda tree, procs=None: still_there)
     app_state.reap_predecessor(7788)
     assert records.current_tree() == TREE and "仍有残留" in capsys.readouterr().out
@@ -741,7 +743,7 @@ def test_unclean_close_keeps_the_registration_while_leftovers_remain(monkeypatch
     """没关干净、回收之后还有不肯走的：登记留着，退出时 / 下次拉起时 / 清理工具还能按它收。"""
     monkeypatch.setattr(records, "_tree", TREE)
     seen = _spy_reap(monkeypatch)
-    still_there = [proc_tree.Proc(901, 1, "chrome --user-data-dir=/tmp/playwright_chromiumdev_profile-x")]
+    still_there = [proc_tree.Proc(901, 1, f"chrome --user-data-dir={_PROFILE}")]
     monkeypatch.setattr(proc_tree, "tree_leftovers", lambda tree, procs=None: still_there)
     fresh_state.proxy = _FakeProxy(stop_result=False)
     assert asyncio.run(fresh_state.shutdown_browser()) is False
@@ -776,7 +778,7 @@ def test_exit_keeps_the_record_while_a_leftover_is_still_alive(monkeypatch, fres
     records.write(port, os.getpid(), instance.INSTANCE_ID, TREE)
     monkeypatch.setattr(records, "_tree", TREE)
     _spy_reap(monkeypatch)
-    alive = [proc_tree.Proc(901, 1, "chrome --user-data-dir=/tmp/playwright_chromiumdev_profile-x")]
+    alive = [proc_tree.Proc(901, 1, f"chrome --user-data-dir={_PROFILE}")]
     monkeypatch.setattr(proc_tree, "tree_leftovers", lambda tree, procs=None: alive)
     fresh_state.proxy = _FakeProxy()
     asyncio.run(shutdown.exit_cleanup())

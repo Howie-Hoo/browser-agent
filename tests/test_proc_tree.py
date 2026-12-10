@@ -12,6 +12,7 @@ conftest 默认把 reap_tree / terminate_tree / list_processes 换成替身（�
 import os
 import subprocess
 import sys
+import tempfile
 import time
 from types import SimpleNamespace
 
@@ -21,7 +22,9 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
 from browser_agent import proc_tree as pt  # noqa: E402
 
-PROFILE = "/tmp/playwright_chromiumdev_profile-abc123"
+# 一次性的 Playwright profile 目录：绝对路径——Windows 上 "/tmp/…" 不算绝对路径，校验会不认
+PROFILE = os.path.join(tempfile.gettempdir(), "playwright_chromiumdev_profile-abc123")
+OTHER_PROFILE = os.path.join(tempfile.gettempdir(), "playwright_chromiumdev_profile-zzz")
 DRIVER_CMD = "node /venv/site-packages/playwright/driver/package/lib/cli.js run-driver"
 BROWSER_CMD = (f"/cache/chromium-1255/chrome-headless-shell --disable-dev-shm-usage "
                f"--remote-debugging-pipe --user-data-dir={PROFILE}")
@@ -37,7 +40,7 @@ TABLE = [
     pt.Proc(103, 102, HELPER_CMD),
     pt.Proc(104, 102, HELPER_CMD),
     pt.Proc(200, 1, DRIVER_CMD),
-    pt.Proc(201, 200, "/other/chrome --user-data-dir=/tmp/playwright_chromiumdev_profile-zzz"),
+    pt.Proc(201, 200, f"/other/chrome --user-data-dir={OTHER_PROFILE}"),
     pt.Proc(300, 1, "/usr/sbinsome_daemon --playwright-is-in-my-name"),
 ]
 
@@ -71,6 +74,7 @@ def test_ps_runs_in_the_c_locale_whatever_the_callers_environment() -> None:
 def test_list_processes_reports_unavailable_instead_of_empty(monkeypatch) -> None:
     """进程表拿不到是「无从确认」，不是「没有残留」——调用方据此决定能不能把登记删掉。"""
     monkeypatch.setattr(pt, "_linux_processes", lambda: None)
+    monkeypatch.setattr(pt, "_windows_processes", lambda: None)
     monkeypatch.setattr(pt, "_ps_once", lambda columns: None)
     assert pt.list_processes() is None
     assert pt.snapshot_tree(100) == pt.empty_tree()
@@ -89,6 +93,7 @@ def test_ps_falls_back_to_the_plain_columns_when_lstart_is_unsupported(monkeypat
         return None if "lstart" in columns else "  101   100 node driver\n"
     monkeypatch.setattr(pt, "_ps_once", _ps_once)
     monkeypatch.setattr(pt, "_linux_processes", lambda: None)
+    monkeypatch.setattr(pt, "_windows_processes", lambda: None)
     assert pt.list_processes() == [pt.Proc(101, 100, "node driver", "")]
     assert calls == [pt._PS_COLUMNS, pt._PS_COLUMNS_PLAIN]
 
@@ -138,7 +143,7 @@ def test_select_tree_refuses_to_register_a_browser_identity_that_is_not_usable()
 
 
 @pytest.mark.parametrize("value,valid", [
-    ("/tmp/playwright_chromiumdev_profile-abc123", True),          # Playwright 的一次性 profile
+    pytest.param(PROFILE, True, id="playwright-profile"),           # Playwright 的一次性 profile
     ("", False), (None, False), (5, False), (True, False),
     ("/", False), ("Chrome", False), ("e", False),                   # 手改 / 损坏的登记
     ("playwright_chromiumdev_profile-abc123", False),                # 相对路径
@@ -187,7 +192,7 @@ def test_leftovers_never_touch_other_projects_or_unrecorded_processes(monkeypatc
     {"profile_dir": "Chrome"},
     {"profile_dir": "e"},
     {"profile_dir": 5},
-    {"profile_dir": "/tmp/playwright_chromiumdev_profile-other"},   # 形状合法，但不是登记的那一棵
+    {"profile_dir": PROFILE + "-other"},   # 形状合法，但不是登记的那一棵
     {"driver_pid": "101"},
     {"driver_pid": True},
     {"driver_pid": -1},

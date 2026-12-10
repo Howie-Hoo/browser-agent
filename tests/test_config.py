@@ -6,6 +6,7 @@
 全部用例在隔离 HOME / 临时包目录下运行，不读真实 ~/.browser-agent。
 运行：pytest tests/test_config.py -q
 """
+import dataclasses
 import os
 import sys
 from pathlib import Path
@@ -41,12 +42,21 @@ def _user_yaml(home: Path, text: str) -> Path:
     return path
 
 
+def _defaults_on_this_platform(**changes) -> cfg.Config:
+    """默认配置在当前平台上的实际样子：无显示的 Linux（CI / SSH）上 managed 模式自动
+    改无头——有桌面的机器上才是原样的默认值。"""
+    expected = cfg.Config(**changes)
+    if cfg.displayless_reason():
+        expected = dataclasses.replace(expected, headless=True, headless_auto=True)
+    return expected
+
+
 # ── 配置文件定位 ──────────────────────────────────────────
 
 def test_no_config_anywhere_means_defaults_without_side_effects(isolated, isolated_home):
     assert cfg.config_file_path() == ""
     resolved = cfg.resolve_config()
-    assert resolved == cfg.Config(config_file="")
+    assert resolved == _defaults_on_this_platform(config_file="")
     assert not isolated_home.exists()          # 纯路径计算：不建目录
 
 
@@ -130,7 +140,8 @@ def test_broken_config_fails_fast_with_a_pointing_message(isolated, isolated_hom
 
 def test_empty_config_file_means_defaults(isolated, isolated_home) -> None:
     _user_yaml(isolated_home, "# 只有注释\n")
-    assert cfg.resolve_config() == cfg.Config(config_file=str(isolated_home / "browser_agent.yaml"))
+    assert cfg.resolve_config() == _defaults_on_this_platform(
+        config_file=str(isolated_home / "browser_agent.yaml"))
 
 
 # ── 优先级：显式给出 > 环境变量 > 配置文件 > 已存偏好 > 默认值 ──
@@ -147,14 +158,16 @@ def test_env_beats_file_for_attach_target(isolated, isolated_home, monkeypatch, 
     """附着目标：环境变量 > 配置文件。以前配置文件里的 attach_dir 会赢过环境变量
     （直接起 server 时），而经 client 启动时又是环境变量赢——同一份配置两种启动
     方式结果不同。"""
+    from browser_agent import browser_attach as ba
+    norm = ba.expand_path            # 附着目标统一归一（Windows 上路径分隔符会变）
     _user_yaml(isolated_home, 'browser: {attach_dir: "/from-file"}')
     c = cfg.resolve_config()
-    assert c.mode == "attach" and c.attach_dir == "/from-file"
+    assert c.mode == "attach" and c.attach_dir == norm("/from-file")
     monkeypatch.setenv("BROWSER_AGENT_ATTACH_DIR", str(tmp_path))
     c = cfg.resolve_config()
-    assert c.attach_dir == str(tmp_path)
+    assert c.attach_dir == norm(str(tmp_path))
     c = cfg.resolve_config({"attach_dir": "/from-cli"})
-    assert c.attach_dir == "/from-cli"
+    assert c.attach_dir == norm("/from-cli")
 
 
 def test_env_mode_beats_file_mode(isolated, isolated_home, monkeypatch) -> None:
