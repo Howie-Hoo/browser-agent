@@ -237,7 +237,8 @@ POST /shutdown        维护端点，实例门控：body 须带当前 instance_i
 整数，指明是哪一个）；`2` 需要用户动作（attach 等待授权弹窗、目标浏览器未开/未开调试
 开关）或配置有误（配置文件 / 环境变量 / 命令行参数的**取值**有错，指明哪一项）——
 处理完重试即可，agent 脚本可据此分支。服务进程启动即退出时，client 立刻带出退出码与
-服务日志末尾，不空等启动窗口。
+服务日志末尾，不空等启动窗口。带 `-h` / `--help` 的命令行不算用法有误——三个入口都
+只打印用法并退出 0，什么都不做。
 
 CLI 补充：
 
@@ -245,15 +246,25 @@ CLI 补充：
 browser-agent-client find-url [关键词…] [--only bookmarks|history] [--browser <名>]
                                [--limit N] [--since 1d|7h|YYYY-MM-DD] [--sort recent|visits]
 browser-agent-client attach --probe <应用数据根目录下的文件夹>   # 清单外浏览器受控探测
+browser-agent-server [--port 7788] [--url http://…] [--headless] [--slow-mo N]
+                      [--http-proxy http://…] [--no-storage] [--no-stealth] [--no-sandbox]
+                      [--attach [--attach-dir <浏览器数据目录> | --cdp-endpoint <端点>]]
+                       # 裸地址 http://… 等同 --url；--no-storage 不加载登录态、--no-stealth 关 stealth、
+                       # --no-sandbox 关 Chromium 沙箱。完整参数与端点清单：browser-agent-server --help
 browser-agent-cleanup [--port 端口] [--orphans-only]
                        # 目标实例 = --port 指定的那台（没给则是配置端口上的那台，默认 7788）
                        # 已死实例的残留一律回收；--orphans-only 绝不关停任何活服务
                        # 清理结果恒退出 0；只有命令行本身写错才退出 2，且不执行任何清理
 ```
 
-三个入口（client / server / cleanup）都支持 `-h` / `--help`，放在任意位置都只打印用法、退出 0。
+**不带参数的清理不是只读检查**：它会关停配置端口上的那台实例。只想看看 / 回收已死
+实例的残留，用 `--orphans-only`。
 
-参数解析是严格的：不认识的参数 / 子命令直接退出码 1 并指出是哪一个（不会被悄悄忽略）；
+三个入口（client / server / cleanup）都支持 `-h` / `--help`：放在任意位置都只打印用法、
+退出 0——先于参数校验，同一行里还有拼错的参数也算问用法；不启动、不清理任何东西。
+
+参数解析是严格的：不认识的参数 / 子命令直接退出码 1 并指出是哪一个（不会被悄悄忽略；
+唯一的例外就是上面说的问用法）；
 取值型参数两种写法都认（`--port 8000` / `--port=8000`）。没显式给的参数按配置文件解析，
 client 只把显式给出的参数下发给服务端；`--headless` 只管无头，不碰 `slow_mo`。
 `sites` / `find-url` / `attach` 的位置参数是自由文本，哪怕长得像 http 地址也不会被当成
