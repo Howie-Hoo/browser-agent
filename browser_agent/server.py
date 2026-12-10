@@ -34,8 +34,9 @@ import signal
 from datetime import datetime
 from typing import Optional
 
-if hasattr(sys.stdout, "reconfigure"):
-    sys.stdout.reconfigure(encoding="utf-8")
+from .utils import use_utf8_stdio  # noqa: E402  先于重依赖：缺依赖时的报错也要是可读的 UTF-8
+
+use_utf8_stdio()
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
 
@@ -239,6 +240,10 @@ class AppState:
                 return
             c = {**self.config, **(cfg or {})}
             attach_mode = c.get("mode") == "attach"
+            # 无显示的 Linux 上有头 Chromium 起不来。决策放在**拉起浏览器的地方**：
+            # 配置文件 / CLI / 请求体（session/start 会把 headless 写回配置）都盖不掉它
+            if not attach_mode and auto_headless_reason():
+                c["headless"] = True
             self.browser_starting = True
             try:
                 if not attach_mode:
@@ -1504,7 +1509,11 @@ async def _do_shutdown():
         _remove_pid()
     finally:
         # Windows 无 add_signal_handler；os.kill(pid, SIGTERM) 在 Windows 即
-        # TerminateProcess——浏览器落盘/关闭已在上方尽力完成，此处终止进程本体
+        # TerminateProcess——浏览器落盘/关闭已在上方尽力完成，此处终止进程本体。
+        # 进程被直接终止，on_cleanup 不会运行：收尾日志在这里补上，三平台的
+        # 生命周期日志链保持一致（排障时「关停后日志断在半截」会误导判断）
+        if sys.platform == "win32":
+            _log("服务退出清理完成")
         os.kill(os.getpid(), signal.SIGTERM)
 
 
@@ -1697,6 +1706,40 @@ def build_app() -> web.Application:
     return app
 
 
+def resolve_config_file() -> str:
+    """配置文件路径（可能不存在，此时返回空串）。
+
+    查找顺序：BROWSER_AGENT_CONFIG 指定路径 → 仓库根 browser_agent.yaml（源码
+    直跑：包目录上一级）→ 用户数据目录里的 browser_agent.yaml（安装后的全局
+    配置）。包随 pip 装进 site-packages 后「包目录上一级」不是用户能放文件的地方
+    ——任何目录下启动服务都读得到的位置只有用户数据目录（与 profiles / 站点经验
+    同级，升级不丢）。无副作用的纯路径计算，不建目录。
+    """
+    env_path = os.getenv("BROWSER_AGENT_CONFIG")
+    if env_path:
+        return env_path
+    for candidate in (os.path.normpath(os.path.join(_HERE, "..", "browser_agent.yaml")),
+                      os.path.join(user_data.home_root(), "browser_agent.yaml")):
+        if os.path.isfile(candidate):
+            return candidate
+    return ""
+
+
+def auto_headless_reason(platform: str = sys.platform,
+                         env: Optional[dict] = None) -> str:
+    """无显示环境下需要自动改无头时返回原因（空串 = 不需要）。纯函数，任意平台可测。
+
+    Linux 无显示环境（SSH / CI / 容器）下有头 Chromium 起不来（Missing X server）；
+    macOS / Windows 的窗口服务始终在场，不涉及。
+    """
+    if not platform.startswith("linux"):
+        return ""
+    e = os.environ if env is None else env
+    if e.get("DISPLAY") or e.get("WAYLAND_DISPLAY"):
+        return ""
+    return "无显示环境（未设 DISPLAY / WAYLAND_DISPLAY）"
+
+
 def main():
     args = sys.argv[1:]
     port = 7788
@@ -1716,8 +1759,7 @@ def main():
     cdp_endpoint = ""
     stealth_enabled = True
 
-    # 配置查找顺序：BROWSER_AGENT_CONFIG 指定路径 → 仓库根 browser_agent.yaml（包目录上一级）
-    config_file = os.getenv("BROWSER_AGENT_CONFIG") or os.path.join(_HERE, "..", "browser_agent.yaml")
+    config_file = resolve_config_file()
     if os.path.exists(config_file):
         try:
             import yaml
@@ -1789,6 +1831,11 @@ def main():
     if not cli_attach:
         mode = os.getenv("BROWSER_AGENT_MODE") or mode
 
+    # Linux 无显示环境下有头 Chromium 起不来：managed 模式默认改无头（attach 模式不拉浏览器，不涉及）
+    auto_headless = mode != "attach" and not headless and bool(auto_headless_reason())
+    if auto_headless:
+        headless = True
+
     _state.config.update({
         "port": port, "base_url": base_url, "headless": headless, "slow_mo": slow_mo,
         "viewport_w": viewport_w, "viewport_h": viewport_h,
@@ -1808,6 +1855,8 @@ def main():
              f"revision={_RUNNING_REVISION} instance={_INSTANCE_ID} "
              f"mode={_state.config.get('mode')} base_url={base_url} headless={headless} "
              f"log={log_path}")
+        if auto_headless:
+            _log(f"{auto_headless_reason()}：自动使用无头模式（需要有头请配置 Xvfb 并设 DISPLAY）")
         if mode == "attach":
             # attach 惰性连接：服务就绪即返回，首个带会话的请求才连用户浏览器。
             # 不在启动时自动导航（attach 模式不在用户浏览器里凭空开标签页）
