@@ -44,10 +44,9 @@ import subprocess
 from typing import Optional, Union
 
 from . import SERVICE_NAME as _SERVICE_NAME
-from .utils import SERVER_DRAIN_SEC, is_pid_alive
+from .utils import SERVER_DRAIN_SEC, is_pid_alive, use_utf8_stdio
 
-if hasattr(sys.stdout, "reconfigure"):
-    sys.stdout.reconfigure(encoding="utf-8")
+use_utf8_stdio()
 
 _PKG_DIR = os.path.dirname(os.path.abspath(__file__))
 
@@ -322,7 +321,13 @@ class BrowserAgentClient:
         except Exception as e:
             return {"ok": False, "error": f"服务通信异常: {e}", "steps": [], "screenshots": [], "errors": []}
 
-        _log(result.get("summary", ""))
+        summary = result.get("summary")
+        if summary:
+            _log(summary)
+        if not result.get("ok") and result.get("error"):
+            # 会话级失败（浏览器启动失败 / 排队超时 / 执行崩溃…）没有 summary：
+            # 原因必须打出来，不能只留一个非零退出码让 agent 无从下手
+            _err(result["error"])
         if result.get("report_file"):
             _log(f"报告: {result['report_file']}")
         for p in result.get("screenshots", []):
@@ -347,7 +352,13 @@ class BrowserAgentClient:
         except Exception as e:
             return {"ok": False, "error": str(e)}
 
-        _log(result.get("summary", ""))
+        summary = result.get("summary")
+        if summary:
+            _log(summary)
+        if not result.get("ok") and result.get("error"):
+            # 会话级失败（浏览器启动失败 / 排队超时 / 执行崩溃…）没有 summary：
+            # 原因必须打出来，不能只留一个非零退出码让 agent 无从下手
+            _err(result["error"])
         if result.get("report_file"):
             _log(f"报告: {result['report_file']}")
         return result

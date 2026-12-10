@@ -2,8 +2,11 @@
 不启动服务、不触碰真实浏览器数据。
 运行：pytest tests/test_client_cli.py -q
 """
+import json
 import os
+import subprocess
 import sys
+from pathlib import Path
 
 import pytest
 
@@ -178,9 +181,110 @@ def test_start_service_waits_when_attach_not_connected(monkeypatch):
     assert c.start_service() is True and waited == []
 
 
+# ── 错误可见性：失败原因必须出现在输出里（agent 只看得到退出码时无从下手）──
+
+REPO = os.path.join(os.path.dirname(__file__), "..")
+
+
+_CLI_ENV_EXTRAS = {"PYTHONFAULTHANDLER": "1"}
+
+
+def _real_cli(home: Path, *args: str) -> tuple[int, str]:
+    """真实 CLI 子进程（args 为 browser_agent.client 之后的参数；不起服务）。
+
+    严格按 UTF-8 解码：CLI 的 stdout / stderr 都必须是合法 UTF-8——Windows 上
+    stderr 曾是系统代码页，非 UTF-8 字节会让捕获端整段丢失或得到乱码。
+    """
+    r = subprocess.run(
+        [sys.executable, "-m", "browser_agent.client", *args],
+        capture_output=True, encoding="utf-8", timeout=120, check=False,
+        cwd=REPO, env=dict(os.environ, BROWSER_AGENT_HOME=str(home), PYTHONPATH=REPO,
+                           **_CLI_ENV_EXTRAS))
+    return r.returncode, (r.stdout or "") + (r.stderr or "")
+
+
+def _diag_report(home: Path) -> dict:
+    """断言失败时才跑的诊断变体：把「哪个环节不出声」一次定位出来。"""
+    variants = {
+        "stderr-print": [sys.executable, "-c",
+                         "import sys; print('err-中文', file=sys.stderr, flush=True); sys.exit(3)"],
+        "attach --discover": [sys.executable, "-m", "browser_agent.client",
+                              "attach", "--discover"],
+        "attach --probe": [sys.executable, "-m", "browser_agent.client", "attach",
+                           "--probe", "NoSuchFolderXyz"],
+        "attach bad-dir (again)": [sys.executable, "-m", "browser_agent.client", "attach",
+                                   os.path.join(str(home), "nope-again")],
+    }
+    report = {}
+    for name, cmd in variants.items():
+        r = subprocess.run(
+            cmd, capture_output=True, encoding="utf-8", errors="replace", timeout=120,
+            check=False, cwd=REPO,
+            env=dict(os.environ, BROWSER_AGENT_HOME=str(home), PYTHONPATH=REPO,
+                     PYTHONFAULTHANDLER="1"))
+        report[name] = {"exit": f"0x{r.returncode & 0xFFFFFFFF:08X}",
+                        "stdout": (r.stdout or "")[-400:],
+                        "stderr": (r.stderr or "")[-1200:]}
+    return report
+
+
+def test_cli_attach_non_browser_dir_prints_reason(tmp_path: Path) -> None:
+    """attach 指向非浏览器目录 → 立即拒绝（不启动服务）、退出码 1，且把原因打出来。
+
+    原因走 stderr：必须是原样的 UTF-8 中文，不能是 \\uXXXX 转义（Windows 上 stderr
+    默认系统代码页时就是这样）。
+    """
+    target = tmp_path / "not-a-browser"
+    target.mkdir()
+    code, out = _real_cli(tmp_path / "home", "attach", str(target))
+    if not (code == 1 and "Local State" in out and "目录不是浏览器数据目录" in out):
+        import json
+        raise AssertionError(f"exit=0x{code & 0xFFFFFFFF:08X} out={out!r}\n"
+                             f"诊断变体: {json.dumps(_diag_report(tmp_path / 'home'), ensure_ascii=False)}")
+
+
+def test_cli_streams_are_utf8(tmp_path: Path) -> None:
+    """CLI 入口把 stdout 与 stderr 都统一成 UTF-8（真实子进程里看实际编码）。
+    Windows 上 stderr 默认是系统代码页——同一条报错两个流两种编码，agent 捕获输出
+    时拿到的是乱码或替换字符。"""
+    r = subprocess.run(
+        [sys.executable, "-c",
+         "import sys, browser_agent.client; "
+         "print(sys.stdout.encoding.lower(), sys.stderr.encoding.lower())"],
+        capture_output=True, encoding="utf-8", timeout=60, check=False, cwd=REPO,
+        env=dict(os.environ, PYTHONPATH=REPO, **_CLI_ENV_EXTRAS))
+    assert (r.stdout or "").strip().split() == ["utf-8", "utf-8"], (r.stdout, r.stderr)
+
+
+def test_run_prints_error_object_instead_of_empty_line(monkeypatch: pytest.MonkeyPatch,
+                                                       capsys: pytest.CaptureFixture[str],
+                                                       isolated_home: Path) -> None:
+    """服务返回无 summary 的错误对象（如浏览器启动失败）→ 原因打到输出里，不留空行。"""
+    class _Resp:
+        def __init__(self, data):
+            self._data = data
+
+        def json(self):
+            return self._data
+
+    c = ba_client.BrowserAgentClient(auto_start=False)
+    try:
+        monkeypatch.setattr(c, "ensure_service_running", lambda: True)
+        monkeypatch.setattr(c._http, "post", lambda *a, **k: _Resp(
+            {"ok": False, "error": "浏览器启动失败: Missing X server"}))
+        res = c.run([{"action": "get_title"}])
+    finally:
+        c._http.close()
+    captured = capsys.readouterr()
+    assert res["ok"] is False
+    assert "浏览器启动失败" in captured.err
+    assert "浏览器启动失败" not in captured.out and "[客户端] \n" not in captured.out
+
+
 # ── started_by_me（谁拉起谁清理的事实源）──────────────────────
 
-def test_started_by_me_defaults_false_and_stays_false_when_already_running(monkeypatch):
+def test_started_by_me_defaults_false_and_stays_false_when_already_running(
+        monkeypatch: pytest.MonkeyPatch) -> None:
     """默认 False；服务已在运行（start_service 短路分支）不置位——那是别人拉起的。"""
     from browser_agent.client import BrowserAgentClient
 
@@ -192,11 +296,16 @@ def test_started_by_me_defaults_false_and_stays_false_when_already_running(monke
     assert c.started_by_me is False
 
 
-def test_started_by_me_set_only_after_popen(monkeypatch):
-    """真正 Popen 出服务进程才置 True（服务确系本进程拉起）。"""
+def test_started_by_me_set_only_after_popen(isolated_home: Path,
+                                           monkeypatch: pytest.MonkeyPatch) -> None:
+    """真正 Popen 出服务进程才置 True（服务确系本进程拉起）。
+
+    isolated_home 必须：否则 start_service 会读到真实 ~/.browser-agent 里已保存的
+    attach 偏好而走 attach 分支——那不是「拉起」路径，还会真等 20s 授权窗口。"""
     import browser_agent.utils as bau
     from browser_agent.client import BrowserAgentClient
 
+    monkeypatch.setattr(ba_client.time, "sleep", lambda s: None)  # 就绪轮询不吃真实等待
     c = BrowserAgentClient(auto_start=False)
     monkeypatch.setattr(c, "get_status", lambda: None)
     monkeypatch.setattr(bau, "check_system_resources", lambda: (True, ""))
