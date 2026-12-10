@@ -104,17 +104,23 @@ class BrowserAgentClient:
 
     参数：
         port:       服务端口（默认 7788）
-        base_url:   目标网页地址
-        headless:   无头模式（默认 False）
-        slow_mo:    操作间延迟 ms（默认 200）
+        base_url:   目标网页地址。缺省 None = 不指定，由服务端按自己的配置
+                    （browser_agent.yaml）或默认值决定；只有显式给出才覆盖配置
+        headless:   无头模式（默认 False，不改变服务端配置）
+        slow_mo:    操作间延迟 ms。缺省 None = 不指定，同 base_url
         auto_start: 未运行时自动启动（默认 True）
+
+    实例级配置（地址 / 无头 / 延迟）**只在显式给出时**才下发给服务端：client 的
+    默认值不是用户的意图，默认就下发会把服务端配置文件整个盖掉（配置里的
+    browser.base_url 曾经因此经 client 永远不生效）。CLI 的默认值（有头、
+    slow_mo 200）由 CLI 自己显式传入，行为不变。
         timeout:    HTTP 请求超时秒（默认 120）
         session_id: 会话标识（多任务共享服务时各占一个隔离 context；默认自动生成，
                     同一 client 实例的命令/会话操作都路由到同一 session）
     """
 
-    def __init__(self, port: int = 7788, base_url: str = "http://localhost:3000",
-                 headless: bool = False, slow_mo: int = 0, auto_start: bool = True,
+    def __init__(self, port: int = 7788, base_url: Optional[str] = None,
+                 headless: bool = False, slow_mo: Optional[int] = None, auto_start: bool = True,
                  timeout: int = 120, session_id: str = "", owner: str = ""):
         self.port = port
         self.base_url = base_url
@@ -184,13 +190,15 @@ class BrowserAgentClient:
                 _log(f"资源预检未通过：{detail}")
                 return False
 
-        _log(f"启动服务 → :{self.port} | {self.base_url} | {'无头' if self.headless else '有头'}")
-        cmd = [
-            sys.executable, "-m", "browser_agent.server",
-            f"--port={self.port}",
-            f"--url={self.base_url}",
-            f"--slow-mo={self.slow_mo}",
-        ] + attach_args
+        _log(f"启动服务 → :{self.port} | {self.base_url or '地址由服务端配置决定'} | "
+             f"{'无头' if self.headless else '有头'}")
+        # 显式给出的实例级配置才下发：没给的不传，服务端按配置文件 / 默认值决定
+        cmd = [sys.executable, "-m", "browser_agent.server", f"--port={self.port}"]
+        if self.base_url:
+            cmd.append(f"--url={self.base_url}")
+        if self.slow_mo is not None:
+            cmd.append(f"--slow-mo={self.slow_mo}")
+        cmd += attach_args
         if self.headless:
             cmd.append("--headless")
 
@@ -371,13 +379,15 @@ class BrowserAgentClient:
         """
         if not self.ensure_service_running():
             return {"ok": False, "error": "服务未运行"}
-        payload = {
-            "session_id": self.session_id,
-            "owner": self.owner,
-            "base_url": (url or self.base_url).rstrip("/"),
-            "headless": self.headless,
-            "slow_mo": self.slow_mo,
-        }
+        payload = {"session_id": self.session_id, "owner": self.owner}
+        # 同 start_service：只下发显式给出的实例级配置（服务端按「键在场才采用」处理）
+        target_url = url or self.base_url
+        if target_url:
+            payload["base_url"] = target_url.rstrip("/")
+        if self.headless:
+            payload["headless"] = True
+        if self.slow_mo is not None:
+            payload["slow_mo"] = self.slow_mo
         if context:
             payload["context"] = context
         try:
@@ -552,7 +562,9 @@ _VALUE_FLAGS = {"--port", "--url", "--slow-mo", "--only", "--browser",
 
 def _parse_args(args):
     sub = args[0] if args else "status"
-    pos, opts = [], {"port": 7788, "url": "http://localhost:3000", "headless": False, "slow_mo": 200}
+    # url / slow_mo 缺省 None：不传就不覆盖服务端配置（browser.base_url / browser.slow_mo）；
+    # --headless 保持「无头即无延迟」的既有语义，显式下发 slow_mo=0
+    pos, opts = [], {"port": 7788, "url": None, "headless": False, "slow_mo": None}
     i = 1
     while i < len(args):
         a = args[i]

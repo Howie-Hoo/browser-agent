@@ -30,6 +30,7 @@ ATTACH_CLI_PORT = 18804
 CLEAN_PORT = 18805
 FORCE_PORT = 18806
 ORPHAN_PORT = 18807
+CFG_PORT = 18808
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
@@ -105,6 +106,67 @@ def test_cli_full_lifecycle(pages):
             assert marker in log, f"日志缺生命周期事件: {marker}"
         assert "站点经验已更新" in log
     finally:
+        cleanup_home(home)
+
+
+def _wait_port_closed(port: int, timeout: float = 25.0) -> None:
+    """等服务真正退出（关停响应先于排水返回，期间 /status 仍应答）。"""
+    import httpx
+    c = httpx.Client(timeout=2, proxy=None)
+    try:
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            try:
+                c.get(f"http://127.0.0.1:{port}/status")
+            except Exception:
+                return
+            time.sleep(0.3)
+        raise AssertionError(f"端口 {port} 的服务未在 {timeout}s 内退出")
+    finally:
+        c.close()
+
+
+def _title_on(port: int) -> str:
+    import httpx
+    c = httpx.Client(timeout=60, proxy=None)
+    try:
+        return ok_step(c.post(f"http://127.0.0.1:{port}/run",
+                              json={"commands": [{"action": "get_title"}]}).json(), 0)["title"]
+    finally:
+        c.close()
+
+
+def test_cli_start_honors_base_url_from_config_file():
+    """不传 --url：服务端配置里的 browser.base_url 生效。此前 client 总把自己的默认
+    地址当 --url 下发，而命令行参数优先——配置里的地址经 client 启动永远不生效。
+    显式传 --url 时仍然命令行优先。"""
+    import httpx
+    home = fresh_home("ba-cli-cfg-")
+    os.makedirs(home, exist_ok=True)
+    with open(os.path.join(home, "browser_agent.yaml"), "w", encoding="utf-8") as f:
+        f.write('browser:\n  base_url: "data:text/html,<title>cfg-base-url-ok</title>"\n')
+    c = httpx.Client(timeout=5, proxy=None)
+    try:
+        # 端口经 port= 传：混在 args 里会被 run_cli 追加的默认端口覆盖（后写优先）
+        code, out = _cli(home, "start", "--headless", port=CFG_PORT)
+        assert code == 0, out
+        assert _title_on(CFG_PORT) == "cfg-base-url-ok"
+
+        code, out = _cli(home, "shutdown", port=CFG_PORT)
+        assert code == 0, out
+        _wait_port_closed(CFG_PORT)
+
+        code, out = _cli(home, "start", "--headless",
+                         "--url=data:text/html,<title>cli-wins</title>", port=CFG_PORT)
+        assert code == 0, out
+        assert _title_on(CFG_PORT) == "cli-wins"
+    finally:
+        try:
+            st = c.get(f"http://127.0.0.1:{CFG_PORT}/status").json()
+            c.post(f"http://127.0.0.1:{CFG_PORT}/shutdown", json={"instance_id": st["instance_id"]})
+        except Exception:
+            pass
+        c.close()
         cleanup_home(home)
 
 

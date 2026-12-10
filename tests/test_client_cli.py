@@ -181,6 +181,97 @@ def test_start_service_waits_when_attach_not_connected(monkeypatch):
     assert c.start_service() is True and waited == []
 
 
+# ── 实例级配置只在显式给出时才下发给服务端 ─────────────────
+# client 的默认值不是用户的意图：默认下发会把服务端配置文件整个盖掉
+# （配置里的 browser.base_url 曾因此经 client 永远不生效）
+
+def _captured_launch(monkeypatch: pytest.MonkeyPatch, isolated_home: Path,
+                     **kwargs) -> list:
+    """跑一次 start_service，返回传给 Popen 的命令行。隔离 HOME：不读真实 attach 偏好。"""
+    import browser_agent.utils as bau
+
+    c = ba_client.BrowserAgentClient(auto_start=False, **kwargs)
+    monkeypatch.setattr(c, "get_status", lambda: None)
+    monkeypatch.setattr(bau, "check_system_resources", lambda: (True, ""))
+    launched = []
+    monkeypatch.setattr(ba_client.subprocess, "Popen", lambda cmd, **k: launched.append(cmd))
+    monkeypatch.setattr(c, "is_running", lambda: True)   # 就绪轮询立即成功
+    monkeypatch.setattr(ba_client.time, "sleep", lambda s: None)
+    assert c.start_service() is True
+    return launched[0]
+
+
+def test_launch_does_not_override_server_config_by_default(monkeypatch: pytest.MonkeyPatch,
+                                                           isolated_home: Path) -> None:
+    cmd = _captured_launch(monkeypatch, isolated_home)
+    assert "--port=7788" in cmd                      # 端口必须给：client 要靠它通信
+    assert not [a for a in cmd if a.startswith("--url") or a.startswith("--slow-mo")]
+    assert "--headless" not in cmd
+
+
+def test_launch_passes_explicit_instance_config(monkeypatch: pytest.MonkeyPatch,
+                                                isolated_home: Path) -> None:
+    cmd = _captured_launch(monkeypatch, isolated_home, base_url="http://explicit.example",
+                           slow_mo=5, headless=True)
+    assert "--url=http://explicit.example" in cmd
+    assert "--slow-mo=5" in cmd and "--headless" in cmd
+
+
+def test_session_start_sends_only_explicit_instance_config(monkeypatch: pytest.MonkeyPatch) -> None:
+    """/session/start 会把请求体里的实例级配置写进服务端配置——同理只发显式给出的。"""
+    sent = []
+
+    class _Resp:
+        def json(self):
+            return {"ok": True}
+
+    def _client(**kwargs):
+        c = ba_client.BrowserAgentClient(auto_start=False, **kwargs)
+        monkeypatch.setattr(c, "ensure_service_running", lambda: True)
+        monkeypatch.setattr(c._http, "post",
+                            lambda url, json=None, timeout=None: sent.append(json) or _Resp())
+        return c
+
+    plain, explicit = _client(), _client(base_url="http://b.example/", headless=True, slow_mo=3)
+    try:
+        plain.session_start()
+        plain.session_start(url="http://u.example/")
+        explicit.session_start()
+    finally:
+        plain._http.close()
+        explicit._http.close()
+    assert set(sent[0]) == {"session_id", "owner"}
+    assert sent[1]["base_url"] == "http://u.example" and "slow_mo" not in sent[1]
+    assert sent[2] == {"session_id": explicit.session_id, "owner": "",
+                       "base_url": "http://b.example", "headless": True, "slow_mo": 3}
+
+
+def test_cli_instance_config_defaults_to_unspecified() -> None:
+    """CLI 不传地址 / 延迟 = 不指定（服务端配置决定）；显式给出才下发；
+    --headless 保持「无头即无延迟」。"""
+    _, _, opts = ba_client._parse_args(["start"])
+    assert opts["url"] is None and opts["slow_mo"] is None and opts["headless"] is False
+    assert ba_client._parse_args(["start", "--url=http://a.example"])[2]["url"] == "http://a.example"
+    assert ba_client._parse_args(["start", "http://b.example"])[2]["url"] == "http://b.example"
+    assert ba_client._parse_args(["start", "--slow-mo=7"])[2]["slow_mo"] == 7
+    assert ba_client._parse_args(["start", "--headless"])[2]["slow_mo"] == 0
+
+
+def test_cli_wires_unspecified_url_to_client(monkeypatch: pytest.MonkeyPatch) -> None:
+    seen = {}
+
+    class _Rec(_StubClient):
+        def __init__(self, **kwargs):
+            seen.update(kwargs)
+            super().__init__()
+
+    from browser_agent import client as cli
+    monkeypatch.setattr(cli, "BrowserAgentClient", lambda **kw: _Rec(**kw))
+    with pytest.raises(SystemExit):
+        _run_main(cli, ["start"])
+    assert seen["base_url"] is None and seen["slow_mo"] is None and seen["headless"] is False
+
+
 # ── 错误可见性：失败原因必须出现在输出里（agent 只看得到退出码时无从下手）──
 
 REPO = os.path.join(os.path.dirname(__file__), "..")
