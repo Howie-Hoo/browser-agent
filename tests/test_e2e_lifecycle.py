@@ -11,6 +11,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from types import SimpleNamespace
 
 import pytest
 
@@ -19,7 +20,8 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 pytestmark = pytest.mark.skipif(not os.getenv("RUN_E2E"), reason="需要 RUN_E2E=1（真实浏览器）")
 
 from e2e_helpers import (Service, fresh_home, cleanup_home, start_page_server,  # noqa: E402
-                         ok_step, run_cli)
+                         ok_step, run_cli, descendant_pids, wait_pid_gone,
+                         suspend_process, resume_process)
 
 PAGE_PORT = 18801
 SVC_PORT = 18802
@@ -27,6 +29,7 @@ CLI_PORT = 18803
 ATTACH_CLI_PORT = 18804
 CLEAN_PORT = 18805
 FORCE_PORT = 18806
+ORPHAN_PORT = 18807
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
@@ -142,6 +145,9 @@ def test_go_back_and_jpeg_screenshot(svc, pages):
     d = ok_step(r, 1)
     assert "/second" not in d["url"], d["url"]
 
+    # JPEG vs PNG 的体积对比要在照片型内容上做（噪点页）：纯色 / 文字页上 PNG
+    # 可能反而更小——Windows runner 上的纯文本页就出现过 PNG 22KB < JPEG 25KB
+    svc.run([{"action": "navigate", "url": f"{pages}/noise"}])
     tmp = tempfile.mkdtemp(prefix="ba-shot-")
     png = os.path.join(tmp, "s.png")
     jpg = os.path.join(tmp, "s.jpeg")
@@ -151,7 +157,7 @@ def test_go_back_and_jpeg_screenshot(svc, pages):
     assert open(png, "rb").read(8).startswith(b"\x89PNG")
     jpeg = open(jpg, "rb").read()
     assert jpeg[:2] == b"\xff\xd8", "JPEG 魔数校验"
-    assert len(jpeg) < os.path.getsize(png), "JPEG 应显著小于 PNG（省 token）"
+    assert len(jpeg) * 3 < os.path.getsize(png), "照片型内容上 JPEG 应远小于 PNG（省 token）"
 
 
 def test_upload_file_multi(svc, pages):
@@ -220,93 +226,123 @@ def test_site_experience_front_load_loop(svc, pages):
     svc.run([{"action": "delete_site", "domain": "127.0.0.1"}])
 
 
-# ── 精确进程清理真机（优雅路径 + 挂死强杀路径）──────────────
+# ── 精确进程清理真机（优雅路径 / 挂死强杀路径 / 硬杀后的孤儿回收）──
+# 三平台同一套用例：挂起/进程表/存活探测的平台差异收在 e2e_helpers
 
-def _descendant_pids(root_pid: int) -> list:
-    """root_pid 的全部后代 pid（ps 实测，只读本机进程表）。"""
-    out = subprocess.run(["ps", "-axo", "pid=,ppid="], capture_output=True,
-                         text=True, timeout=10).stdout
-    edges = {}
-    for line in out.splitlines():
-        parts = line.split()
-        if len(parts) == 2:
-            pid, ppid = int(parts[0]), int(parts[1])
-            edges.setdefault(ppid, []).append(pid)
-    result, queue = [], [root_pid]
-    while queue:
-        cur = queue.pop()
-        for child in edges.get(cur, []):
-            result.append(child)
-            queue.append(child)
-    return result
-
-
-def _wait_pid_gone(pid: int, timeout: float = 20.0) -> bool:
-    """等进程退出。pytest 是这些服务的父进程：退出后成 zombie，kill(pid,0)
-    仍成功——须顺手 waitpid 收尸才算真消失。"""
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
-        try:
-            os.kill(pid, 0)
-        except OSError:
-            return True
-        try:
-            wpid, _ = os.waitpid(pid, os.WNOHANG)
-            if wpid == pid:
-                return True   # 已收尸
-        except (ChildProcessError, OSError):
-            return True       # 不是本进程子进程且 kill 失败 → 已退出
+def _wait_browser_active(s: Service, timeout: float = 30.0) -> None:
+    deadline = time.time() + timeout
+    while time.time() < deadline:   # managed 启动即拉浏览器
+        if s.get("/status").get("browser_active"):
+            return
         time.sleep(0.3)
-    return False
+    raise AssertionError("浏览器未在期限内就绪")
 
 
-def test_cleanup_graceful_reaps_whole_tree(pages):
+def _run_cleanup(home: str, timeout: float = 120.0) -> subprocess.CompletedProcess:
+    env = dict(os.environ, BROWSER_AGENT_HOME=home, PYTHONPATH=REPO)
+    return subprocess.run([sys.executable, "-m", "browser_agent.cleanup"],
+                          capture_output=True, encoding="utf-8", timeout=timeout,
+                          env=env, cwd=REPO, check=False)
+
+
+def test_cleanup_graceful_reaps_whole_tree(pages: str) -> None:
     """优雅路径：真实 Chromium 进程树（server→driver→Chrome）随服务一并退出。"""
     home = fresh_home("ba-clean-gr-")
     s = Service(CLEAN_PORT, home, extra_args=[f"--url={pages}"])
     s.start()
-    deadline = time.time() + 30
-    while time.time() < deadline:   # managed 启动即拉浏览器
-        if s.get("/status").get("browser_active"):
-            break
-        time.sleep(0.3)
-    chrome_kids = _descendant_pids(s.proc.pid)
-    assert chrome_kids, "应有 playwright/Chromium 子进程树"
-    server_pid = s.proc.pid
-    env = dict(os.environ, BROWSER_AGENT_HOME=home, PYTHONPATH=REPO)
-    r = subprocess.run([sys.executable, "-m", "browser_agent.cleanup"],
-                       capture_output=True, text=True, timeout=60, env=env, cwd=REPO)
-    assert r.returncode == 0, r.stdout + r.stderr
-    assert "优雅关停" in r.stdout
-    assert _wait_pid_gone(server_pid), "服务进程应退出"
-    for p in chrome_kids:
-        assert _wait_pid_gone(p, 5), f"子进程 {p} 未随进程树退出（孤儿残留）"
-    assert not os.path.exists(os.path.join(home, "browser_agent.pid"))
-    s.proc = None   # 已由清理收尾，避免 fixture 再 kill 报噪声
-    s.http.close()
-    cleanup_home(home)
+    try:
+        _wait_browser_active(s)
+        chrome_kids = descendant_pids(s.proc.pid)
+        assert chrome_kids, "应有 playwright/Chromium 子进程树"
+        server_pid = s.proc.pid
+        r = _run_cleanup(home, timeout=60)
+        assert r.returncode == 0, r.stdout + r.stderr
+        assert "优雅关停" in r.stdout
+        assert wait_pid_gone(server_pid), "服务进程应退出"
+        for p in chrome_kids:
+            assert wait_pid_gone(p, 10), f"子进程 {p} 未随进程树退出（孤儿残留）"
+        assert not os.path.exists(os.path.join(home, "browser_agent.pid"))
+    finally:
+        s.proc = None   # 已由清理收尾，避免 shutdown 再 kill 报噪声
+        s.http.close()
+        cleanup_home(home)
 
 
-def test_cleanup_force_kills_unresponsive_server(pages):
-    """挂死路径：SIGSTOP 冻结服务（优雅关停无响应）→ SIGTERM 无效 → SIGKILL 收尸。"""
+def test_cleanup_force_kills_unresponsive_server(pages: str) -> None:
+    """挂死路径：挂起服务（HTTP 不再应答，优雅关停无效）→ 命令行核对身份 →
+    进程树终止无效 → 强杀收尸。身份核对在挂死时只剩命令行一条路——三平台
+    都必须拿得到命令行，否则会退化成「pid 活着就杀」。"""
     home = fresh_home("ba-clean-fk-")
     s = Service(FORCE_PORT, home, extra_args=[f"--url={pages}"])
     s.start()
-    deadline = time.time() + 30
-    while time.time() < deadline:
-        if s.get("/status").get("browser_active"):
-            break
-        time.sleep(0.3)
-    server_pid = s.proc.pid
-    os.kill(server_pid, 19)  # SIGSTOP：HTTP 不再应答，模拟挂死
-    time.sleep(0.5)
-    env = dict(os.environ, BROWSER_AGENT_HOME=home, PYTHONPATH=REPO)
-    r = subprocess.run([sys.executable, "-m", "browser_agent.cleanup"],
-                       capture_output=True, text=True, timeout=90, env=env, cwd=REPO)
-    os.kill(server_pid, 18)  # SIGCONT（若 SIGKILL 已生效则忽略 ENOENT）
-    assert r.returncode == 0, r.stdout + r.stderr
-    assert "进程树终止" in r.stdout, r.stdout
-    assert _wait_pid_gone(server_pid, 10), "挂死的服务应被强制终止"
-    s.proc = None
-    s.http.close()
-    cleanup_home(home)
+    try:
+        _wait_browser_active(s)
+        server_pid = s.proc.pid
+        suspend_process(server_pid)
+        time.sleep(0.5)
+        try:
+            r = _run_cleanup(home, timeout=150)
+        finally:
+            try:
+                resume_process(server_pid)  # 若已被强杀则忽略（进程已不存在）
+            except OSError:
+                pass
+        assert r.returncode == 0, r.stdout + r.stderr
+        assert "进程树终止" in r.stdout, r.stdout
+        assert wait_pid_gone(server_pid, 15), "挂死的服务应被强制终止"
+    finally:
+        s.proc = None
+        s.http.close()
+        cleanup_home(home)
+
+
+def _restrict_reaper_view(monkeypatch: pytest.MonkeyPatch, allowed: set) -> None:
+    """让孤儿回收只看得见 allowed 里的 pid（其余进程一律不在场）。
+
+    回收判据是全局的：真扫本机进程表会动到其他项目可能残留的 Playwright，
+    测试不碰真实环境——只验「本次造出的残留确实被收走」。
+    """
+    from browser_agent import cleanup
+
+    if os.name == "nt":
+        real_list = cleanup._list_processes_windows
+        monkeypatch.setattr(cleanup, "_list_processes_windows",
+                            lambda: [row for row in real_list() if row[0] in allowed])
+    else:
+        real_run = subprocess.run
+
+        def _ps_only_allowed(*args, **kwargs):
+            out = real_run(*args, **kwargs)
+            kept = [line for line in out.stdout.splitlines()
+                    if line.split()[:1] and line.split()[0] in allowed]
+            return SimpleNamespace(stdout="\n".join(kept) + "\n")
+
+        monkeypatch.setattr(cleanup.subprocess, "run", _ps_only_allowed)
+
+
+def test_cleanup_reaps_leftovers_after_hard_kill(pages: str,
+                                                 monkeypatch: pytest.MonkeyPatch) -> None:
+    """服务本体被硬杀且不带进程树（OOM / 任务管理器结束进程）：残留的 playwright
+    子进程由清理工具的孤儿回收收尾，stale pid 文件一并清掉。"""
+    from browser_agent import cleanup
+
+    home = fresh_home("ba-clean-orphan-")
+    s = Service(ORPHAN_PORT, home, extra_args=[f"--url={pages}"])
+    s.start()
+    try:
+        _wait_browser_active(s)
+        kids = {str(p) for p in descendant_pids(s.proc.pid)}
+        assert kids, "应有 playwright/Chromium 子进程树"
+        s.proc.kill()   # 只结束服务本体，不动子进程
+        s.proc.wait(timeout=15)
+        _restrict_reaper_view(monkeypatch, kids)
+        monkeypatch.setenv("BROWSER_AGENT_HOME", home)
+        assert cleanup.cleanup() == 0
+        assert not os.path.exists(os.path.join(home, "browser_agent.pid"))
+        # 子进程可能已随管道关闭自行退出，也可能靠孤儿回收——只验最终不残留
+        for p in kids:
+            assert wait_pid_gone(int(p), 30), f"硬杀后子进程 {p} 残留（孤儿回收未生效）"
+    finally:
+        s.proc = None
+        s.http.close()
+        cleanup_home(home)

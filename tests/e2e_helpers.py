@@ -2,12 +2,16 @@
 
 只在 RUN_E2E=1 时由 test_e2e_*.py 使用（需要真实浏览器环境）。
 绝不触碰真实用户数据：BROWSER_AGENT_HOME 一律指向临时目录。
+跨平台（Windows / macOS / Linux 同一套用例）：子进程输出严格按 UTF-8 解码
+（CLI 的 stdout 与 stderr 都固定输出 UTF-8，Windows 控制台默认代码页不是），
+进程表/挂起/存活探测按平台各走系统一手接口。
 """
 from contextlib import contextmanager
 import http.server
 import json
 import os
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -84,6 +88,26 @@ Document.prototype.querySelectorAll = function () {
 };
 </script></body></html>"""
 
+# 噪点页：JPEG 与 PNG 的体积对比用。纯色 / 文字页上 PNG 可能比 JPEG 还小
+# （无损压缩对大片相同颜色极有效），只有照片型内容（不可压缩的随机像素）才能
+# 稳定体现 JPEG 的体积优势
+NOISE_PAGE = """<!doctype html><html><head><title>噪点页</title>
+<style>body{margin:0}</style></head><body>
+<canvas id="noise" width="640" height="480"></canvas>
+<script>
+(function () {
+  const ctx = document.getElementById('noise').getContext('2d');
+  const img = ctx.createImageData(640, 480);
+  for (let i = 0; i < img.data.length; i += 4) {
+    img.data[i] = Math.random() * 256;
+    img.data[i + 1] = Math.random() * 256;
+    img.data[i + 2] = Math.random() * 256;
+    img.data[i + 3] = 255;
+  }
+  ctx.putImageData(img, 0, 0);
+})();
+</script></body></html>"""
+
 
 class _Handler(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
@@ -91,6 +115,8 @@ class _Handler(http.server.BaseHTTPRequestHandler):
             body = IFRAME_PAGE
         elif self.path.startswith("/second"):
             body = SECOND_PAGE
+        elif self.path.startswith("/noise"):
+            body = NOISE_PAGE
         elif self.path.startswith("/xy"):
             body = XY_PAGE
         elif self.path.startswith("/tall"):
@@ -193,8 +219,8 @@ def run_cli(home: str, *args, port: int = None, timeout: float = 90) -> tuple:
     if port is not None:
         cmd.append(f"--port={port}")
     r = subprocess.run(
-        cmd, capture_output=True, text=True, timeout=timeout,
-        env=dict(os.environ, BROWSER_AGENT_HOME=home, PYTHONPATH=REPO), cwd=REPO)
+        cmd, capture_output=True, encoding="utf-8", timeout=timeout,
+        env=dict(os.environ, BROWSER_AGENT_HOME=home, PYTHONPATH=REPO), cwd=REPO, check=False)
     return r.returncode, (r.stdout or "") + (r.stderr or "")
 
 
@@ -232,18 +258,146 @@ def cleanup_home(home: str) -> None:
 # ── 真实 Chrome 编排（临时 profile，自管端口）────────────────
 
 CHROME_CANDIDATES = [
+    # macOS
     "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
     "/Applications/Chromium.app/Contents/MacOS/Chromium",
     "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
     "/Applications/Brave Browser.app/Contents/MacOS/Brave Browser",
+    # Linux
+    "/usr/bin/google-chrome",
+    "/usr/bin/google-chrome-stable",
+    "/usr/bin/microsoft-edge",
+    "/usr/bin/chromium",
+    "/usr/bin/chromium-browser",
+    # Windows（%LOCALAPPDATA% 经 expandvars 展开）
+    r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+    r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe",
+    r"%LOCALAPPDATA%\Google\Chrome\Application\chrome.exe",
+    r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
+    r"C:\Program Files\Microsoft\Edge\Application\msedge.exe",
 ]
+# 发行版包名不一：固定路径都没有时再找 PATH
+_CHROME_NAMES = ("google-chrome", "google-chrome-stable", "chromium", "chromium-browser",
+                 "microsoft-edge")
 
 
 def find_chrome() -> str:
-    for p in CHROME_CANDIDATES:
-        if os.path.isfile(p):
-            return p
+    for candidate in CHROME_CANDIDATES:
+        path = os.path.expandvars(candidate)
+        if os.path.isfile(path):
+            return path
+    for name in _CHROME_NAMES:
+        found = shutil.which(name)
+        if found:
+            return found
     return ""
+
+
+# ── 进程观测与控制（三平台；只用于测试断言与场景构造）──────────
+
+_PS_PROCS = ("[Console]::OutputEncoding=[Text.Encoding]::UTF8; Get-CimInstance Win32_Process"
+             " | Select-Object ProcessId,ParentProcessId | ConvertTo-Json -Compress")
+
+
+def _process_edges() -> dict:
+    """{父 pid: [子 pid…]}：POSIX 读 ps，Windows 读 PowerShell CIM（测试自己的观测
+    手段，不复用被测代码的清理/探测实现）。"""
+    if os.name == "nt":
+        raw = subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-Command",
+                              _PS_PROCS], capture_output=True, encoding="utf-8", timeout=60,
+                              check=False).stdout
+        rows = json.loads(raw) if raw.strip() else []
+        if isinstance(rows, dict):
+            rows = [rows]
+        pairs = [(int(r["ProcessId"]), int(r["ParentProcessId"])) for r in rows]
+    else:
+        out = subprocess.run(["ps", "-axo", "pid=,ppid="], capture_output=True,
+                             encoding="utf-8", timeout=10, check=False).stdout
+        pairs = [tuple(int(x) for x in line.split()) for line in out.splitlines()
+                 if len(line.split()) == 2]
+    edges = {}
+    for pid, ppid in pairs:
+        edges.setdefault(ppid, []).append(pid)
+    return edges
+
+
+def descendant_pids(root_pid: int) -> list:
+    """root_pid 的全部后代 pid（只读本机进程表）。"""
+    edges = _process_edges()
+    result, queue = [], [root_pid]
+    while queue:
+        for child in edges.get(queue.pop(), []):
+            result.append(child)
+            queue.append(child)
+    return result
+
+
+def pid_alive(pid: int) -> bool:
+    """进程是否还活着（含未收尸的 zombie）。"""
+    if os.name == "nt":
+        import ctypes
+        kernel32 = ctypes.windll.kernel32
+        kernel32.OpenProcess.restype = ctypes.c_void_p
+        handle = kernel32.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+        if not handle:
+            return False
+        try:
+            code = ctypes.c_ulong()
+            kernel32.GetExitCodeProcess(ctypes.c_void_p(handle), ctypes.byref(code))
+            return code.value == 259  # STILL_ACTIVE
+        finally:
+            kernel32.CloseHandle(ctypes.c_void_p(handle))
+    try:
+        os.kill(pid, 0)
+    except OSError:
+        return False
+    try:
+        wpid, _ = os.waitpid(pid, os.WNOHANG)
+    except (ChildProcessError, OSError):
+        return True   # 不是本进程的子进程且 kill 成功 → 活着
+    return wpid != pid  # 是本进程子进程且已退出 → waitpid 收尸后算消失
+
+
+def wait_pid_gone(pid: int, timeout: float = 20.0) -> bool:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if not pid_alive(pid):
+            return True
+        time.sleep(0.3)
+    return not pid_alive(pid)
+
+
+def _suspend_or_resume(pid: int, resume: bool) -> None:
+    """挂死模拟：POSIX 用 SIGSTOP/SIGCONT，Windows 用 NtSuspend/NtResumeProcess
+    （Windows 无 SIGSTOP；这组内核接口自 XP 起稳定，psutil 的 suspend 同样走它）。"""
+    if os.name != "nt":
+        os.kill(pid, signal.SIGCONT if resume else signal.SIGSTOP)
+        return
+    import ctypes
+    kernel32, ntdll = ctypes.windll.kernel32, ctypes.windll.ntdll
+    kernel32.OpenProcess.restype = ctypes.c_void_p
+    kernel32.OpenProcess.argtypes = [ctypes.c_ulong, ctypes.c_int, ctypes.c_ulong]
+    kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+    fn = ntdll.NtResumeProcess if resume else ntdll.NtSuspendProcess
+    fn.argtypes = [ctypes.c_void_p]
+    fn.restype = ctypes.c_long
+    handle = kernel32.OpenProcess(0x0800, False, pid)  # PROCESS_SUSPEND_RESUME
+    if not handle:
+        raise OSError(f"OpenProcess({pid}) 失败: {ctypes.GetLastError()}")
+    try:
+        status = fn(handle)
+        if status != 0:
+            raise OSError(f"{'NtResumeProcess' if resume else 'NtSuspendProcess'} 失败: {status:#x}")
+    finally:
+        kernel32.CloseHandle(handle)
+
+
+def suspend_process(pid: int) -> None:
+    _suspend_or_resume(pid, resume=False)
+
+
+def resume_process(pid: int) -> None:
+    _suspend_or_resume(pid, resume=True)
 
 
 def wait_devtools_port(profile_dir: str, timeout=25) -> int:

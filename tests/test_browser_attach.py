@@ -6,6 +6,7 @@
 """
 import os
 import sys
+from pathlib import Path
 
 import pytest
 
@@ -302,12 +303,20 @@ def test_probe_rejects_parent_escape(tmp_path, monkeypatch):
     assert not res["ok"]
 
 
+def _symlink_or_skip(link: Path, target: object) -> None:
+    """建目录软链接；本机不允许时跳过（Windows 需开发者模式或管理员权限）。"""
+    try:
+        os.symlink(str(target), str(link), target_is_directory=True)
+    except (OSError, NotImplementedError) as e:
+        pytest.skip(f"本机不允许创建软链接（{type(e).__name__}: {e}）")
+
+
 def test_probe_symlink_escape_rejected(tmp_path, monkeypatch):
     root = _fake_probe_root(tmp_path, monkeypatch)
     outside = tmp_path / "outside"
     outside.mkdir()
     (outside / "Local State").write_text("{}", encoding="utf-8")
-    (root / "evil").symlink_to(outside)
+    _symlink_or_skip(root / "evil", outside)
     res = ba.probe_app_data_folder("evil")
     # 软链接指向根目录之外：不当作浏览器发现
     assert not res["ok"] or all(
@@ -316,13 +325,12 @@ def test_probe_symlink_escape_rejected(tmp_path, monkeypatch):
 
 def test_probe_in_root_symlink_allowed(tmp_path, monkeypatch):
     """根目录内的软链接（snap current 布局）照常穿透。"""
-    import os as _os
     root = _fake_probe_root(tmp_path, monkeypatch)
     snap_app = root / "chromium-snap"
     revision = snap_app / "1234" / ".config" / "chromium"
     revision.mkdir(parents=True)
     (revision / "Local State").write_text("{}", encoding="utf-8")
-    _os.symlink("1234", snap_app / "current")
+    _symlink_or_skip(snap_app / "current", "1234")
     res = ba.probe_app_data_folder("chromium-snap")
     assert res["ok"]
     assert res["folders"][0]["browsers"][0]["name"] == "chromium"

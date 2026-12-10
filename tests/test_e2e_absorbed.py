@@ -194,8 +194,11 @@ def test_tab_idle_recycling_closes_stale_keeps_active(pages):
 def test_search_local_real_batch(svc, pages):
     r = svc.run([{"action": "navigate", "url": f"{pages}/second"},
                  {"action": "search_local", "keywords": ["the"], "limit": 3}], sid="sl")
-    d = ok_step(r, 1)
-    if not d.get("ok") and "未找到任何可辨认" in d.get("error", ""):
+    step = r["steps"][1]
+    # 先判跳过、后断言：ok_step 一旦断言失败就到不了 skip——干净机器（CI）上没有
+    # 任何浏览器数据目录，这条用例本该跳过而不是失败
+    if not step["ok"] and "未找到任何可辨认" in step.get("error", ""):
         pytest.skip("本机无可辨认的浏览器数据目录")
+    d = ok_step(r, 1)
     assert d["ok"] and "counts" in d and "searched" in d
     assert d["counts"]["history"] <= 3

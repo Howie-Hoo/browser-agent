@@ -166,6 +166,17 @@ def test_screenshots(svc, pages, tmp_path):
     assert os.path.isfile(p2)
 
 
+def test_clip_screenshot_default_path_is_report_dir(svc, pages):
+    """clip_screenshot 不传 path：落报告目录（与执行报告同目录）并返回绝对路径——
+    不再写服务进程启动目录下的相对 temp/。"""
+    svc.run([{"action": "navigate", "url": pages}])
+    r = svc.run([{"action": "clip_screenshot", "selector": "#signup"}])
+    clip = ok_step(r, 0)["path"]
+    assert os.path.isabs(clip) and os.path.isfile(clip) and os.path.getsize(clip) > 100
+    assert os.path.dirname(clip) == os.path.dirname(r["report_file"]), (clip, r["report_file"])
+    assert os.path.basename(clip).startswith("clip_")
+
+
 # ── 多标签页（多会话同名不撞键）──────────────────────────
 
 def test_tabs_across_sessions(svc, pages):

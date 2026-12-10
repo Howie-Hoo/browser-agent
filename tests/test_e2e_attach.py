@@ -10,7 +10,6 @@
 """
 import json
 import os
-import subprocess
 import sys
 import tempfile
 import time
@@ -23,7 +22,7 @@ pytestmark = pytest.mark.skipif(not os.getenv("RUN_E2E"), reason="需要 RUN_E2E
 
 from e2e_helpers import (Service, fresh_home, cleanup_home, start_page_server,  # noqa: E402
                          ok_step, wait_active_batches, find_chrome, wait_devtools_port,
-                         spawn_chrome, stop_chrome)
+                         spawn_chrome, stop_chrome, run_cli)
 
 @pytest.fixture(scope="module")
 def pages():
@@ -248,16 +247,14 @@ def test_attach_dead_port_fails_with_clear_error(pages):
 
 def test_cli_attach_rejects_non_browser_dir():
     """CLI 对非浏览器目录立即拒绝（不启动服务）。"""
-    r = subprocess.run(
-        [sys.executable, "-m", "browser_agent.client", "attach", "/tmp",
-         "--port=18715"],
-        cwd=os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
-        env=dict(os.environ, BROWSER_AGENT_HOME=fresh_home("ba-attach-cli-"),
-                 PYTHONPATH=os.path.dirname(os.path.dirname(os.path.abspath(__file__)))),
-        capture_output=True, text=True, timeout=30,
-    )
-    assert r.returncode != 0
-    assert "Local State" in (r.stdout + r.stderr)
+    home = fresh_home("ba-attach-cli-reject-")
+    try:
+        # CLI 启动契约（UTF-8 解码 / 隔离 HOME / PYTHONPATH）走共享实现 run_cli
+        code, out = run_cli(home, "attach", "/tmp", port=18715, timeout=30)
+        assert code != 0, f"exit=0x{code & 0xFFFFFFFF:08X} out={out!r}"
+        assert "Local State" in out, f"exit=0x{code & 0xFFFFFFFF:08X} out={out!r}"
+    finally:
+        cleanup_home(home)
 
 
 # ── CLI attach 成功全链路（真实可连浏览器 → 就绪等待 → 真实操作 → 退出码 0）──
