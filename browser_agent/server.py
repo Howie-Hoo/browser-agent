@@ -38,8 +38,6 @@ from .utils import use_utf8_stdio  # noqa: E402  先于重依赖：缺依赖时�
 
 use_utf8_stdio()
 
-_HERE = os.path.dirname(os.path.abspath(__file__))
-
 try:
     from aiohttp import web
 except ImportError:
@@ -52,7 +50,8 @@ from . import site_patterns
 from . import user_data
 from . import logs
 from .utils import SERVER_DRAIN_SEC
-from .http_guard import json_body_guard, request_guard
+from .config import ATTACH, Config, ConfigError, displayless_reason, parse_server_args, resolve_config
+from .http_guard import VALIDATED_BODY, json_body_guard, request_guard
 from . import __version__ as _VERSION
 from . import SERVICE_NAME as _SERVICE_NAME
 
@@ -134,18 +133,11 @@ class AppState:
         self.session_id: Optional[str] = None
         # 多会话注册表：sid -> Session。旧客户端不带 session_id 的请求归入 DEFAULT_SESSION
         self.sessions: dict = {}
-        self.config = {
-            "port": 7788,
-            "base_url": "http://localhost:3000",
-            "headless": False,
-            "slow_mo": 0,
-            "viewport_w": 1440,
-            "viewport_h": 900,
-            "mode": "managed",          # managed=自拉隔离 Chromium | attach=附着用户日常浏览器
-            "attach_dir": "",           # attach：浏览器用户数据目录（含 Local State 那层）
-            "cdp_endpoint": "",         # attach：显式 CDP 端点（高级，优先于 attach_dir）
-            "stealth_enabled": True,
-        }
+        # 运行态配置：默认值与配置解析同源（config.Config）；main() 启动时用解析结果整体覆盖
+        self.config = Config().as_dict()
+        # 最近一次浏览器启动失败的原因（None = 没有失败在身）。client 据此在 start 时
+        # 如实报告「浏览器起不来」及其原因，而不是服务一应答就返回成功
+        self.browser_error: Optional[str] = None
         self.macros = {}
         self.stream_clients = set()
         self._broker_lock = asyncio.Lock()
@@ -239,10 +231,10 @@ class AppState:
             if self.proxy is not None and self.proxy.is_browser_open():
                 return
             c = {**self.config, **(cfg or {})}
-            attach_mode = c.get("mode") == "attach"
+            attach_mode = c["mode"] == ATTACH
             # 无显示的 Linux 上有头 Chromium 起不来。决策放在**拉起浏览器的地方**：
-            # 配置文件 / CLI / 请求体（session/start 会把 headless 写回配置）都盖不掉它
-            if not attach_mode and auto_headless_reason():
+            # 配置文件 / CLI / 请求体（session/start 冷启动可带入实例级配置）都盖不掉它
+            if not attach_mode and displayless_reason():
                 c["headless"] = True
             self.browser_starting = True
             try:
@@ -257,35 +249,44 @@ class AppState:
                         raise RuntimeError(f"资源预检未通过：{detail}")
                 _log(f"浏览器启动中（{c.get('mode')}；attach 时如浏览器出现授权弹窗，"
                      f"需用户点击「允许」）")
-                self.proxy = BrowserProxy(
-                    base_url=c["base_url"],
-                    headless=c["headless"],
-                    slow_mo=c["slow_mo"],
-                    viewport_w=c["viewport_w"],
-                    viewport_h=c["viewport_h"],
-                    proxy_server=c.get("http_proxy"),
-                    record_video_dir=c.get("record_video_dir"),
-                    record_har_path=c.get("record_har_path"),
-                    no_storage=c.get("no_storage", False),
-                    ignore_https_errors=c.get("ignore_https_errors", False),
-                    mode="attach" if attach_mode else "managed",
-                    attach_dir=c.get("attach_dir", ""),
-                    cdp_endpoint=c.get("cdp_endpoint", ""),
-                    stealth_enabled=c.get("stealth_enabled", True),
-                    storage_guard=self._shared_context_refusal,
-                )
                 try:
+                    self.proxy = BrowserProxy(
+                        base_url=c["base_url"],
+                        headless=c["headless"],
+                        slow_mo=c["slow_mo"],
+                        viewport_w=c["viewport_w"],
+                        viewport_h=c["viewport_h"],
+                        timeout=c["timeout_ms"],
+                        proxy_server=c["proxy_server"],
+                        proxy_username=c["proxy_username"],
+                        proxy_password=c["proxy_password"],
+                        record_video_dir=c["record_video_dir"],
+                        record_har_path=c["record_har_path"],
+                        no_storage=not c["auto_load_state"],
+                        no_sandbox=c["no_sandbox"],
+                        ignore_https_errors=c["ignore_https_errors"],
+                        mode=c["mode"],
+                        attach_dir=c["attach_dir"],
+                        cdp_endpoint=c["cdp_endpoint"],
+                        stealth_enabled=c["stealth_enabled"],
+                        storage_guard=self._shared_context_refusal,
+                    )
                     await self.proxy.start()
                 except BaseException as e:
                     # 启动失败（附着被拒/端点死/资源不足…）：清掉半启动实例，
-                    # 防泄漏 playwright driver 子进程；下次请求重建
-                    _log(f"浏览器启动失败: {str(e).splitlines()[0]}")
-                    try:
-                        await self.proxy.stop()
-                    except Exception:
-                        pass
+                    # 防泄漏 playwright driver 子进程；下次请求重建。
+                    # 原因留在运行态：client 的 start 据此如实报告，不必去翻服务日志
+                    reason = _launch_failure_reason(e)
+                    self.browser_error = reason
+                    _log(f"浏览器启动失败: {reason}")
+                    if self.proxy is not None:      # 构造阶段就抛出时还没有实例
+                        try:
+                            await self.proxy.stop()
+                        except Exception:
+                            pass
                     self.proxy = None
                     raise
+                self.browser_error = None
                 self.sessions.clear()
                 # 首个（通常是 default）会话直接落在浏览器自带的 default context 上
                 self._register_session(DEFAULT_SESSION, context_mode="user")
@@ -368,9 +369,9 @@ class AppState:
 
     async def _ensure_session_inner(self, sid: str, owner: str = "",
                                     context_mode: str = "isolated") -> tuple:
+        # 「传入的实例级配置未生效」由调用方按实际传入的键判断（handle_session_start）。
+        # 以前这里只要浏览器在跑就发警告——什么都没传的普通新会话也被说成未生效
         warnings = None
-        if self.proxy is not None and self.proxy.is_browser_open() and sid not in self.sessions:
-            warnings = "浏览器已在运行（被其他会话共享）：本次传入的实例级配置（headless/viewport/代理等）未生效，会话沿用现有实例"
         await self.ensure_proxy()
         if sid in self.sessions:
             sess = self.sessions[sid]
@@ -700,6 +701,12 @@ def _apply_token_budget(step_record: dict, max_chars: int) -> dict:
     return step_record
 
 
+def _launch_failure_reason(error: BaseException) -> str:
+    """浏览器启动失败的原因（单行、限长）。空消息的异常以类名代之——原因会进运行态
+    供 client 的就绪等待判断「已经失败、不必再等」，不能是空串。"""
+    return " ".join(str(error).split())[:500] or type(error).__name__
+
+
 async def execute_commands(commands: list, out_dir: str, compact: bool = False,
                            generate_report: bool = True, session_id: str = "unknown") -> dict:
     _state._inflight += 1
@@ -745,7 +752,7 @@ async def _execute_commands_inner(commands, out_dir, compact, generate_report,
         return {"ok": False, "session_id": session_id,
                 "error": f"会话 '{session_id}' 无可用页面", "steps": [], "errors": []}
     for i, cmd in enumerate(commands):
-        action = cmd.get("action", cmd.get("type", ""))
+        action = cmd.get("action", "")
         comment = cmd.get("comment", "")
         # 每步开始即刷新活跃时间：单步长命令（如 watch_for_change 数分钟）期间
         # 会话仍算活跃，不会被空闲回收腰斩正在执行的批
@@ -1018,9 +1025,9 @@ async def execute_check(check_type: str, out_dir: str, session_id: str = "unknow
     )
     proxy = _state.proxy
     screenshots, data = [], {}
-    valid = {"full", "panels", "dom", "perf", "a11y", "interact", "all"}
-    if check_type not in valid:
-        return {"ok": False, "error": f"未知类型: {check_type}，可用: {sorted(valid)}"}
+    from .run_check import CHECK_TYPES
+    if check_type not in CHECK_TYPES:
+        return {"ok": False, "error": f"未知类型: {check_type}，可用: {sorted(CHECK_TYPES)}"}
 
     if check_type in ("full", "all"):
         p = await check_full_screenshot(proxy, out_dir)
@@ -1241,6 +1248,13 @@ async def handle_status(request: web.Request) -> web.Response:
         "tab_idle_sec": TAB_IDLE_SEC,
         # 浏览器连接中（attach ≈ 等待用户在浏览器点「允许」）：client 据此提示
         "browser_starting": _state.browser_starting,
+        # 最近一次浏览器启动失败的原因（None = 没有失败在身）：client 的 start 据此
+        # 如实报告，agent 不必去翻服务日志
+        "browser_error": _state.browser_error,
+        # 配置来源：有配置文件时给出路径；headless_auto 表示无头不是用户设的
+        "config_file": _state.config.get("config_file", ""),
+        "headless_auto": bool(_state.config.get("headless_auto", False)),
+        "sandbox": _state.proxy.sandbox_info() if browser_active and _state.proxy is not None else None,
         # 全生命周期日志文件（client 失败时把路径带给用户/agent 排障）
         "log_file": logs.log_path(),
         # 前置检查输出站点经验列表（带别名：用户说「小红书」也能对上
@@ -1259,27 +1273,36 @@ async def handle_status(request: web.Request) -> web.Response:
     return _json(resp)
 
 
+# /session/start 可带入的实例级配置（只影响浏览器启动；浏览器运行期间固定）
+INSTANCE_KEYS = ("base_url", "headless", "slow_mo", "viewport_w", "viewport_h")
+
+
 async def handle_session_start(request: web.Request) -> web.Response:
     """启动/获取会话 — 单 Chromium 多会话模型。
 
-    浏览器未运行则拉起（实例级配置生效）；已在运行则在其上为本会话开
-    context。context=isolated（默认，cookie/storage 互不干扰）或
+    浏览器未运行则拉起——此时请求体里的实例级配置（INSTANCE_KEYS）生效；已在
+    运行则在其上为本会话开 context，请求体里的实例级配置不生效，响应以
+    ignored + warning 如实说明（绝不悄悄改全局配置）。context=isolated（默认，cookie/storage 互不干扰）或
     context=user（共享 default context；attach 模式即用户真实 profile，
     登录态免费，关闭时只关自建标签页）。多任务命令批按会话并行（同会话内串行保序）。
     """
     body = await _read_body(request)
     sid = str(body.get("session_id") or DEFAULT_SESSION)
-    for k in ("base_url", "headless", "slow_mo", "viewport_w", "viewport_h"):
-        if k in body:
-            _state.config[k] = body[k]
     context_mode = body.get("context") or "isolated"
-    if context_mode not in ("isolated", "user"):
-        return _json({"ok": False, "error": "context 必须是 'isolated' 或 'user'"})
+    # 实例级配置只决定浏览器怎么启动，在浏览器存活期间固定——所以**只在冷启动生效**。
+    # 浏览器已在运行时，请求体里带来的实例级配置不生效也不落盘，并如实告知。
+    # （以前是先写进全局配置再回一句「未生效」：实际已经改了，之后别的会话的
+    # 自动导航就用上了被改掉的地址。）
+    cold = not (_state.proxy is not None and _state.proxy.is_browser_open())
+    requested = {k: body[k] for k in INSTANCE_KEYS if k in body}
+    ignored = {} if cold else {k: v for k, v in requested.items() if _state.config.get(k) != v}
+    if cold:
+        _state.config.update(requested)
     try:
-        sess, created, warning = await _state.ensure_session(
+        sess, created, _ = await _state.ensure_session(
             sid, str(body.get("owner") or ""), context_mode=context_mode)
         if sess is None:
-            return _json({"ok": False, "error": warning or "会话创建失败"})
+            return _json({"ok": False, "error": "会话创建失败"})
         _state.switch_to_session(sid)
         resp = {
             "ok": True,
@@ -1290,11 +1313,13 @@ async def handle_session_start(request: web.Request) -> web.Response:
             "headless": _state.config["headless"],
             "active_sessions": len(_state.sessions),
         }
-        if warning:
-            resp["warning"] = warning
+        if ignored:
+            resp["ignored"] = sorted(ignored)
+            resp["warning"] = ("浏览器已在运行，实例级配置在其存活期间固定：本次传入的 "
+                               f"{' / '.join(sorted(ignored))} 未生效（先 shutdown 再带参启动才能改）")
         return _json(resp)
     except Exception as e:
-        return _json({"ok": False, "error": str(e)})
+        return _json({"ok": False, "error": f"浏览器启动失败: {e}"})
 
 
 # 控制操作（reset/stop/refresh）等待会话锁的短时限：会话忙（有命令批在跑）时
@@ -1380,16 +1405,10 @@ async def _maintenance_middleware(request, handler):
 
 
 async def handle_run(request: web.Request) -> web.Response:
+    # 请求体形状由入口的 json_body_guard 按路由 schema 校验过：commands 必为
+    # 非空命令对象数组，字段都是已知键（不认识的字段 / 类型不对已在入口 400）
     body = await _read_body(request)
-    if not body:
-        return _json({"success": False, "ok": False, "error": "缺少 commands 字段或请求体为空"})
-
-    commands = body.get("commands", body.get("steps", []))
-    if not commands:
-        return _json({"success": False, "ok": False, "error": "缺少 commands 字段"})
-    if isinstance(commands, dict):
-        commands = [commands]
-
+    commands = body["commands"]
     sid = _sid_from_body(body)
     try:
         await _state.ensure_session(sid, str(body.get("owner") or ""),
@@ -1409,7 +1428,7 @@ async def handle_run(request: web.Request) -> web.Response:
             return _json({"success": False, "ok": False, "error": f"会话 '{sid}' 无可用页面"})
         # 若页面空白且无 navigate 指令则自动导航
         try:
-            has_nav = any(c.get("action", c.get("type", "")) == "navigate" for c in commands)
+            has_nav = any(c.get("action") == "navigate" for c in commands)
             if not has_nav and _state.proxy.current_url in ("about:blank", ""):
                 commands = [{"action": "navigate", "url": _state.config["base_url"]}] + commands
 
@@ -1534,8 +1553,13 @@ def _json(data: dict, status: int = 200) -> web.Response:
 
 
 async def _read_body(request: web.Request) -> dict:
-    # 直接 read()（aiohttp 缓存请求体）：不能先看 can_read_body——最内层的请求体
-    # 校验中间件已经把流读到末尾，那个属性此时恒为 False，会误判成「没有请求体」
+    # 入口中间件校验并归一过的请求体（已按路由 schema 校验、丢掉了 null 可选字段）
+    validated = request.get(VALIDATED_BODY) if hasattr(request, "get") else None
+    if isinstance(validated, dict):
+        return validated
+    # 没经过中间件（直调处理函数的测试替身、或请求没有 body）：自己读。
+    # 直接 read()（aiohttp 缓存请求体）：不能先看 can_read_body——中间件读过之后
+    # 流已到末尾，那个属性恒为 False，会误判成「没有请求体」
     raw = await request.read()
     if not raw.strip():
         return {}
@@ -1711,144 +1735,20 @@ def build_app() -> web.Application:
     return app
 
 
-def resolve_config_file() -> str:
-    """配置文件路径（可能不存在，此时返回空串）。
+def main(argv: Optional[list] = None) -> int:
+    """服务入口。配置有误时退出码 2，把原因打到 stderr。
 
-    查找顺序：BROWSER_AGENT_CONFIG 指定路径 → 仓库根 browser_agent.yaml（源码
-    直跑：包目录上一级）→ 用户数据目录里的 browser_agent.yaml（安装后的全局
-    配置）。包随 pip 装进 site-packages 后「包目录上一级」不是用户能放文件的地方
-    ——任何目录下启动服务都读得到的位置只有用户数据目录（与 profiles / 站点经验
-    同级，升级不丢）。无副作用的纯路径计算，不建目录。
+    配置是用户的明确意图：写错了就直接报错，不替人退回默认值——那只会让人
+    以为配置生效了。解析规则与 client 同源（config 模块）。
     """
-    env_path = os.getenv("BROWSER_AGENT_CONFIG")
-    if env_path:
-        return env_path
-    for candidate in (os.path.normpath(os.path.join(_HERE, "..", "browser_agent.yaml")),
-                      os.path.join(user_data.home_root(), "browser_agent.yaml")):
-        if os.path.isfile(candidate):
-            return candidate
-    return ""
-
-
-def auto_headless_reason(platform: str = sys.platform,
-                         env: Optional[dict] = None) -> str:
-    """无显示环境下需要自动改无头时返回原因（空串 = 不需要）。纯函数，任意平台可测。
-
-    Linux 无显示环境（SSH / CI / 容器）下有头 Chromium 起不来（Missing X server）；
-    macOS / Windows 的窗口服务始终在场，不涉及。
-    """
-    if not platform.startswith("linux"):
-        return ""
-    e = os.environ if env is None else env
-    if e.get("DISPLAY") or e.get("WAYLAND_DISPLAY"):
-        return ""
-    return "无显示环境（未设 DISPLAY / WAYLAND_DISPLAY）"
-
-
-def main():
-    args = sys.argv[1:]
-    port = 7788
-    base_url = "http://localhost:3000"
-    headless = False
-    slow_mo = 0
-    viewport_w = 1440
-    viewport_h = 900
-    http_proxy = None
-    record_video_dir = None
-    record_har_path = None
-    no_storage = False
-    auto_save_state = False
-    ignore_https_errors = False
-    mode = "managed"
-    attach_dir = ""
-    cdp_endpoint = ""
-    stealth_enabled = True
-
-    config_file = resolve_config_file()
-    if os.path.exists(config_file):
-        try:
-            import yaml
-            with open(config_file, "r", encoding="utf-8") as f:
-                y = yaml.safe_load(f) or {}
-            # 支持嵌套格式（browser.server.proxy）和扁平格式
-            browser_cfg = y.get("browser", y)
-            server_cfg = y.get("server", y)
-            proxy_cfg = y.get("proxy", y)
-            port = server_cfg.get("port", port)
-            base_url = browser_cfg.get("base_url", y.get("base_url", base_url))
-            headless = browser_cfg.get("headless", y.get("headless", headless))
-            slow_mo = browser_cfg.get("slow_mo", y.get("slow_mo", slow_mo))
-            viewport = browser_cfg.get("viewport", {})
-            viewport_w = viewport.get("width", y.get("viewport_w", viewport_w))
-            viewport_h = viewport.get("height", y.get("viewport_h", viewport_h))
-            http_proxy = proxy_cfg.get("server", y.get("http_proxy", http_proxy))
-            record_video_dir = y.get("record_video_dir", record_video_dir)
-            record_har_path = y.get("record_har_path", record_har_path)
-            ignore_https_errors = bool(browser_cfg.get("ignore_https_errors", y.get("ignore_https_errors", ignore_https_errors)))
-            mode = str(browser_cfg.get("mode", y.get("mode", mode)) or "managed")
-            attach_dir = str(browser_cfg.get("attach_dir", y.get("attach_dir", attach_dir)) or "")
-            cdp_endpoint = str(browser_cfg.get("cdp_endpoint", y.get("cdp_endpoint", cdp_endpoint)) or "")
-            stealth_cfg = y.get("stealth", {})
-            stealth_enabled = bool(stealth_cfg.get("enabled", True))
-            # auto_load_state 配置
-            storage_cfg = y.get("storage", {})
-            if not storage_cfg.get("auto_load_state", True):
-                no_storage = True
-            auto_save_state = bool(storage_cfg.get("auto_save_state", auto_save_state))
-        except ImportError:
-            print("[警告] 找到 yaml 配置但未安装 PyYAML，请执行 pip install pyyaml", file=sys.stderr)
-        except Exception as e:
-            print(f"[警告] 读取 yaml 配置失败: {e}", file=sys.stderr)
-
-    cli_attach = False
-    for a in args:
-        if a == "--headless":
-            headless = True
-            slow_mo = 0
-        elif a == "--no-storage":
-            no_storage = True
-        elif a == "--attach":
-            mode = "attach"
-            cli_attach = True
-        elif a == "--no-stealth":
-            stealth_enabled = False
-        elif a.startswith("--port="):
-            port = int(a.split("=")[1])
-        elif a.startswith("--url="):
-            base_url = a.split("=", 1)[1]
-        elif a.startswith("--slow-mo="):
-            slow_mo = int(a.split("=")[1])
-        elif a.startswith("--http-proxy="):
-            http_proxy = a.split("=", 1)[1]
-        elif a.startswith("--attach-dir="):
-            attach_dir = a.split("=", 1)[1]
-            mode = "attach"
-            cli_attach = True
-        elif a.startswith("--cdp-endpoint="):
-            cdp_endpoint = a.split("=", 1)[1]
-            mode = "attach"
-            cli_attach = True
-        elif a.startswith("http://") or a.startswith("https://"):
-            base_url = a
-
-    # 优先级 CLI > 环境变量 > 配置文件：附着类参数在解析分支里已置 cli_attach，
-    # 环境变量只在无显式附着参数时改写模式（否则会静默吞掉 --attach）
-    if not cli_attach:
-        mode = os.getenv("BROWSER_AGENT_MODE") or mode
-
-    # Linux 无显示环境下有头 Chromium 起不来：managed 模式默认改无头（attach 模式不拉浏览器，不涉及）
-    auto_headless = mode != "attach" and not headless and bool(auto_headless_reason())
-    if auto_headless:
-        headless = True
-
-    _state.config.update({
-        "port": port, "base_url": base_url, "headless": headless, "slow_mo": slow_mo,
-        "viewport_w": viewport_w, "viewport_h": viewport_h,
-        "http_proxy": http_proxy, "record_video_dir": record_video_dir, "record_har_path": record_har_path,
-        "no_storage": no_storage, "auto_save_state": auto_save_state, "ignore_https_errors": ignore_https_errors,
-        "mode": mode, "attach_dir": attach_dir, "cdp_endpoint": cdp_endpoint,
-        "stealth_enabled": stealth_enabled,
-    })
+    try:
+        cfg = resolve_config(parse_server_args(sys.argv[1:] if argv is None else list(argv)))
+    except ConfigError as e:
+        print(f"[错误] 配置有误：{e}", file=sys.stderr)
+        return 2
+    _state.config.clear()
+    _state.config.update(cfg.as_dict())
+    port = cfg.port
 
     app = build_app()
 
@@ -1857,24 +1757,24 @@ def main():
         log_path = logs.activate()
         _write_pid(port)
         _log(f"服务启动: pid={os.getpid()} port={port} version={_VERSION} "
-             f"revision={_RUNNING_REVISION} instance={_INSTANCE_ID} "
-             f"mode={_state.config.get('mode')} base_url={base_url} headless={headless} "
-             f"log={log_path}")
-        if auto_headless:
-            _log(f"{auto_headless_reason()}：自动使用无头模式（需要有头请配置 Xvfb 并设 DISPLAY）")
-        if mode == "attach":
+             f"revision={_RUNNING_REVISION} instance={_INSTANCE_ID} mode={cfg.mode} "
+             f"base_url={cfg.base_url} headless={cfg.headless} "
+             f"config={cfg.config_file or '默认值'} log={log_path}")
+        if cfg.headless_auto:
+            _log(f"{displayless_reason()}：自动使用无头模式（需要有头请配置 Xvfb 并设 DISPLAY）")
+        if cfg.mode == ATTACH:
             # attach 惰性连接：服务就绪即返回，首个带会话的请求才连用户浏览器。
             # 不在启动时自动导航（attach 模式不在用户浏览器里凭空开标签页）
-            _log("attach 模式：等待首个请求时连接用户浏览器（偏好由 ~/.browser-agent/attach.env / 环境变量解析）")
+            _log("attach 模式：等待首个请求时连接用户浏览器")
         else:
             # 浏览器拉起失败（资源预检等）不阻断 HTTP 服务：服务常驻，
             # 资源允许后首个带会话的请求会自动重新拉起浏览器
             try:
                 await _state.ensure_proxy()
                 # 启动时自动导航到 base_url，避免白屏
-                if base_url:
+                if cfg.base_url:
                     try:
-                        await _state.proxy.navigate(base_url)
+                        await _state.proxy.navigate(cfg.base_url)
                     except Exception as e:
                         _log(f"初始导航失败: {e}")
             except Exception as e:
@@ -1882,8 +1782,8 @@ def main():
                 _log("HTTP 服务正常监听，资源允许后首个请求会自动拉起浏览器")
 
         _log(f"服务已启动 → http://127.0.0.1:{port}")
-        _log(f"目标地址: {base_url} | 模式: "
-             f"{'attach（附着日常浏览器）' if mode == 'attach' else ('无头' if headless else '有头（可见）')}")
+        _log(f"目标地址: {cfg.base_url} | 模式: "
+             f"{'attach（附着日常浏览器）' if cfg.mode == ATTACH else ('无头' if cfg.headless else '有头（可见）')}")
 
         async def _heartbeat():
             while True:
@@ -1912,6 +1812,8 @@ def main():
     app.on_cleanup.append(on_cleanup)
 
     web.run_app(app, host="127.0.0.1", port=port, print=lambda *a: None)
+    return 0
+
 
 if __name__ == '__main__':
-    main()
+    sys.exit(main())

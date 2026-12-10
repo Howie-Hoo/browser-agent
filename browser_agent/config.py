@@ -1,0 +1,355 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""服务配置的唯一解析入口 — client 与 server 共用同一份规则、同一份默认值。
+
+优先级（高 → 低）：命令行 / Python API 显式给出的值 > 环境变量 > 配置文件 >
+已保存的附着偏好（attach.env）> 默认值。
+
+为什么要有这个模块：此前默认值与解析逻辑散在 client、server、proxy、AppState
+四处，而且 client 根本不读配置文件——配置里的 server.port 经 client 启动不生效；
+配置成 attach 时 client 仍按 managed 处理，服务一应答就返回成功，不等浏览器连上。
+
+分工边界：
+- **配置文件**描述「服务与浏览器怎么跑」（端口 / 地址 / 模式 / 无头 / 视口 / 代理 /
+  录制 / 凭证加载）。只认嵌套格式，键与类型严格校验——配置是用户的明确意图，
+  写错了直接报错，不静默退回默认值（那只会让人以为生效了）。
+- **运行时旋钮**（排队与空闲超时、日志级别、报告目录、资源阈值）只走环境变量：
+  它们随部署环境变，不属于服务的长期配置。
+
+解析是纯计算：不建目录、不写文件。除配置文件与附着偏好外不读任何状态。
+"""
+from __future__ import annotations
+
+import os
+import sys
+from dataclasses import asdict, dataclass
+from typing import Any, Callable, Mapping, Optional
+
+import yaml
+
+from . import browser_attach
+from .user_data import home_root
+
+MANAGED = "managed"
+ATTACH = "attach"
+
+CONFIG_FILE_NAME = "browser_agent.yaml"
+
+
+class ConfigError(ValueError):
+    """配置有误（配置文件 / 环境变量 / 命令行参数）。消息自包含，可直接展示给用户。"""
+
+
+# ── 字段规格（类型与取值范围的唯一事实来源）──────────────────
+
+@dataclass(frozen=True)
+class _Spec:
+    typ: str                              # 展示给用户的类型说明
+    check: Callable[[Any], bool]
+
+
+def _int_range(lo: int, hi: int) -> _Spec:
+    return _Spec(f"{lo}–{hi} 的整数", lambda v: type(v) is int and lo <= v <= hi)
+
+
+_BOOL = _Spec("布尔值（true / false）", lambda v: isinstance(v, bool))
+_STR = _Spec("字符串", lambda v: isinstance(v, str))
+_MODE = _Spec("managed 或 attach", lambda v: v in (MANAGED, ATTACH))
+
+FIELDS: dict = {
+    "port": _int_range(1, 65535),
+    "base_url": _STR,
+    "headless": _BOOL,
+    "slow_mo": _int_range(0, 60000),
+    "viewport_w": _int_range(1, 10000),
+    "viewport_h": _int_range(1, 10000),
+    "timeout_ms": _int_range(0, 3600000),
+    "proxy_server": _STR,
+    "proxy_username": _STR,
+    "proxy_password": _STR,
+    "record_video_dir": _STR,
+    "record_har_path": _STR,
+    "ignore_https_errors": _BOOL,
+    "mode": _MODE,
+    "attach_dir": _STR,
+    "cdp_endpoint": _STR,
+    "stealth_enabled": _BOOL,
+    "auto_load_state": _BOOL,
+    "auto_save_state": _BOOL,
+    "no_sandbox": _BOOL,
+}
+
+# 配置文件（嵌套）→ 字段。「viewport」的值是子表。
+FILE_KEYS: dict = {
+    "browser": {
+        "mode": "mode", "attach_dir": "attach_dir", "cdp_endpoint": "cdp_endpoint",
+        "headless": "headless", "base_url": "base_url", "timeout": "timeout_ms",
+        "slow_mo": "slow_mo", "ignore_https_errors": "ignore_https_errors",
+        "no_sandbox": "no_sandbox", "record_video_dir": "record_video_dir",
+        "record_har_path": "record_har_path",
+        "viewport": {"width": "viewport_w", "height": "viewport_h"},
+    },
+    "server": {"port": "port"},
+    "proxy": {"server": "proxy_server", "username": "proxy_username", "password": "proxy_password"},
+    "stealth": {"enabled": "stealth_enabled"},
+    "storage": {"auto_load_state": "auto_load_state", "auto_save_state": "auto_save_state"},
+}
+
+# 与配置项重叠的环境变量（运行时旋钮不在此列，由各自模块直接读）
+ENV_KEYS = {
+    "BROWSER_AGENT_MODE": "mode",
+    "BROWSER_AGENT_ATTACH_DIR": "attach_dir",
+    "BROWSER_AGENT_CDP_ENDPOINT": "cdp_endpoint",
+}
+
+
+# ── 生效配置 ──────────────────────────────────────────────
+
+@dataclass(frozen=True)
+class Config:
+    """一次解析的生效结果（不可变）。client 与 server 看到的是同一份。"""
+
+    port: int = 7788
+    base_url: str = "http://localhost:3000"
+    headless: bool = False
+    slow_mo: int = 0
+    viewport_w: int = 1440
+    viewport_h: int = 900
+    timeout_ms: int = 30000
+    proxy_server: str = ""
+    proxy_username: str = ""
+    proxy_password: str = ""
+    record_video_dir: str = ""
+    record_har_path: str = ""
+    ignore_https_errors: bool = False
+    mode: str = MANAGED
+    attach_dir: str = ""
+    cdp_endpoint: str = ""
+    stealth_enabled: bool = True
+    auto_load_state: bool = True
+    auto_save_state: bool = False
+    no_sandbox: bool = False
+    # 解析来源（只读信息）：配置文件路径（空串 = 没有配置文件）；
+    # headless_auto = 无头不是用户设的，而是「无显示的 Linux 起不了有头浏览器」推出来的
+    config_file: str = ""
+    headless_auto: bool = False
+
+    def as_dict(self) -> dict:
+        """给按字典取值的服务端运行态用（AppState.config）。"""
+        return asdict(self)
+
+
+# ── 配置文件定位 ──────────────────────────────────────────
+
+_HERE = os.path.dirname(os.path.abspath(__file__))
+
+
+def _source_config_file() -> str:
+    """源码直跑时的仓库根配置（包目录上一级）。"""
+    return os.path.normpath(os.path.join(_HERE, "..", CONFIG_FILE_NAME))
+
+
+def config_file_path() -> str:
+    """配置文件路径（可能为空串 = 没有配置文件）。纯路径计算，不建目录。
+
+    BROWSER_AGENT_CONFIG 指定了就以它为准（不存在时由解析阶段报错，不悄悄改读别处）；
+    否则依次找仓库根（源码直跑）与用户数据目录（安装后的全局位置）。
+    """
+    explicit = (os.getenv("BROWSER_AGENT_CONFIG") or "").strip()
+    if explicit:
+        return os.path.abspath(os.path.expanduser(explicit))
+    for candidate in (_source_config_file(), os.path.join(home_root(), CONFIG_FILE_NAME)):
+        if os.path.isfile(candidate):
+            return candidate
+    return ""
+
+
+def _reject(where: str, path: str, value: Any, spec: _Spec) -> None:
+    raise ConfigError(f"{where}：{path} 应为{spec.typ}，收到 {value!r}")
+
+
+def _walk_table(table: Any, keys: Mapping, where: str, path: str, out: dict) -> None:
+    """按键表递归展开并校验一层配置。不认识的键直接报错（拼错键名不该被当成生效）。"""
+    if not isinstance(table, dict):
+        raise ConfigError(f"{where}：{path or '顶层'} 应为配置表（键值对），收到 {_type_name(table)}")
+    allowed = " / ".join(sorted(keys))
+    for key, value in table.items():
+        key = str(key)
+        if key not in keys:
+            raise ConfigError(f"{where}：不认识的配置项 {path}{key}（可用：{allowed}）")
+        target = keys[key]
+        if isinstance(target, dict):
+            _walk_table(value, target, where, f"{path}{key}.", out)
+            continue
+        if not FIELDS[target].check(value):
+            _reject(where, f"{path}{key}", value, FIELDS[target])
+        out[target] = value
+
+
+def _type_name(value: Any) -> str:
+    return "数组" if isinstance(value, list) else type(value).__name__
+
+
+def load_config_file(path: str) -> dict:
+    """读配置文件 → {字段: 值}。YAML 语法错、未知键、类型不对都抛 ConfigError。"""
+    if not path:
+        return {}
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            raw = f.read()
+    except OSError as e:
+        raise ConfigError(f"读不了配置文件 {path}：{e}") from None
+    try:
+        table = yaml.safe_load(raw)
+    except yaml.YAMLError as e:
+        raise ConfigError(f"配置文件 {path} 不是合法 YAML：{e}") from None
+    if table is None:
+        return {}
+    out: dict = {}
+    _walk_table(table, FILE_KEYS, f"配置文件 {path}", "", out)
+    return out
+
+
+# ── 各来源 → 字段 ─────────────────────────────────────────
+
+def _saved_preference() -> dict:
+    """已保存的附着偏好（最低一层：用户上次 `attach <目录>` 记住的选择）。"""
+    pref = browser_attach.read_saved_preference()
+    return {k: v for k, v in (("attach_dir", pref["attach_dir"]),
+                              ("cdp_endpoint", pref["cdp_endpoint"])) if v}
+
+
+def _env_layer() -> dict:
+    out = {}
+    for name, field in ENV_KEYS.items():
+        value = (os.getenv(name) or "").strip()
+        if not value:
+            continue
+        if not FIELDS[field].check(value):
+            _reject(f"环境变量 {name}", name, value, FIELDS[field])
+        out[field] = value
+    return out
+
+
+def _overrides_layer(overrides: Optional[Mapping[str, Any]]) -> dict:
+    """命令行 / Python API 显式给出的值（None = 没给，不参与覆盖）。"""
+    out = {}
+    for field, value in (overrides or {}).items():
+        if value is None:
+            continue
+        if field not in FIELDS:
+            raise ConfigError(f"内部错误：未登记的配置项 {field!r}")
+        if not FIELDS[field].check(value):
+            _reject("命令行参数", field, value, FIELDS[field])
+        out[field] = value
+    return out
+
+
+def _normalize_attach_target(values: dict) -> dict:
+    """附着目标统一归一：attach_dir 展开 ~ 与 Windows 环境变量（坏引用报错，不保留字面量）；
+    cdp_endpoint 去首尾空白。"""
+    out = dict(values)
+    if out.get("attach_dir"):
+        try:
+            out["attach_dir"] = browser_attach.expand_path(out["attach_dir"])
+        except ValueError as e:
+            raise ConfigError(f"attach_dir 无效：{e}") from None
+    if out.get("cdp_endpoint"):
+        out["cdp_endpoint"] = out["cdp_endpoint"].strip()
+    return out
+
+
+def displayless_reason(platform: str = sys.platform,
+                       env: Optional[Mapping[str, str]] = None) -> str:
+    """无显示环境下需要改无头时返回原因（空串 = 不需要）。纯函数，任意平台可测。
+
+    Linux 无显示环境（SSH / CI / 容器）下有头 Chromium 起不来（Missing X server）；
+    macOS / Windows 的窗口服务始终在场，不涉及。
+    """
+    if not platform.startswith("linux"):
+        return ""
+    e = os.environ if env is None else env
+    if e.get("DISPLAY") or e.get("WAYLAND_DISPLAY"):
+        return ""
+    return "无显示环境（未设 DISPLAY / WAYLAND_DISPLAY）"
+
+
+def resolve_config(overrides: Optional[Mapping[str, Any]] = None) -> Config:
+    """解析出生效配置。优先级：overrides > 环境变量 > 配置文件 > 已保存偏好 > 默认值。
+
+    :param overrides: 命令行 / Python API **显式给出**的值（未给的不传）——client 的
+                       默认值不是用户的意图，调用方只应把用户真正给出的东西放进来。
+    :raises ConfigError: 任一来源有误。消息里写明是哪个文件 / 环境变量 / 参数的哪一项。
+    """
+    path = config_file_path()
+    # 后写覆盖先写：文件 < 环境变量 < 显式给出
+    values: dict = {}
+    for layer in (load_config_file(path), _env_layer(), _overrides_layer(overrides)):
+        values.update(layer)
+    values = _normalize_attach_target(values)
+    has_target = bool(values.get("attach_dir") or values.get("cdp_endpoint"))
+    # 模式以显式给出为准；没给就看有没有附着目标——显式配置了目标，或上次 attach 记住过
+    values.setdefault("mode", ATTACH if (has_target or _saved_preference()) else MANAGED)
+    if values["mode"] == MANAGED:
+        # managed 模式用不到附着目标：清掉，免得 /status 与日志里出现误导性的值
+        values["attach_dir"] = values["cdp_endpoint"] = ""
+    headless_auto = values["mode"] == MANAGED and not values.get("headless", False) \
+        and bool(displayless_reason())
+    values["headless"] = bool(values.get("headless")) or headless_auto
+    return Config(**values, config_file=path, headless_auto=headless_auto)
+
+
+# ── 服务端命令行参数 ──────────────────────────────────────
+
+# 开关（无值）→ (字段, 取值)
+_SERVER_SWITCHES = {
+    "--headless": ("headless", True),
+    "--no-storage": ("auto_load_state", False),
+    "--no-stealth": ("stealth_enabled", False),
+    "--no-sandbox": ("no_sandbox", True),
+    "--attach": ("mode", ATTACH),
+}
+# 取值参数 → 字段；attach 类参数同时把模式置为 attach
+_SERVER_VALUE_FLAGS = {
+    "--port": "port", "--url": "base_url", "--slow-mo": "slow_mo", "--http-proxy": "proxy_server",
+    "--attach-dir": "attach_dir", "--cdp-endpoint": "cdp_endpoint",
+}
+_INT_FIELDS = ("port", "slow_mo")
+
+
+def parse_server_args(argv: list) -> dict:
+    """服务端命令行 → 显式给出的配置项（未给的不出现）。严格：不认识的参数直接报错。
+
+    `--flag=值` 与 `--flag 值` 两种写法都认；裸的 http(s) 地址视为 --url。
+    """
+    out: dict = {}
+    i = 0
+    while i < len(argv):
+        arg = argv[i]
+        if arg in _SERVER_SWITCHES:
+            field, value = _SERVER_SWITCHES[arg]
+            out[field] = value
+        elif arg.startswith("--"):
+            name, sep, value = arg.partition("=")
+            if name not in _SERVER_VALUE_FLAGS:
+                raise ConfigError(f"不认识的服务端参数 {arg}（可用：{' / '.join(sorted(_SERVER_SWITCHES) + sorted(_SERVER_VALUE_FLAGS))}）")
+            if not sep:
+                i += 1
+                if i >= len(argv):
+                    raise ConfigError(f"参数 {name} 缺少取值")
+                value = argv[i]
+            field = _SERVER_VALUE_FLAGS[name]
+            if field in _INT_FIELDS:
+                try:
+                    value = int(value)
+                except ValueError:
+                    raise ConfigError(f"参数 {name} 应为整数，收到 {value!r}") from None
+            out[field] = value
+            if name in ("--attach-dir", "--cdp-endpoint"):
+                out["mode"] = ATTACH
+        elif arg.startswith("http://") or arg.startswith("https://"):
+            out["base_url"] = arg
+        else:
+            raise ConfigError(f"不认识的服务端参数 {arg}")
+        i += 1
+    return out

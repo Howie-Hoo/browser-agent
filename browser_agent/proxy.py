@@ -32,6 +32,36 @@ from .local_search import BrowserProxyLocalSearch
 from . import user_data
 
 
+# Chromium 沙箱初始化失败的报错特征（Playwright 透传的浏览器 stderr 摘要）
+_SANDBOX_MARKERS = (
+    "running as root without --no-sandbox",
+    "no usable sandbox",
+    "failed to move to new namespace",
+)
+_PERMISSION_MARKERS = ("operation not permitted", "permission denied", "operation not allowed")
+
+
+def is_sandbox_failure(error: BaseException) -> bool:
+    """启动异常是否是「Chromium 沙箱起不来」。纯函数，任意平台可测。
+
+    只有明确的沙箱特征才降级：其余启动失败（没装浏览器 / 端口占用 / 参数错）
+    必须原样抛出，降级只会把真正的原因藏起来。
+    """
+    text = str(error).lower()
+    if any(m in text for m in _SANDBOX_MARKERS):
+        return True
+    return "sandbox" in text and any(m in text for m in _PERMISSION_MARKERS)
+
+
+def _running_as_root() -> bool:
+    geteuid = getattr(os, "geteuid", None)   # Windows 没有这个接口
+    return bool(geteuid and geteuid() == 0)
+
+
+def _first_line(error: BaseException) -> str:
+    return " ".join(str(error).split())[:300]
+
+
 class BrowserProxy(BrowserProxyAI, BrowserProxyTabs, BrowserProxyAuth,
                    BrowserProxySites, BrowserProxyLocalSearch, BrowserProxyInput):
     """Playwright 浏览器操作封装，由服务端持久托管。
@@ -50,10 +80,13 @@ class BrowserProxy(BrowserProxyAI, BrowserProxyTabs, BrowserProxyAuth,
         timeout: int = 30000,
         slow_mo: int = 0,
         proxy_server: Optional[str] = None,
+        proxy_username: str = "",
+        proxy_password: str = "",
         record_video_dir: Optional[str] = None,
         record_har_path: Optional[str] = None,
         no_storage: bool = False,
         ignore_https_errors: bool = False,
+        no_sandbox: bool = False,
         mode: str = "managed",
         attach_dir: str = "",
         cdp_endpoint: str = "",
@@ -66,6 +99,11 @@ class BrowserProxy(BrowserProxyAI, BrowserProxyTabs, BrowserProxyAuth,
         self.default_timeout = timeout
         self.slow_mo = slow_mo
         self.proxy_server = proxy_server
+        self.proxy_username = proxy_username
+        self.proxy_password = proxy_password
+        self.no_sandbox = no_sandbox
+        # 沙箱状态（仅 managed 模式有意义）：on / off（用户或 root 显式关闭）/ degraded（环境不支持，降级）
+        self._sandbox = {"state": "on", "reason": ""}
         self.record_video_dir = record_video_dir
         self.record_har_path = record_har_path
         self.no_storage = no_storage
@@ -299,16 +337,45 @@ class BrowserProxy(BrowserProxyAI, BrowserProxyTabs, BrowserProxyAuth,
             log(f"浏览器已启动 [{'无头' if self.headless else '有头'}] "
                 f"{self.viewport['width']}x{self.viewport['height']}")
 
-    async def _start_managed(self) -> None:
-        launch_args = {
-            "headless": self.headless,
-            "slow_mo": self.slow_mo,
-            "args": ["--no-sandbox", "--disable-dev-shm-usage"],
-        }
+    def _managed_launch_args(self) -> dict:
+        """Chromium 启动参数。沙箱默认开启：本服务就是用来访问任意网站的，
+        关掉沙箱等于把用户权限直接交给一个被攻破的渲染进程。"""
+        args = ["--disable-dev-shm-usage"]
+        if self.no_sandbox:
+            self._sandbox = {"state": "off", "reason": "配置了 no_sandbox"}
+            args.append("--no-sandbox")
+        elif _running_as_root():
+            # root 下 Chromium 拒绝带沙箱启动；root 容器里没有别的选择
+            self._sandbox = {"state": "off", "reason": "以 root 运行，Chromium 不支持带沙箱"}
+            args.append("--no-sandbox")
+        launch_args = {"headless": self.headless, "slow_mo": self.slow_mo, "args": args}
         if self.proxy_server:
-            launch_args["proxy"] = {"server": self.proxy_server}
+            proxy = {"server": self.proxy_server}
+            if self.proxy_username or self.proxy_password:
+                proxy["username"] = self.proxy_username
+                proxy["password"] = self.proxy_password
+            launch_args["proxy"] = proxy
+        return launch_args
 
-        self._browser = await self._playwright.chromium.launch(**launch_args)
+    def sandbox_info(self) -> dict:
+        """沙箱状态（attach 模式是用户自己的浏览器，不适用 → None）。"""
+        return dict(self._sandbox) if self.mode != "attach" else None
+
+    async def _start_managed(self) -> None:
+        launch_args = self._managed_launch_args()
+        try:
+            self._browser = await self._playwright.chromium.launch(**launch_args)
+        except Exception as e:
+            if not is_sandbox_failure(e):
+                raise
+            # 环境不支持 Chromium 沙箱（容器的 seccomp / AppArmor 策略、内核未放开
+            # user namespaces…）：降级为无沙箱继续启动并如实记录——启动失败会让
+            # 服务整体不可用，静默降级则让人以为有沙箱
+            reason = _first_line(e)
+            self._sandbox = {"state": "degraded", "reason": reason}
+            log(f"⚠️ Chromium 沙箱无法启动，已降级为无沙箱运行（安全性下降）: {reason}")
+            launch_args["args"] = sorted(set(launch_args["args"]) | {"--no-sandbox"})
+            self._browser = await self._playwright.chromium.launch(**launch_args)
 
         context_args = {"viewport": self.viewport}
         if self.ignore_https_errors:
@@ -744,8 +811,8 @@ class BrowserProxy(BrowserProxyAI, BrowserProxyTabs, BrowserProxyAuth,
     # 作用域化会破坏 profile 查找（profile::name 页键维持全局共享语义）
 
     async def _dispatch(self, cmd: dict) -> dict:
-        action = cmd.get("action", cmd.get("type", ""))
-        p = {k: v for k, v in cmd.items() if k not in ("action", "type", "stop_on_error", "comment")}
+        action = cmd.get("action", "")
+        p = {k: v for k, v in cmd.items() if k not in ("action", "stop_on_error", "comment")}
 
         # 标签页键按会话命名空间化（sid::name）：在 dispatch 咽喉点统一进行，
         # /run 主循环、loop 子命令、if_error_then 降级链、ensure_auth 的

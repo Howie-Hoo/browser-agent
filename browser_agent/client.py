@@ -44,7 +44,8 @@ import subprocess
 from typing import Optional, Union
 
 from . import SERVICE_NAME as _SERVICE_NAME
-from .utils import SERVER_DRAIN_SEC, is_pid_alive, use_utf8_stdio
+from .config import ATTACH, MANAGED, ConfigError, resolve_config
+from .utils import SERVER_DRAIN_SEC, is_pid_alive, check_system_resources, use_utf8_stdio
 
 use_utf8_stdio()
 
@@ -67,6 +68,23 @@ def _server_env() -> dict:
         parts.insert(0, pkg_parent)
     env["PYTHONPATH"] = os.pathsep.join(parts)
     return env
+
+
+def _env_seconds(name: str, default: float) -> float:
+    """环境变量形式的秒数窗口（坏值回默认值——窗口坏了不该让启动直接失败）。"""
+    try:
+        return float(os.getenv(name, str(default)))
+    except ValueError:
+        return default
+
+
+# attach 就绪窗口：新式开关下每条新调试连接都要用户在浏览器点「允许」
+def _attach_ready_sec() -> float:
+    return _env_seconds("BROWSER_AGENT_ATTACH_READY_SEC", 20.0)
+
+
+# managed 就绪窗口：Chromium 冷启动一般 1–3 秒，给足余量
+MANAGED_READY_SEC = 60.0
 
 try:
     import httpx
@@ -100,29 +118,29 @@ def _read_pid() -> Optional[dict]:
 # ─────────────────────────────────────────────────────────
 class BrowserAgentClient:
     """
-    浏览器代理客户端。
+    浏览器代理客户端（AI 代理与服务通信的标准入口）。
 
     参数：
-        port:       服务端口（默认 7788）
-        base_url:   目标网页地址。缺省 None = 不指定，由服务端按自己的配置
-                    （browser_agent.yaml）或默认值决定；只有显式给出才覆盖配置
+        port:       服务端口。缺省 None = 按配置解析（显式给出 > 环境变量 > 配置文件
+                    > 默认 7788），与服务端同一套规则
+        base_url:   目标网页地址。缺省 None = 不指定，服务端按配置或默认值决定
         headless:   无头模式（默认 False，不改变服务端配置）
         slow_mo:    操作间延迟 ms。缺省 None = 不指定，同 base_url
         auto_start: 未运行时自动启动（默认 True）
-
-    实例级配置（地址 / 无头 / 延迟）**只在显式给出时**才下发给服务端：client 的
-    默认值不是用户的意图，默认就下发会把服务端配置文件整个盖掉（配置里的
-    browser.base_url 曾经因此经 client 永远不生效）。CLI 的默认值（有头、
-    slow_mo 200）由 CLI 自己显式传入，行为不变。
         timeout:    HTTP 请求超时秒（默认 120）
         session_id: 会话标识（多任务共享服务时各占一个隔离 context；默认自动生成，
                     同一 client 实例的命令/会话操作都路由到同一 session）
+
+    与服务端的配置契约：client 只把**显式给出**的实例级配置（端口 / 地址 / 无头 /
+    延迟）下发给服务端——client 的默认值不是用户的意图，默认下发会把服务端配置
+    整个盖掉；其余（模式、附着目标…）由服务端用同一个 config 模块解析。
+    `start` 在两种模式下都以「浏览器真正可用」为成功标准。
     """
 
-    def __init__(self, port: int = 7788, base_url: Optional[str] = None,
+    def __init__(self, port: Optional[int] = None, base_url: Optional[str] = None,
                  headless: bool = False, slow_mo: Optional[int] = None, auto_start: bool = True,
                  timeout: int = 120, session_id: str = "", owner: str = ""):
-        self.port = port
+        self._port = port
         self.base_url = base_url
         self.headless = headless
         self.slow_mo = slow_mo
@@ -133,9 +151,29 @@ class BrowserAgentClient:
         # （「服务已在运行」分支不置——那是别人拉起的）。调用方据此决定退出时
         # 是否负责清理，替代在调用侧自行探测的近似判断
         self.started_by_me = False
-        self._base = f"http://127.0.0.1:{port}"
-        # 增加大超时时间，防止无尽挂起，默认为 120s，并禁用代理以防本地网络被劫持
+        # 大超时防止无尽挂起；禁用代理以防本地网络被劫持
         self._http = httpx.Client(timeout=timeout, proxy=None)
+
+    @property
+    def port(self) -> int:
+        """服务端口：显式给了用显式的，否则按配置解析（结果缓存）。"""
+        if self._port is None:
+            self._port = resolve_config(self.overrides).port
+        return self._port
+
+    @port.setter
+    def port(self, value: Optional[int]) -> None:
+        self._port = value
+
+    @property
+    def overrides(self) -> dict:
+        """显式给出的实例级配置（未给的不出现）。下发给服务端、参与配置解析的只有它。"""
+        return {"port": self._port, "base_url": self.base_url, "slow_mo": self.slow_mo,
+                "headless": True if self.headless else None}
+
+    @property
+    def _base(self) -> str:
+        return f"http://127.0.0.1:{self.port}"
 
     def __enter__(self):
         return self
@@ -158,49 +196,46 @@ class BrowserAgentClient:
 
     # ── 启动 ──────────────────────────────────────────────
 
-    def start_service(self) -> bool:
-        # 单次拉取：is_running 语义（服务身份核对）内联展开，避免同路径打两次 GET
+    def start_service(self, launch: Optional[dict] = None) -> bool:
+        """确保服务在跑，且浏览器真正可用（没在跑就拉起）。
+
+        :param launch: 本次启动额外显式下发的配置（`attach <目录 / 端点>` 用）。
+        :returns: True = 浏览器可用；False = 起不来或没等到（原因已打到输出里）。
+        """
         s = self.get_status()
         if s is not None and s.get("service") == _SERVICE_NAME:
             _log("服务已在运行")
-            # attach 且浏览器未连上（典型：上次在等授权点了超时）→ 补就绪等待，
-            # 维持「退出码 0 = 浏览器真可用」的契约，不让重试 start 假成功
-            if _attach_pending(s):
-                return self._await_attach_ready()
-            return True
+            # 维持「返回 True = 浏览器真可用」的契约：浏览器没连上（attach 等授权）
+            # 或已被空闲回收时，在这里补一次就绪等待 / 重新拉起，不假成功
+            return self._await_browser_ready(s)
 
-        # 已保存附着偏好 → 以 attach 模式启动（附着用户日常浏览器，登录态免费）
-        attach_args = []
-        from . import browser_attach
-        pref = browser_attach.read_preference()
-        if os.getenv("BROWSER_AGENT_MODE") == "attach" or (pref["attach_dir"] or pref["cdp_endpoint"]):
-            attach_args = ["--attach"]
-            if pref["attach_dir"]:
-                attach_args.append(f"--attach-dir={pref['attach_dir']}")
-            if pref["cdp_endpoint"]:
-                attach_args.append(f"--cdp-endpoint={pref['cdp_endpoint']}")
-            _log(f"attach 模式：将附着 {pref['attach_dir'] or pref['cdp_endpoint']}")
-        else:
+        overrides = {**self.overrides, **(launch or {})}
+        attach_mode = overrides.get("mode") == ATTACH
+        if not attach_mode and resolve_config(overrides).mode == MANAGED:
             # 资源预检 fail-fast：低配机器余量不足时拒绝拉起 Chromium，防整机被压垮。
-            # attach 模式不拉浏览器，跳过预检
-            from .utils import check_system_resources
-
+            # attach 模式不拉浏览器、几乎零内存开销，跳过预检
             ok, detail = check_system_resources()
             if not ok:
                 _log(f"资源预检未通过：{detail}")
                 return False
 
         _log(f"启动服务 → :{self.port} | {self.base_url or '地址由服务端配置决定'} | "
-             f"{'无头' if self.headless else '有头'}")
-        # 显式给出的实例级配置才下发：没给的不传，服务端按配置文件 / 默认值决定
+             f"{'attach' if attach_mode else ('无头' if self.headless else '有头')}")
+        # 只下发显式给出的实例级配置：没给的不传，服务端按配置文件 / 偏好 / 默认值决定
         cmd = [sys.executable, "-m", "browser_agent.server", f"--port={self.port}"]
         if self.base_url:
             cmd.append(f"--url={self.base_url}")
         if self.slow_mo is not None:
             cmd.append(f"--slow-mo={self.slow_mo}")
-        cmd += attach_args
         if self.headless:
             cmd.append("--headless")
+        if launch:
+            if launch.get("attach_dir"):
+                cmd.append(f"--attach-dir={launch['attach_dir']}")
+            if launch.get("cdp_endpoint"):
+                cmd.append(f"--cdp-endpoint={launch['cdp_endpoint']}")
+            elif launch.get("mode") == ATTACH and not launch.get("attach_dir"):
+                cmd.append("--attach")
 
         # 独立进程组/会话：服务与启动它的终端解耦（关终端/退出 agent 会话不带走
         # 共享服务），也让「精确清理整棵进程树」（server → playwright driver →
@@ -221,28 +256,31 @@ class BrowserAgentClient:
             time.sleep(0.5)
             if self.is_running():
                 _log(f"服务就绪 ✓ ({(i+1)*0.5:.1f}s)")
-                if attach_args:
-                    # attach 的就绪 = 浏览器真连上（授权点过/目标可用），不是 HTTP 起来
-                    return self._await_attach_ready()
-                return True
+                return self._await_browser_ready()
         _err("服务启动超时（30s）")
         from . import logs
         _err(f"服务日志: {logs.log_path()}（启动/连接失败原因见此文件）")
         return False
 
-    def _await_attach_ready(self) -> bool:
-        """attach 模式等浏览器真正连上（lazy 连接经 session/start 触发）。
+    def _await_browser_ready(self, status: Optional[dict] = None) -> bool:
+        """等浏览器真正可用——两种模式一个口径，返回 True 才算 `start` 成功。
 
-        新式开关下每条新连接都要用户在浏览器点「允许」：2s 未连上即打印授权
-        提示（不让 agent 与用户盲等），窗口 BROWSER_AGENT_ATTACH_READY_SEC
-        （默认 20s）。超时**不杀服务**（用户点完允许后下一个请求即连上），
-        返回 False 由 CLI 以退出码 2 告知「需要用户动作」。
+        此前只有 attach 会等：managed 下 Chromium 起不来（没装浏览器 / 资源不足 /
+        沙箱问题）时服务一应答 client 就返回成功，问题要等到下一条命令才暴露。
+
+        - attach：新式开关下每条新调试连接都要用户在浏览器点「允许」。等待窗口
+          BROWSER_AGENT_ATTACH_READY_SEC（默认 20s），超时**不杀服务**（用户点完
+          允许后下一个请求即连上），由 CLI 以退出码 2 告知「需要用户动作」。
+        - managed：窗口 MANAGED_READY_SEC；服务报告了启动失败原因就立即带原因返回。
         """
-        try:
-            ready_sec = float(os.getenv("BROWSER_AGENT_ATTACH_READY_SEC", "20"))
-        except ValueError:
-            ready_sec = 20.0
-        # 触发连接：default 会话的建立即发起 CDP 附着（最长 120s 授权窗口在服务侧）
+        s = status if status is not None else self.get_status()
+        if s and s.get("browser_active"):
+            _log("浏览器已就绪 ✓")
+            return True
+        attach = bool(s and s.get("browser_mode") == "attach")
+        ready_sec = _attach_ready_sec() if attach else MANAGED_READY_SEC
+        # 触发连接 / 拉起：default 会话的建立即发起 CDP 附着或 Chromium 冷启动
+        # （attach 的授权窗口最长 120s 在服务侧）；浏览器已被空闲回收时也走这里
         try:
             self._http.post(f"{self._base}/session/start",
                             json={"session_id": "default", "context": "user"},
@@ -254,24 +292,34 @@ class BrowserAgentClient:
         while time.monotonic() < deadline:
             s = self.get_status()
             if s and s.get("browser_active"):
-                _log("浏览器已附着 ✓（登录态可用）")
+                _log("浏览器已就绪 ✓（登录态可用）" if attach else "浏览器已就绪 ✓")
                 return True
+            if not attach and s and s.get("browser_error") and not s.get("browser_starting"):
+                _err(f"浏览器启动失败：{s['browser_error']}")
+                return False
             if not hint_shown:
                 # 消费 /status 的 browser_starting：连接尝试中 ≈ 授权弹窗待点；
-                # 否则大概率是目标浏览器没开/开关没开——两种提示动作不同
-                if s and s.get("browser_starting"):
-                    _log("⚠️ 正在连接浏览器——若出现远程调试授权弹窗，请点击「允许」，"
-                         "连接会随后自动完成")
-                else:
-                    _log("⚠️ 浏览器尚未连上——若浏览器出现授权弹窗请点击「允许」；"
-                         "没有弹窗则检查目标浏览器是否在运行、调试开关是否开启")
+                # 否则大概率是目标浏览器没开 / 开关没开——两种提示动作不同
+                if attach:
+                    if s and s.get("browser_starting"):
+                        _log("⚠️ 正在连接浏览器——若出现远程调试授权弹窗，请点击「允许」，"
+                             "连接会随后自动完成")
+                    else:
+                        _log("⚠️ 浏览器尚未连上——若浏览器出现授权弹窗请点击「允许」；"
+                             "没有弹窗则检查目标浏览器是否在运行、调试开关是否开启")
                 hint_shown = True
             time.sleep(0.5)
-        _err(f"浏览器在 {ready_sec:.0f}s 内未连上（等待授权/目标浏览器不可用）。"
-             "服务保持运行：完成授权或打开目标浏览器后，下一个请求会自动重试")
-        from . import logs
-        _err(f"排障: browser-agent-client attach --discover 查看状态；"
-             f"服务日志 {logs.log_path()}")
+        if attach:
+            if s and s.get("browser_error"):
+                _err(f"附着日常浏览器失败：{s['browser_error']}")
+            else:
+                _err(f"浏览器在 {ready_sec:.0f}s 内未连上（等待授权 / 目标浏览器不可用）。"
+                     "服务保持运行：完成授权或打开目标浏览器后，下一个请求会自动重试")
+            from . import logs
+            _err(f"排障: browser-agent-client attach --discover 查看状态；"
+                 f"服务日志 {logs.log_path()}")
+        else:
+            _err(f"浏览器在 {ready_sec:.0f}s 内未就绪；服务保持运行，稍后重试或查看服务日志")
         return False
 
     def ensure_service_running(self) -> bool:
@@ -478,6 +526,7 @@ class BrowserAgentClient:
         :param target: 浏览器数据目录或 CDP 端点；空串 = 沿用已存偏好启动
         """
         from . import browser_attach
+        launch = {"mode": ATTACH}
         if target:
             is_endpoint = "://" in target
             if not is_endpoint:
@@ -492,8 +541,10 @@ class BrowserAgentClient:
                 cdp_endpoint=target if is_endpoint else "",
             )
             _log(f"附着偏好已保存: {target}")
-        # 偏好已变 → 重启服务使其按新偏好连接（复用统一重启语义）
-        return self.restart_service()
+            launch["cdp_endpoint" if is_endpoint else "attach_dir"] = target
+        # 偏好已变 → 重启服务使其按新偏好连接。本次启动显式下发目标：不依赖
+        # 「偏好文件刚写完就能被读到」的时序
+        return self.restart_service(launch)
 
     def shutdown(self) -> bool:
         """优雅关闭服务（浏览器 + HTTP 服务）。
@@ -514,10 +565,13 @@ class BrowserAgentClient:
         except Exception:
             return False
 
-    def restart_service(self) -> bool:
-        """关闭并重启整个服务（用于切换 headless/有头模式等实例级配置）。"""
+    def restart_service(self, launch: Optional[dict] = None) -> bool:
+        """关闭并重启整个服务（用于切换附着目标 / headless 等实例级配置）。
+
+        :param launch: 透传给 start_service 的显式配置。
+        """
         if not self.is_running():
-            return self.start_service()
+            return self.start_service(launch)
         _log("重启服务...")
         self.shutdown()
         # 等旧实例真正退出再启动：排水期间 /status 仍应答（维护态设计），
@@ -527,7 +581,7 @@ class BrowserAgentClient:
             if self.get_status() is None:
                 break
             time.sleep(0.3)
-        return self.start_service()
+        return self.start_service(launch)
 
     def run_single(self, action: str, **kwargs) -> dict:
         """执行单条命令的快捷方法。"""
@@ -564,7 +618,8 @@ def _parse_args(args):
     sub = args[0] if args else "status"
     # url / slow_mo 缺省 None：不传就不覆盖服务端配置（browser.base_url / browser.slow_mo）；
     # --headless 保持「无头即无延迟」的既有语义，显式下发 slow_mo=0
-    pos, opts = [], {"port": 7788, "url": None, "headless": False, "slow_mo": None}
+    # port / url / slow_mo 缺省 None：不传就按配置文件解析（server.port / browser.base_url / slow_mo）
+    pos, opts = [], {"port": None, "url": None, "headless": False, "slow_mo": None}
     i = 1
     while i < len(args):
         a = args[i]
@@ -635,6 +690,18 @@ def main():
         sys.exit(0)
 
     sub, pos, opts = _parse_args(args)
+
+    # 要与服务打交道的子命令：配置有问题在这里就报错（退出码 2 + 指明哪一项），
+    # 不带着错误配置去启动任何东西。纯本地操作（find-url、attach 的发现 / 探测 / 清除
+    # 偏好）不依赖服务配置，不受影响
+    local_only = sub == "find-url" or (
+        sub == "attach" and any(a in args[1:] for a in ("--discover", "--probe", "--forget")))
+    if not local_only:
+        try:
+            resolve_config({"port": opts["port"], "base_url": opts["url"], "slow_mo": opts["slow_mo"]})
+        except ConfigError as e:
+            _err(f"配置有误：{e}")
+            sys.exit(2)
 
     with BrowserAgentClient(
         port=opts["port"], base_url=opts["url"],

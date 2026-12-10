@@ -8,6 +8,7 @@ import os
 import sys
 import time
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -15,6 +16,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
 from browser_agent import browser_attach as ba  # noqa: E402
 from browser_agent.proxy import BrowserProxy  # noqa: E402
+from browser_agent import proxy  # noqa: E402
 from fakes import make_fake_browser  # noqa: E402
 
 
@@ -567,3 +569,159 @@ def test_clip_screenshot_missing_element_reports_hint(tmp_path: Path,
     res = asyncio.run(p.clip_screenshot("#nope"))
     assert res["ok"] is False and "不存在" in res["error"] and "ai_hint" in res
     assert page.clip_paths == []
+
+
+# ── Chromium 启动参数：沙箱默认开启、代理认证 ──────────────
+
+class _FakeChromium:
+    """playwright.chromium.launch 的替身：记录每次启动参数；可让第一次以指定错误失败。"""
+
+    def __init__(self, fail_first_with: str = ""):
+        self.launches = []
+        self.fail_first_with = fail_first_with
+
+    async def launch(self, **kwargs):
+        self.launches.append(kwargs)
+        if self.fail_first_with and len(self.launches) == 1:
+            raise RuntimeError(self.fail_first_with)
+        return SimpleNamespace(
+            new_context=_async_value("CTX"), on=lambda *a, **k: None)
+
+
+def _async_value(value):
+    async def _get(**kwargs):
+        return value
+    return _get
+
+
+def test_sandbox_is_on_by_default() -> None:
+    """此前启动参数里恒带 --no-sandbox 且从未写进文档：访问任意网站的服务关掉沙箱，
+    等于把用户权限交给一个被攻破的渲染进程。"""
+    args = BrowserProxy()._managed_launch_args()
+    assert "--no-sandbox" not in args["args"] and "--disable-dev-shm-usage" in args["args"]
+    assert BrowserProxy().sandbox_info() == {"state": "on", "reason": ""}
+
+
+def test_sandbox_can_be_disabled_explicitly_or_by_root(monkeypatch) -> None:
+    p = BrowserProxy(no_sandbox=True)
+    assert "--no-sandbox" in p._managed_launch_args()["args"]
+    assert p.sandbox_info()["state"] == "off"
+    monkeypatch.setattr(proxy, "_running_as_root", lambda: True)
+    p = BrowserProxy()
+    assert "--no-sandbox" in p._managed_launch_args()["args"]
+    assert "root" in p.sandbox_info()["reason"]
+
+
+def test_proxy_authentication_is_passed_to_the_browser() -> None:
+    launch = BrowserProxy(proxy_server="http://proxy:8080", proxy_username="u", proxy_password="p")._managed_launch_args()
+    assert launch["proxy"] == {"server": "http://proxy:8080", "username": "u", "password": "p"}
+    launch = BrowserProxy(proxy_server="http://proxy:8080")._managed_launch_args()
+    assert launch["proxy"] == {"server": "http://proxy:8080"}
+
+
+@pytest.mark.parametrize("message", [
+    "Failed to move to new namespace: PID namespaces supported, but failed: errno = Operation not permitted",
+    "No usable sandbox!",
+    "Running as root without --no-sandbox is not supported.",
+    "socket failed: Operation not permitted  (sandbox)",
+])
+def test_sandbox_failures_are_recognised(message: str) -> None:
+    assert proxy.is_sandbox_failure(RuntimeError(message)) is True
+
+
+@pytest.mark.parametrize("message", [
+    "Executable doesn't exist at /x/chrome-headless-shell",
+    "Failed to connect: permission denied",                 # 没有 sandbox 字样：不是沙箱问题
+    "net::ERR_CONNECTION_REFUSED at sandbox.example.com",   # 只是网址里带 sandbox
+])
+def test_other_launch_failures_are_not_mistaken_for_sandbox(message: str) -> None:
+    assert proxy.is_sandbox_failure(RuntimeError(message)) is False
+
+
+def test_sandbox_failure_degrades_with_a_record_and_other_errors_propagate(monkeypatch, isolated_home) -> None:
+    sandbox_error = "Failed to move to new namespace: errno = Operation not permitted"
+    p = BrowserProxy()
+    p._playwright = SimpleNamespace(chromium=_FakeChromium(fail_first_with=sandbox_error))
+    asyncio.run(p._start_managed())
+    launches = p._playwright.chromium.launches
+    assert ["--no-sandbox" in k["args"] for k in launches] == [False, True]   # 先带沙箱，失败后才降级
+    assert p.sandbox_info() == {"state": "degraded", "reason": sandbox_error}
+
+    p = BrowserProxy()
+    p._playwright = SimpleNamespace(chromium=_FakeChromium(fail_first_with="Executable doesn't exist"))
+    with pytest.raises(RuntimeError, match="Executable doesn't exist"):
+        asyncio.run(p._start_managed())
+    assert p.sandbox_info()["state"] == "on"                                   # 没有误降级
+
+
+def test_attach_mode_reports_no_sandbox_state() -> None:
+    assert BrowserProxy(mode="attach").sandbox_info() is None
+
+
+# ── 下载落点：文件名来自网页，不可信 ─────────────────────────
+
+class _FakeDownload:
+    def __init__(self, suggested: str):
+        self.suggested_filename = suggested
+        self.saved_to = None
+
+    async def save_as(self, path):
+        self.saved_to = path
+        with open(path, "wb") as f:
+            f.write(b"payload")
+
+
+@pytest.mark.parametrize("suggested,expected", [
+    ("report.pdf", "report.pdf"),
+    ("../../../../tmp/evil.sh", "evil.sh"),                  # ../ 路径穿越
+    ("..\\..\\Windows\\system32\\evil.dll", "evil.dll"),     # 反斜杠路径
+    ("/etc/passwd", "passwd"),
+    ("../../.ssh/authorized_keys", "authorized_keys"),
+    ("a/b/c.txt", "c.txt"),
+    ('bad:name?', "bad_name_"),
+    ("line1\nline2.txt", "line1_line2.txt"),               # 控制字符替换掉
+    ("  spaced  name.zip  ", "spaced  name.zip"),
+    (".hidden", "hidden"),
+    ("", "download"),
+    ("../../", "download"),
+    ("CON.txt", "_CON.txt"),                                 # Windows 设备名
+    ("x" * 300 + ".pdf", "x" * 116 + ".pdf"),                # 限长且保住扩展名
+])
+def test_download_names_are_sanitised(suggested: str, expected: str) -> None:
+    from browser_agent.utils import safe_download_name
+    assert safe_download_name(suggested) == expected
+
+
+def test_download_always_lands_inside_the_downloads_dir(isolated_home, tmp_path) -> None:
+    """此前直接拼接网页给的文件名：一个页面就能借下载往下载目录之外的任意位置写文件。"""
+    outside = tmp_path / "outside.txt"
+    outside.write_text("original", encoding="utf-8")
+    p = BrowserProxy()
+    dl = _FakeDownload("../../../" + str(tmp_path / "outside.txt"))
+    asyncio.run(p._on_download(dl))
+    downloads = isolated_home / "downloads"
+    assert list(downloads.iterdir()) and dl.saved_to.startswith(str(downloads) + os.sep)
+    assert outside.read_text(encoding="utf-8") == "original"       # 目录之外的文件分毫未动
+    assert p._downloads == {dl.suggested_filename: dl.saved_to}   # 等待方按页面给的文件名查
+
+
+def test_download_never_overwrites_an_existing_file(isolated_home) -> None:
+    p = BrowserProxy()
+    first, second = _FakeDownload("report.pdf"), _FakeDownload("report.pdf")
+    asyncio.run(p._on_download(first))
+    asyncio.run(p._on_download(second))
+    assert os.path.basename(second.saved_to) == "report (2).pdf"
+    assert p._downloads == {"report.pdf": second.saved_to}   # 同名以下载落点最新的为准
+    assert os.path.isfile(first.saved_to) and os.path.isfile(second.saved_to)
+    assert len(list((isolated_home / "downloads").iterdir())) == 2
+
+
+def test_download_failure_is_logged_not_raised(isolated_home, capsys) -> None:
+    """下载事件处理函数里的异常不能漏到事件循环；保存失败要留痕。"""
+    class _Broken(_FakeDownload):
+        async def save_as(self, path):
+            raise OSError("disk full")
+
+    p = BrowserProxy()
+    asyncio.run(p._on_download(_Broken("x.bin")))      # 不抛
+    assert "disk full" in capsys.readouterr().out and p._downloads == {}

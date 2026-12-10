@@ -41,6 +41,10 @@ async def check_full_screenshot(proxy: BrowserProxy, out_dir: str) -> str:
     return path
 
 
+# 检验套件的全部类型（execute_check 与 HTTP 入口的字段校验共用这一份）
+CHECK_TYPES = ("full", "panels", "dom", "perf", "a11y", "interact", "all")
+
+
 async def check_panels(proxy: BrowserProxy, out_dir: str) -> dict:
     os.makedirs(out_dir, exist_ok=True)
     vp = proxy.viewport
@@ -169,34 +173,3 @@ async def check_interact(proxy: BrowserProxy) -> dict:
     passed = sum(1 for i in items if i["ok"])
     return {"interact_report": {"items": items, "passed": passed, "total": len(items)},
             "passed": passed, "total": len(items)}
-
-
-# ─────────────────────────────────────────────────────────
-# CLI 入口（通过服务执行）
-# ─────────────────────────────────────────────────────────
-def main():
-    args = sys.argv[1:]
-    check_type, port, url, headless = "full", 7788, "http://localhost:3000", False
-
-    for a in args:
-        if a == "--headless":
-            headless = True
-        elif a.startswith("--port="):
-            port = int(a.split("=")[1])
-        elif a.startswith("--url="):
-            url = a.split("=", 1)[1]
-        elif a.startswith("http://") or a.startswith("https://"):
-            url = a
-        elif not a.startswith("-"):
-            check_type = a
-
-    from .client import BrowserAgentClient
-    with BrowserAgentClient(port=port, base_url=url, headless=headless) as client:
-        result = client.check(check_type)
-        if not result.get("ok"):
-            print(f"[错误] {result.get('error', '检验失败')}", file=sys.stderr)
-            sys.exit(1)
-
-
-if __name__ == "__main__":
-    main()

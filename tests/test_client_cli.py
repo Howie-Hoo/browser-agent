@@ -86,136 +86,9 @@ def test_find_url_bad_limit_isolated(monkeypatch):
     assert res2["ok"] is False and "未找到任何可辨认" in res2["error"]
 
 
-# ── 退出码契约（0 成功 / 1 硬失败 / 2 需用户动作）──────────
-
-class _StubClient:
-    """CLI 层测试替身：只提供 main() 用到的表面（start_service/get_status）。"""
-
-    def __init__(self, status=None):
-        self._status = status
-
-    def __enter__(self):
-        return self
-
-    def __exit__(self, *a):
-        return False
-
-    def start_service(self):
-        return False
-
-    def get_status(self):
-        return self._status
-
-
-def test_exit_code_2_when_attach_browser_not_connected(monkeypatch, capsys):
-    """服务在但 attach 浏览器未连上（等授权/目标不可用）→ CLI 退出码 2。"""
-    from browser_agent import client as cli
-
-    monkeypatch.setattr(cli, "BrowserAgentClient", lambda **kw: _StubClient(
-        status={"service": "browser_agent", "browser_mode": "attach",
-                "browser_active": False}))
-    with pytest.raises(SystemExit) as e:
-        _run_main(cli, ["start"])
-    assert e.value.code == 2
-
-
-def _run_main(cli, argv):
-    import sys as _sys
-    old = _sys.argv
-    _sys.argv = ["browser-agent-client"] + argv
-    try:
-        return cli.main()
-    finally:
-        _sys.argv = old
-
-
-def test_exit_code_1_on_plain_failure(monkeypatch):
-    from browser_agent import client as cli
-
-    monkeypatch.setattr(cli, "BrowserAgentClient", lambda **kw: _StubClient(status=None))
-    with pytest.raises(SystemExit) as e:
-        _run_main(cli, ["start"])
-    assert e.value.code == 1
-
-
-# ── attach 就绪等待（授权提示 + 超时返回 False）────────────
-
-def test_await_attach_ready_success_then_timeout(monkeypatch, isolated_home):
-    from types import SimpleNamespace
-    from browser_agent.client import BrowserAgentClient
-
-    monkeypatch.setenv("BROWSER_AGENT_ATTACH_READY_SEC", "1")
-    monkeypatch.setattr("time.sleep", lambda s: None)  # 纯逻辑测试不吃真实等待
-    c = BrowserAgentClient.__new__(BrowserAgentClient)
-    c._http = SimpleNamespace(post=lambda *a, **k: None)
-
-    seq = [{"browser_active": False}, {"browser_active": True}]
-    monkeypatch.setattr(c, "get_status",
-                        lambda: seq.pop(0) if seq else {"browser_active": True})
-    assert c._await_attach_ready() is True
-
-    seq2 = [{"browser_active": False}] * 50
-    monkeypatch.setattr(c, "get_status",
-                        lambda: seq2.pop(0) if seq2 else {"browser_active": False})
-    assert c._await_attach_ready() is False
-
-
-def test_start_service_waits_when_attach_not_connected(monkeypatch):
-    """服务已在但 attach 未连上：start 补就绪等待（退出码契约），不假成功。"""
-    from types import SimpleNamespace
-    from browser_agent.client import BrowserAgentClient
-
-    c = BrowserAgentClient.__new__(BrowserAgentClient)
-    c._http = SimpleNamespace(post=lambda *a, **k: None)
-    monkeypatch.setattr(c, "is_running", lambda: True)
-    waited = []
-    monkeypatch.setattr(c, "_await_attach_ready", lambda: waited.append(1) or True)
-
-    monkeypatch.setattr(c, "get_status",
-                        lambda: {"service": "browser_agent", "browser_mode": "attach", "browser_active": False})
-    assert c.start_service() is True and waited == [1]
-
-    monkeypatch.setattr(c, "get_status",
-                        lambda: {"service": "browser_agent", "browser_mode": "managed", "browser_active": True})
-    waited.clear()
-    assert c.start_service() is True and waited == []
-
-
 # ── 实例级配置只在显式给出时才下发给服务端 ─────────────────
 # client 的默认值不是用户的意图：默认下发会把服务端配置文件整个盖掉
 # （配置里的 browser.base_url 曾因此经 client 永远不生效）
-
-def _captured_launch(monkeypatch: pytest.MonkeyPatch, isolated_home: Path,
-                     **kwargs) -> list:
-    """跑一次 start_service，返回传给 Popen 的命令行。隔离 HOME：不读真实 attach 偏好。"""
-    import browser_agent.utils as bau
-
-    c = ba_client.BrowserAgentClient(auto_start=False, **kwargs)
-    monkeypatch.setattr(c, "get_status", lambda: None)
-    monkeypatch.setattr(bau, "check_system_resources", lambda: (True, ""))
-    launched = []
-    monkeypatch.setattr(ba_client.subprocess, "Popen", lambda cmd, **k: launched.append(cmd))
-    monkeypatch.setattr(c, "is_running", lambda: True)   # 就绪轮询立即成功
-    monkeypatch.setattr(ba_client.time, "sleep", lambda s: None)
-    assert c.start_service() is True
-    return launched[0]
-
-
-def test_launch_does_not_override_server_config_by_default(monkeypatch: pytest.MonkeyPatch,
-                                                           isolated_home: Path) -> None:
-    cmd = _captured_launch(monkeypatch, isolated_home)
-    assert "--port=7788" in cmd                      # 端口必须给：client 要靠它通信
-    assert not [a for a in cmd if a.startswith("--url") or a.startswith("--slow-mo")]
-    assert "--headless" not in cmd
-
-
-def test_launch_passes_explicit_instance_config(monkeypatch: pytest.MonkeyPatch,
-                                                isolated_home: Path) -> None:
-    cmd = _captured_launch(monkeypatch, isolated_home, base_url="http://explicit.example",
-                           slow_mo=5, headless=True)
-    assert "--url=http://explicit.example" in cmd
-    assert "--slow-mo=5" in cmd and "--headless" in cmd
-
 
 def test_session_start_sends_only_explicit_instance_config(monkeypatch: pytest.MonkeyPatch) -> None:
     """/session/start 会把请求体里的实例级配置写进服务端配置——同理只发显式给出的。"""
@@ -269,7 +142,300 @@ def test_cli_wires_unspecified_url_to_client(monkeypatch: pytest.MonkeyPatch) ->
     monkeypatch.setattr(cli, "BrowserAgentClient", lambda **kw: _Rec(**kw))
     with pytest.raises(SystemExit):
         _run_main(cli, ["start"])
-    assert seen["base_url"] is None and seen["slow_mo"] is None and seen["headless"] is False
+    assert seen == {"port": None, "base_url": None, "slow_mo": None, "headless": False}
+
+
+# ── 浏览器就绪等待：两种模式一个口径（返回 True 才算 start 成功）──────────
+
+_ON = {"service": "browser_agent", "browser_active": True}
+_ATTACH_PENDING = {"service": "browser_agent", "browser_mode": "attach",
+                   "browser_active": False, "browser_starting": True}
+_ATTACH_FAILED = {"service": "browser_agent", "browser_mode": "attach", "browser_active": False,
+                  "browser_error": "浏览器 Chrome 的远程调试端口不可用…"}
+_MANAGED_STARTING = {"service": "browser_agent", "browser_mode": "managed",
+                     "browser_active": False, "browser_starting": True}
+_MANAGED_FAILED = {"service": "browser_agent", "browser_mode": "managed", "browser_active": False,
+                   "browser_error": "Executable doesn't exist at …/chrome-headless-shell"}
+
+
+class _Resp:
+    def __init__(self, data):
+        self._data = data
+
+    def json(self):
+        return self._data
+
+
+class _FakeHttp:
+    """httpx.Client 替身：记录每一次请求；GET /status 按脚本依次返回（最后一项持续）。"""
+
+    def __init__(self, statuses):
+        self.statuses = list(statuses)
+        self.calls = []
+
+    def get(self, url, timeout=None):
+        self.calls.append(("GET", url))
+        return _Resp(self.statuses.pop(0) if len(self.statuses) > 1 else self.statuses[0])
+
+    def post(self, url, json=None, timeout=None):
+        self.calls.append(("POST", url, json))
+        return _Resp({"ok": True})
+
+    def close(self):
+        pass
+
+
+def _client(monkeypatch, statuses, **kwargs):
+    c = ba_client.BrowserAgentClient(auto_start=False, **kwargs)
+    http = _FakeHttp(statuses)
+    monkeypatch.setattr(c, "_http", http)
+    monkeypatch.setattr(ba_client.time, "sleep", lambda s: None)
+    return c, http
+
+
+def test_ready_immediately_when_browser_is_active(monkeypatch) -> None:
+    c, http = _client(monkeypatch, [_ON])
+    assert c._await_browser_ready(_ON) is True
+    assert http.calls == []                      # 已就绪：不触发任何会话请求
+    assert c._await_browser_ready() is True      # 不传状态时自己读一次 /status
+
+
+def test_attach_pending_then_connected(monkeypatch) -> None:
+    """等授权期间以 /session/start 触发连接；连上即成功。"""
+    monkeypatch.setenv("BROWSER_AGENT_ATTACH_READY_SEC", "20")
+    c, http = _client(monkeypatch, [_ATTACH_PENDING, _ATTACH_PENDING, {**_ON, "browser_mode": "attach"}])
+    assert c._await_browser_ready(_ATTACH_PENDING) is True
+    assert http.calls[0] == ("POST", "http://127.0.0.1:7788/session/start",
+                             {"session_id": "default", "context": "user"})
+
+
+def test_attach_never_connecting_needs_user_action(monkeypatch, capsys) -> None:
+    monkeypatch.setenv("BROWSER_AGENT_ATTACH_READY_SEC", "1")
+    c, _ = _client(monkeypatch, [_ATTACH_PENDING])
+    assert c._await_browser_ready() is False
+    err = capsys.readouterr().err
+    assert "授权" in err and "服务保持运行" in err
+
+
+def test_attach_hard_failure_surfaces_the_reason(monkeypatch, capsys) -> None:
+    """attach 的分类失败（开关没开 / 端点死）直接带原因返回，agent 不必去翻服务日志。"""
+    monkeypatch.setenv("BROWSER_AGENT_ATTACH_READY_SEC", "1")
+    c, _ = _client(monkeypatch, [_ATTACH_FAILED])
+    assert c._await_browser_ready() is False
+    assert "浏览器 Chrome 的远程调试端口不可用" in capsys.readouterr().err
+
+
+def test_managed_launch_failure_is_reported_at_start(monkeypatch, capsys) -> None:
+    """managed 下 Chromium 起不来：start 就失败并给出原因——此前服务一应答就返回成功，
+    问题要等到下一条命令才暴露。"""
+    c, http = _client(monkeypatch, [_MANAGED_FAILED])
+    assert c._await_browser_ready() is False
+    assert "Executable doesn't exist" in capsys.readouterr().err
+    assert len(http.calls) == 3                # 读一次状态 + 触发一次拉起 + 再读状态：立即失败，不空等
+
+
+def test_managed_never_ready_times_out(monkeypatch, capsys) -> None:
+    monkeypatch.setattr(ba_client, "MANAGED_READY_SEC", 0.01)
+    c, _ = _client(monkeypatch, [_MANAGED_STARTING])
+    assert c._await_browser_ready() is False
+    assert "未就绪" in capsys.readouterr().err
+
+
+def test_ready_wait_window_env_tolerates_garbage(monkeypatch) -> None:
+    monkeypatch.setenv("BROWSER_AGENT_ATTACH_READY_SEC", "soon")
+    assert ba_client._attach_ready_sec() == 20.0
+    monkeypatch.setenv("BROWSER_AGENT_ATTACH_READY_SEC", "3")
+    assert ba_client._attach_ready_sec() == 3.0
+
+
+# ── 启动：只下发显式给出的配置；两种模式都以浏览器就绪为准 ─────────────
+
+_LAUNCH_PREFIX = [sys.executable, "-m", "browser_agent.server"]
+
+
+def _captured_launch(monkeypatch, precheck=(True, ""), launch=None, **kwargs):
+    """跑一次 start_service（服务未在跑 → 拉起 → 就绪），返回 (client, 传给 Popen 的命令行)。"""
+    c, http = _client(monkeypatch, [None, _ON], **kwargs)
+    prechecks = []
+    monkeypatch.setattr(ba_client, "check_system_resources", lambda: prechecks.append(1) or precheck)
+    launched = []
+    monkeypatch.setattr(ba_client.subprocess, "Popen", lambda cmd, **k: launched.append(cmd))
+    ok = c.start_service(launch)
+    assert ok is True and len(launched) == 1
+    c.prechecks = prechecks
+    c.http = http
+    return c, launched[0]
+
+
+def test_launch_does_not_override_server_config_by_default(monkeypatch, isolated_home) -> None:
+    """client 的默认值不是用户的意图：没显式给就不下发，服务端按配置文件 / 默认值决定。"""
+    c, cmd = _captured_launch(monkeypatch)
+    assert cmd == _LAUNCH_PREFIX + ["--port=7788"]     # 端口必须给：client 要靠它通信
+    assert c.prechecks == [1]                           # managed 模式：client 侧资源预检
+    assert c.started_by_me is True
+
+
+def test_launch_passes_explicit_instance_config(monkeypatch, isolated_home) -> None:
+    _, cmd = _captured_launch(monkeypatch, base_url="http://explicit.example", slow_mo=5, headless=True)
+    assert cmd == _LAUNCH_PREFIX + ["--port=7788", "--url=http://explicit.example", "--slow-mo=5", "--headless"]
+
+
+def test_launch_takes_port_from_config_file(monkeypatch, isolated_home) -> None:
+    """没显式给端口：按配置文件解析（此前配置里的 server.port 经 client 启动不生效）。"""
+    isolated_home.mkdir(parents=True)
+    (isolated_home / "browser_agent.yaml").write_text("server: {port: 7100}", encoding="utf-8")
+    c, cmd = _captured_launch(monkeypatch)
+    assert cmd == _LAUNCH_PREFIX + ["--port=7100"]
+    assert c.port == 7100 and c._base == "http://127.0.0.1:7100"
+
+
+def test_launch_with_saved_attach_preference_skips_precheck_and_passes_no_attach_flags(
+        monkeypatch, isolated_home) -> None:
+    """上次 attach 记住过目标：client 按 attach 处理（不做资源预检），但不再自己拼
+    附着参数——模式与目标由服务端用同一套配置规则解析。"""
+    isolated_home.mkdir(parents=True)
+    (isolated_home / "attach.env").write_text("BROWSER_AGENT_ATTACH_DIR=/saved/dir\n", encoding="utf-8")
+    _, cmd = _captured_launch(monkeypatch)
+    assert cmd == _LAUNCH_PREFIX + ["--port=7788"]
+
+
+def test_attach_command_launches_with_explicit_target_and_no_precheck(monkeypatch, isolated_home) -> None:
+    _, cmd = _captured_launch(monkeypatch, launch={"mode": "attach", "attach_dir": "/explicit/dir"})
+    assert cmd == _LAUNCH_PREFIX + ["--port=7788", "--attach-dir=/explicit/dir"]
+    _, cmd = _captured_launch(monkeypatch, launch={"mode": "attach", "cdp_endpoint": "ws://127.0.0.1:9222/x"})
+    assert cmd == _LAUNCH_PREFIX + ["--port=7788", "--cdp-endpoint=ws://127.0.0.1:9222/x"]
+    c, cmd = _captured_launch(monkeypatch, launch={"mode": "attach"})
+    assert cmd == _LAUNCH_PREFIX + ["--port=7788", "--attach"] and c.prechecks == []
+
+
+def test_env_attach_dir_also_means_attach_mode_for_the_client(monkeypatch, isolated_home) -> None:
+    monkeypatch.setenv("BROWSER_AGENT_ATTACH_DIR", "/from/env")
+    c, _ = _captured_launch(monkeypatch)
+    assert c.prechecks == []
+
+
+def test_precheck_failure_refuses_to_launch(monkeypatch, isolated_home, capsys) -> None:
+    import browser_agent.utils as bau
+
+    c, _ = _client(monkeypatch, [None])
+    launched = []
+    monkeypatch.setattr(ba_client, "check_system_resources", lambda: (False, "可用内存 100MB 低于阈值"))
+    monkeypatch.setattr(ba_client.subprocess, "Popen", lambda cmd, **k: launched.append(cmd))
+    assert c.start_service() is False
+    assert launched == [] and c.started_by_me is False
+    assert "资源预检未通过：可用内存 100MB" in capsys.readouterr().out
+
+
+def test_start_on_running_service_still_waits_for_browser(monkeypatch, isolated_home, capsys) -> None:
+    """服务已在跑但浏览器没连上（attach 等授权）：不假成功，补就绪等待。"""
+    monkeypatch.setenv("BROWSER_AGENT_ATTACH_READY_SEC", "1")
+    c, http = _client(monkeypatch, [_ATTACH_PENDING])
+    assert c.start_service() is False
+    assert c.started_by_me is False
+    assert http.calls[:2] == [("GET", "http://127.0.0.1:7788/status"),
+                              ("POST", "http://127.0.0.1:7788/session/start",
+                               {"session_id": "default", "context": "user"})]
+    assert "授权" in capsys.readouterr().out
+
+
+def test_launch_failure_after_http_ready_fails_the_start(monkeypatch, isolated_home) -> None:
+    """服务起来了但浏览器起不来：start 失败并带出服务报告的原因。"""
+    c, _ = _client(monkeypatch, [None, _MANAGED_FAILED])
+    monkeypatch.setattr(ba_client.subprocess, "Popen", lambda cmd, **k: None)
+    assert c.start_service() is False and c.started_by_me is True
+
+
+def test_service_start_timeout_is_reported(monkeypatch, isolated_home) -> None:
+    """服务进程迟迟不应答：30s 后带日志路径失败（替身里 sleep 不真等）。"""
+    c, _ = _client(monkeypatch, [None])
+    monkeypatch.setattr(ba_client.subprocess, "Popen", lambda cmd, **k: None)
+    assert c.start_service() is False
+
+
+# ── 退出码契约（0 成功 / 1 硬失败 / 2 需用户动作 / 配置有误）────
+
+class _StubClient:
+    """CLI 层测试替身：只提供 main() 用到的表面。"""
+
+    def __init__(self, status=None, started=True):
+        self._status = status
+        self._started = started
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *a):
+        return False
+
+    def start_service(self, launch=None):
+        return self._started
+
+    def get_status(self):
+        return self._status
+
+
+def _run_main(cli, argv):
+    old_argv = sys.argv
+    sys.argv = ["browser-agent-client"] + argv
+    try:
+        return cli.main()
+    finally:
+        sys.argv = old_argv
+
+
+def _exit_code(monkeypatch, status, started=True) -> int:
+    from browser_agent import client as cli
+
+    monkeypatch.setattr(cli, "BrowserAgentClient", lambda **kw: _StubClient(status, started))
+    with pytest.raises(SystemExit) as e:
+        _run_main(cli, ["start"])
+    return e.value.code
+
+
+def test_exit_codes_follow_browser_usability(monkeypatch, isolated_home) -> None:
+    """0 = 浏览器真可用；1 = 硬失败（起不来）；2 = 需要用户动作（attach 等授权 / 目标不可用）。"""
+    assert _exit_code(monkeypatch, None, started=True) == 0
+    assert _exit_code(monkeypatch, _ATTACH_PENDING, started=False) == 2
+    assert _exit_code(monkeypatch, _ATTACH_FAILED, started=False) == 2
+    assert _exit_code(monkeypatch, _MANAGED_FAILED, started=False) == 1
+    assert _exit_code(monkeypatch, None, started=False) == 1
+
+
+def test_cli_broken_config_exits_2_before_starting_anything(monkeypatch, isolated_home, capsys) -> None:
+    """配置有误：退出码 2 + 指明哪一项，不构造客户端、不启动任何东西。"""
+    from browser_agent import client as cli
+
+    isolated_home.mkdir(parents=True)
+    (isolated_home / "browser_agent.yaml").write_text("server: {prot: 1}", encoding="utf-8")
+    monkeypatch.setattr(cli, "BrowserAgentClient", lambda **kw: pytest.fail("不该构造客户端"))
+    for argv in (["status"], ["start"], ["run", '{"commands": [{"action": "get_title"}]}'], ["shutdown"]):
+        with pytest.raises(SystemExit) as e:
+            _run_main(cli, argv)
+        assert e.value.code == 2 and "server.prot" in capsys.readouterr().err
+
+
+def test_local_only_subcommands_ignore_a_broken_config(monkeypatch, isolated_home) -> None:
+    """find-url 与 attach 的发现 / 探测 / 清除偏好不依赖服务配置：配置有误也照常可用。"""
+    from browser_agent import browser_attach as ba
+    from browser_agent import client as cli
+
+    isolated_home.mkdir(parents=True)
+    (isolated_home / "browser_agent.yaml").write_text("server: {prot: 1}", encoding="utf-8")
+    monkeypatch.setattr(ba, "default_roots", lambda: [])
+    seen = {}
+    real_client_cls = cli.BrowserAgentClient       # 先留真类：替换之后再取就是替身自己了
+
+    def _fake_client(**kwargs):
+        seen.update(kwargs)
+        return real_client_cls(auto_start=False)
+
+    monkeypatch.setattr(cli, "BrowserAgentClient", _fake_client)
+    with pytest.raises(SystemExit) as e:
+        _run_main(cli, ["find-url", "x", "--limit=abc"])
+    assert e.value.code == 1 and seen["port"] is None          # 走到了客户端：没被配置错误拦下
+    with pytest.raises(SystemExit) as e:
+        _run_main(cli, ["attach", "--forget"])
+    assert e.value.code == 0
 
 
 # ── 错误可见性：失败原因必须出现在输出里（agent 只看得到退出码时无从下手）──
@@ -374,34 +540,16 @@ def test_run_prints_error_object_instead_of_empty_line(monkeypatch: pytest.Monke
 
 # ── started_by_me（谁拉起谁清理的事实源）──────────────────────
 
-def test_started_by_me_defaults_false_and_stays_false_when_already_running(
-        monkeypatch: pytest.MonkeyPatch) -> None:
+def test_started_by_me_defaults_false_and_stays_false_when_already_running(monkeypatch,
+                                                                          isolated_home) -> None:
     """默认 False；服务已在运行（start_service 短路分支）不置位——那是别人拉起的。"""
-    from browser_agent.client import BrowserAgentClient
-
-    c = BrowserAgentClient(auto_start=False)
+    c, _ = _client(monkeypatch, [_ON])
     assert c.started_by_me is False
-    monkeypatch.setattr(c, "get_status",
-                        lambda: {"service": "browser_agent", "pid": 1})
     assert c.start_service() is True
     assert c.started_by_me is False
 
 
-def test_started_by_me_set_only_after_popen(isolated_home: Path,
-                                           monkeypatch: pytest.MonkeyPatch) -> None:
-    """真正 Popen 出服务进程才置 True（服务确系本进程拉起）。
-
-    isolated_home 必须：否则 start_service 会读到真实 ~/.browser-agent 里已保存的
-    attach 偏好而走 attach 分支——那不是「拉起」路径，还会真等 20s 授权窗口。"""
-    import browser_agent.utils as bau
-    from browser_agent.client import BrowserAgentClient
-
-    monkeypatch.setattr(ba_client.time, "sleep", lambda s: None)  # 就绪轮询不吃真实等待
-    c = BrowserAgentClient(auto_start=False)
-    monkeypatch.setattr(c, "get_status", lambda: None)
-    monkeypatch.setattr(bau, "check_system_resources", lambda: (True, ""))
-    popened = []
-    monkeypatch.setattr(ba_client.subprocess, "Popen", lambda *a, **k: popened.append(1))
-    monkeypatch.setattr(c, "is_running", lambda: True)   # 就绪轮询立即成功
-    assert c.start_service() is True
-    assert popened == [1] and c.started_by_me is True
+def test_started_by_me_set_only_after_popen(monkeypatch, isolated_home) -> None:
+    """真正 Popen 出服务进程才置 True（服务确系本进程拉起）。"""
+    c, _ = _captured_launch(monkeypatch)
+    assert c.started_by_me is True

@@ -243,6 +243,56 @@ def is_pid_alive(pid: int) -> bool:
         return False
 
 
+# ── 下载落点 ──────────────────────────────────────────────
+# 下载文件名来自网页（Content-Disposition / URL），是不可信输入
+_DOWNLOAD_FORBIDDEN = re.compile(r'[\x00-\x1f\x7f<>:"/\\|?*]')
+MAX_DOWNLOAD_NAME_LEN = 120
+_WINDOWS_DEVICE_NAMES = {"con", "prn", "aux", "nul",
+                         *(f"com{i}" for i in range(1, 10)), *(f"lpt{i}" for i in range(1, 10))}
+_FALLBACK_DOWNLOAD_NAME = "download"
+
+
+def safe_download_name(name: str) -> str:
+    """网页给的下载文件名 → 可安全用作文件名的名字。纯函数，任意平台可测。
+
+    只取 basename（`../` 与反斜杠路径一律砍掉），去掉控制字符与各平台保留字符，
+    去首尾空白与点，限长且尽量保住扩展名；空名回 fallback。
+    """
+    base = str(name or "").replace("\\", "/").rsplit("/", 1)[-1]
+    cleaned = _DOWNLOAD_FORBIDDEN.sub("_", base).strip(" .")
+    if not cleaned:
+        return _FALLBACK_DOWNLOAD_NAME
+    stem, dot, ext = cleaned.rpartition(".")
+    has_ext = bool(dot and stem and 0 < len(ext) <= 16)
+    if has_ext:
+        stem = stem[:max(1, MAX_DOWNLOAD_NAME_LEN - len(ext) - 1)]
+        cleaned = f"{stem}.{ext}"
+    else:
+        cleaned = cleaned[:MAX_DOWNLOAD_NAME_LEN]
+    if cleaned.split(".")[0].lower() in _WINDOWS_DEVICE_NAMES:
+        cleaned = "_" + cleaned
+    return cleaned
+
+
+def unique_download_path(root: str, name: str) -> str:
+    """下载目录内的不重复落点：同名文件已存在则加 (2)、(3)…，绝不覆盖已有文件。
+
+    返回的路径必在 root 之内（名字已清洗，这里再核一次：纵深防御）。
+    """
+    stem, dot, ext = name.rpartition(".")
+    base = stem if dot and stem else name
+    suffix = f".{ext}" if dot and stem else ""
+    n = 1
+    while True:
+        path = os.path.join(root, f"{base}{'' if n == 1 else f' ({n})'}{suffix}")
+        if not os.path.exists(path):
+            break
+        n += 1
+    if not strictly_inside(path, root):
+        raise ValueError(f"下载落点越界: {name!r}")
+    return path
+
+
 # ── 报告产物目录 ──────────────────────────────────────────
 # 所有落盘产物（执行报告 / 截图 / 元素截图）的唯一出口：路径一律返回绝对路径
 # ——客户端、agent 与服务进程可能各在不同目录，相对路径对它们没有意义。

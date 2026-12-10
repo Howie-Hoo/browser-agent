@@ -47,7 +47,7 @@ import sys
 from typing import Optional
 from urllib.parse import urlparse
 
-from .user_data import data_dir
+from .user_data import data_dir, home_root
 
 # 各平台常见 Chromium 内核浏览器的用户数据目录（含 Local State 的那一层）。
 # 清单外的任意 Chromium 内核浏览器：把其用户数据目录填给 BROWSER_AGENT_ATTACH_DIR
@@ -309,15 +309,23 @@ def discover_browsers(roots: Optional[list] = None) -> list:
 
 # ── 偏好持久化（~/.browser-agent/attach.env）────────────────
 
+PREFERENCE_FILE_NAME = "attach.env"
+
+
 def preference_file() -> str:
-    return os.path.join(data_dir(), "attach.env")
+    return os.path.join(data_dir(), PREFERENCE_FILE_NAME)
 
 
-def read_preference() -> dict:
-    """已保存的附着偏好。优先级：显式参数 > 环境变量 > 本文件。"""
+def read_saved_preference() -> dict:
+    """attach.env 里已保存的附着偏好（不含环境变量覆盖）。纯读：不建目录。
+
+    配置解析判断「上次是否记住过附着目标」只认这一层——环境变量由配置解析
+    自己那一层按优先级处理，同一个来源不在两处各算一遍。
+    """
     pref = {"attach_dir": "", "cdp_endpoint": ""}
     try:
-        with open(preference_file(), "r", encoding="utf-8") as f:
+        # 不经 preference_file()：那条路径会顺手建用户数据目录
+        with open(os.path.join(home_root(), PREFERENCE_FILE_NAME), "r", encoding="utf-8") as f:
             for line in f:
                 line = line.strip()
                 if line.startswith("BROWSER_AGENT_ATTACH_DIR="):
@@ -326,6 +334,12 @@ def read_preference() -> dict:
                     pref["cdp_endpoint"] = line.split("=", 1)[1]
     except OSError:
         pass
+    return pref
+
+
+def read_preference() -> dict:
+    """已保存的附着偏好。优先级：环境变量 > 本文件。"""
+    pref = read_saved_preference()
     # 环境变量覆盖文件
     pref["attach_dir"] = os.getenv("BROWSER_AGENT_ATTACH_DIR") or pref["attach_dir"]
     pref["cdp_endpoint"] = os.getenv("BROWSER_AGENT_CDP_ENDPOINT") or pref["cdp_endpoint"]

@@ -9,7 +9,7 @@ import json
 import os
 from typing import Optional
 
-from .utils import log, emit
+from .utils import log, emit, safe_download_name, unique_download_path
 from . import user_data
 
 
@@ -437,8 +437,19 @@ class BrowserProxyTabs:
         return {"ok": False, "error": f"等待文件 '{filename}' 下载超时"}
 
     async def _on_download(self, download) -> None:
-        path = os.path.join(user_data.downloads_dir(), download.suggested_filename)
-        os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
-        await download.save_as(path)
+        """页面下载事件 → 落到用户数据目录的 downloads/ 下。
+
+        文件名来自网页，不可信：清洗后再落盘，且不覆盖已有文件。此前直接拼接
+        suggested_filename——一个页面就能借下载往下载目录之外的任意位置写文件。
+        """
+        try:
+            root = user_data.downloads_dir()
+            os.makedirs(root, exist_ok=True)
+            path = unique_download_path(root, safe_download_name(download.suggested_filename))
+            await download.save_as(path)
+        except Exception as e:
+            log(f"⚠️ 下载保存失败: {' '.join(str(e).split())[:200]}")
+            return
+        # 等待方按页面给的文件名查（wait_for_download），落点以实际保存路径为准
         self._downloads[download.suggested_filename] = path
         log(f"文件已下载至: {path}")

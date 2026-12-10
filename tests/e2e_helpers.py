@@ -209,15 +209,14 @@ class Service:
         self.http.close()
 
 
-def run_cli(home: str, *args, port: int = None, timeout: float = 90) -> tuple:
+def run_cli(home: str, *args, port: int, timeout: float = 90) -> tuple:
     """真实 CLI 子进程（agent 的实际用法）：隔离 HOME + PYTHONPATH + 仓库 cwd。
 
     返回 (exit_code, stdout+stderr)。CLI 启动契约（环境注入/解释器/cwd）的
     唯一实现——lifecycle 与 attach 两套 E2E 共用，不各抄一份。
     """
-    cmd = [sys.executable, "-m", "browser_agent.client", *args]
-    if port is not None:
-        cmd.append(f"--port={port}")
+    # port 是必填关键字：不传就会落到默认端口——那上面跑着用户真实的服务
+    cmd = [sys.executable, "-m", "browser_agent.client", *args, f"--port={port}"]
     r = subprocess.run(
         cmd, capture_output=True, encoding="utf-8", timeout=timeout,
         env=dict(os.environ, BROWSER_AGENT_HOME=home, PYTHONPATH=REPO), cwd=REPO, check=False)

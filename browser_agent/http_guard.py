@@ -18,11 +18,14 @@
 3. **带 body 的请求必须 application/json**：非简单 content-type 会强制浏览器
    发 CORS 预检，服务无 CORS 头即被拦——这是 CSRF 的机制性防御，不止靠规则 2。
 
-请求体形状（第二条中间件 json_body_guard，判定同样是纯函数）：
+请求体校验（第二条中间件 json_body_guard，判定同样是纯函数）：
 4. **带 body 的 JSON 请求顶层必须是对象**：解析失败、或顶层是数组 / 字符串 /
    数字 / null 一律 400。处理函数按对象取字段，这类请求体以前会以
    AttributeError 砸穿处理函数变成 500——破坏「业务端点恒返 200」的契约，
    也让调用方拿到一页无意义的 traceback 而不是一句原因。
+5. **字段按路由 schema 校验**（ROUTE_SCHEMAS）：不认识的字段、类型不对、缺
+   必填字段一律 400，并写明是哪个字段、应为哪种类型。入口校验完，处理函数
+   拿到的就是可信形状，不必在每个端点里各写一遍防御。
 
 协议级拒绝不走「恒返 200」业务契约（用 400/403/415），便于运维侧一眼区分
 「请求根本不该进来」与「业务执行失败」。
@@ -30,11 +33,13 @@
 from __future__ import annotations
 
 import json
-from typing import Optional, Tuple
+from dataclasses import dataclass
+from typing import Any, Callable, Optional, Tuple
 
 import aiohttp.web as web
 
 from . import logs
+from .run_check import CHECK_TYPES
 
 # 回环主机名（Host 头可带 :port；端口写法由客户端决定，不参与判定）
 _LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "[::1]", "::1"}
@@ -89,43 +94,153 @@ async def request_guard(request: web.Request, handler):
     return await handler(request)
 
 
-def body_shape_rejection(raw: bytes) -> Optional[Tuple[int, str, str]]:
-    """纯判定：JSON 请求体是否可用。返回 (status, error, reason) 或 None（放行）。
+# ── 请求体字段 schema（按路由）────────────────────────────
+# 入口一次校验完，处理函数拿到的就是可信形状：字段齐不齐、类型对不对在这里
+# 统一报 400，而不是让坏请求体以 AttributeError / KeyError / TypeError 砸穿处理函数。
 
-    空 / 纯空白视作没有请求体（放行，处理函数按默认值处理）。其余必须是
-    JSON 对象——报文里只回类型与出错位置，不回显请求体内容。
+@dataclass(frozen=True)
+class Field:
+    """请求体字段规格：类型说明（报错时展示）、判定、是否必填。"""
+    typ: str
+    check: Callable[[Any], bool]
+    required: bool = False
+
+
+def Str() -> Field:
+    return Field("字符串", lambda v: isinstance(v, str))
+
+
+def Bool() -> Field:
+    return Field("布尔值", lambda v: isinstance(v, bool))
+
+
+def Int(lo: int, hi: int) -> Field:
+    return Field(f"{lo}–{hi} 的整数", lambda v: type(v) is int and lo <= v <= hi)
+
+
+def Enum(*values: str) -> Field:
+    return Field(" / ".join(values), lambda v: v in values)
+
+
+def _is_commands(value: Any) -> bool:
+    return isinstance(value, list) and all(
+        isinstance(c, dict) and isinstance(c.get("action"), str) and c["action"] for c in value)
+
+
+def Commands() -> Field:
+    return Field("命令对象数组（每项是带非空字符串 action 的对象）", _is_commands)
+
+
+def StrOrStrList() -> Field:
+    return Field("字符串或字符串数组",
+                 lambda v: isinstance(v, str) or (isinstance(v, list) and all(isinstance(i, str) for i in v)))
+
+
+_SESSION = {"session_id": Str(), "owner": Str(), "context": Enum("isolated", "user")}
+_INSTANCE = {"base_url": Str(), "headless": Bool(), "slow_mo": Int(0, 60000),
+             "viewport_w": Int(1, 10000), "viewport_h": Int(1, 10000)}
+
+ROUTE_SCHEMAS: dict = {
+    ("POST", "/run"): {
+        "commands": Field("非空的命令对象数组（每项是带非空字符串 action 的对象）",
+                          lambda v: bool(v) and _is_commands(v), required=True),
+        "compact": Bool(), "report": Bool(), **_SESSION,
+    },
+    ("POST", "/check"): {"type": Enum(*CHECK_TYPES), **_SESSION},
+    ("POST", "/session/start"): {**_INSTANCE, **_SESSION},
+    ("POST", "/session/reset"): dict(_SESSION),
+    ("POST", "/session/refresh"): dict(_SESSION),
+    ("POST", "/session/stop"): dict(_SESSION),
+    ("POST", "/macro/save"): {"name": Str(), "commands": Commands()},
+    ("POST", "/macro/run"): {"name": Str(), **_SESSION},
+    ("POST", "/site"): {"domain": Str(), "url": Str(), "aliases": StrOrStrList(),
+                        "platform": StrOrStrList(), "patterns": StrOrStrList(),
+                        "pitfalls": StrOrStrList()},
+    ("POST", "/attach/select"): {"attach_dir": Str(), "cdp_endpoint": Str(), "forget": Bool()},
+    ("POST", "/auth/ensure"): {"profile": Str(), "login_commands": Commands(),
+                               "into": Enum("new", "current"), **_SESSION},
+    # instance_id 不设必填：缺省 / 失配由关停实例门自己回 409（那是它的契约）
+    ("POST", "/shutdown"): {"instance_id": Str()},
+}
+# 宏名与 profile 名同理是必填的业务键：缺了由处理函数按业务语义报错更清楚，
+# schema 只管形状——所以 /macro/save、/macro/run、/auth/ensure 的 name / profile
+# 不标 required。
+
+def _json_type(value: Any) -> str:
+    if value is None:
+        return "null"
+    return {dict: "对象", list: "数组", str: "字符串", bool: "布尔值",
+            int: "整数", float: "数字"}.get(type(value), type(value).__name__)
+
+
+def body_rejection(method: str, path: str, body: Any) -> Optional[Tuple[int, str, str]]:
+    """纯判定：请求体是否满足该路由的字段要求。返回 (status, error, reason) 或 None。
+
+    通用规则：顶层必须是 JSON 对象。登记了 schema 的路由再逐字段校验——
+    不认识的字段、类型不对、缺必填字段都拒（拼错的字段名不该被当成没传）。
+    可选字段显式给 null 等同没给。报文只说字段名与类型，不回显请求体内容。
     """
-    if not raw or not raw.strip():
+    if not isinstance(body, dict):
+        return (400, f"请求体必须是 JSON 对象（收到{_json_type(body)}）", "json-not-object")
+    schema = ROUTE_SCHEMAS.get((method.upper(), path))
+    if schema is None:
         return None
-    try:
-        parsed = json.loads(raw)
-    except ValueError as e:
-        return (400, f"请求体不是合法 JSON（{e}）", "json-invalid")
-    if not isinstance(parsed, dict):
-        kind = "数组" if isinstance(parsed, list) else (
-            "null" if parsed is None else type(parsed).__name__)
-        return (400, f"请求体必须是 JSON 对象（收到{kind}）", "json-not-object")
+    allowed = " / ".join(sorted(schema))
+    for key, value in body.items():
+        if key not in schema:
+            return (400, f"不认识的字段 {key}（可用：{allowed}）", "unknown-field")
+        if value is None and not schema[key].required:
+            continue
+        if not schema[key].check(value):
+            return (400, f"字段 {key} 应为「{schema[key].typ}」，收到「{_json_type(value)}」", "bad-field")
+    for key, field in schema.items():
+        if field.required and body.get(key) is None:
+            return (400, f"缺少必填字段 {key}（应为「{field.typ}」）", "missing-field")
     return None
+
+
+def normalize_body(method: str, path: str, body: dict) -> dict:
+    """通过校验的请求体 → 处理函数实际拿到的：丢掉显式为 null 的可选字段
+    （处理函数用 `.get(键, 默认值)` 取值，null 不该把默认值顶掉）。"""
+    schema = ROUTE_SCHEMAS.get((method.upper(), path))
+    if schema is None:
+        return body
+    return {k: v for k, v in body.items() if v is not None or schema[k].required}
+
+
+# 入口校验并归一后的请求体在 request 存储里的键（处理函数经 server._read_body 取用）
+VALIDATED_BODY = web.RequestKey("browser_agent_validated_body", dict)
 
 
 @web.middleware
 async def json_body_guard(request: web.Request, handler):
-    """aiohttp 中间件：请求体形状校验（排在来源校验与维护态之后，最内层）。
+    """aiohttp 中间件：请求体校验（排在来源校验与维护态之后，最内层）。
 
-    只看声明为 JSON 且带 body 的请求——非 JSON content-type 已由来源校验拦下
-    （415）。这里读过的请求体会被 aiohttp 缓存，处理函数再读拿到的是同一份。
+    只处理声明为 JSON 且带 body 的请求——非 JSON content-type 已由来源校验拦下
+    （415）。解析失败（400）之后按路由 schema 校验字段；通过的请求体缓存到
+    request 的存储里（VALIDATED_BODY），处理函数直接取用已校验、已归一的这一份。
     """
     if not request.headers.get("Content-Type", "").lower().startswith("application/json"):
         return await handler(request)
     # read() 不依赖流的位置：无请求体得到 b""，已被读过则返回缓存的同一份；
     # 超过 client_max_size 等由 aiohttp 抛出，沿用其状态码
     raw = await request.read()
-    rejection = body_shape_rejection(raw)
+    if not raw.strip():
+        return await handler(request)   # 没有请求体：处理函数按默认值处理
+    try:
+        parsed = json.loads(raw)
+    except ValueError as e:
+        return _reject(request, 400, f"请求体不是合法 JSON（{e}）", "json-invalid")
+    rejection = body_rejection(request.method, request.path, parsed)
     if rejection is not None:
-        status, error, reason = rejection
-        print(f"[防护] 请求体校验拒绝 {reason}: {request.method} {request.path}", flush=True)
-        logs.log(f"HTTP 请求体校验拒绝: {reason} | {request.method} {request.path}",
-                 "warning")
-        return web.json_response(
-            {"ok": False, "error": error, "rejected": reason}, status=status)
+        return _reject(request, *rejection)
+    request[VALIDATED_BODY] = normalize_body(request.method, request.path, parsed)
     return await handler(request)
+
+
+def _reject(request: web.Request, status: int, error: str, reason: str) -> web.Response:
+    """协议级拒绝：文件 + 服务控制台各留一份（拒绝该被看见）。"""
+    print(f"[防护] 请求体校验拒绝 {reason}: {request.method} {request.path}", flush=True)
+    logs.log(f"HTTP 请求体校验拒绝: {reason} | {request.method} {request.path}", "warning")
+    return web.json_response(
+        {"ok": False, "error": error, "rejected": reason}, status=status)
