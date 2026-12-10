@@ -826,6 +826,94 @@ def test_initial_launch_failure_does_not_escape(monkeypatch, fresh_state, capsys
     assert "浏览器暂不启动" in capsys.readouterr().out and fresh_state.inflight == 0
 
 
+# ── 启动钩子与心跳（模块级函数，main 只管顺序）────────────────────
+
+_HOOK_PORT = 18899        # 测试端口：实例记录按它落文件（隔离 HOME 下，不绑不连）
+
+
+def _startup_cfg(mode: str) -> server.Config:
+    return server.Config(mode=mode, port=_HOOK_PORT, base_url="http://base.example")
+
+
+def test_startup_hook_in_attach_mode_records_the_instance_and_waits_for_a_request(monkeypatch, fresh_state) -> None:
+    """attach 惰性连接：启动钩子写实例记录，但不在启动时连接用户浏览器——没有后台
+    拉起任务，运行态里也没有浏览器。"""
+    fresh_state.config["port"] = _HOOK_PORT
+    monkeypatch.setattr(fresh_state, "ensure_proxy",
+                        lambda *a, **kw: pytest.fail("attach 不该在启动时连接浏览器"))
+    app: dict = {}
+
+    asyncio.run(server._on_startup(app, _startup_cfg("attach"), _HOOK_PORT, "log"))
+
+    assert "initial_launch" not in app and fresh_state.proxy is None
+    record = json.loads(Path(records.path_for(_HOOK_PORT)).read_text(encoding="utf-8"))
+    assert record["port"] == _HOOK_PORT and record["instance_id"] == instance.INSTANCE_ID
+
+
+def test_startup_hook_in_managed_mode_launches_the_browser_in_the_background(monkeypatch, fresh_state) -> None:
+    """managed：浏览器在挂在 app 上的后台任务里拉起——钩子返回时它还没开始（HTTP 先
+    开始应答），随后导航到配置的 base_url。"""
+    fresh_state.config["port"] = _HOOK_PORT
+    launched, navigated = [], []
+
+    class _Navigable(_FakeProxy):
+        async def navigate(self, url):
+            navigated.append(url)
+
+    async def _ensure_proxy(*args, **kwargs):
+        launched.append("launch")
+        fresh_state.proxy = _Navigable()
+
+    monkeypatch.setattr(fresh_state, "ensure_proxy", _ensure_proxy)
+
+    async def _scenario():
+        app: dict = {}
+        await server._on_startup(app, _startup_cfg("managed"), _HOOK_PORT, "log")
+        assert launched == [] and "initial_launch" in app    # 钩子返回时拉起还在后台
+        await app["initial_launch"]
+
+    asyncio.run(_scenario())
+    assert launched == ["launch"] and navigated == ["http://base.example"]
+
+
+def test_heartbeat_sweeps_recycles_then_probes_the_page(monkeypatch, fresh_state, capsys) -> None:
+    """心跳一轮的顺序：页级空闲回收 → 整体空闲回收 → 页面活性探测。中间哪一步抛错都
+    只记一行日志，后面的照做——它是兜底，不能被一次异常带停。"""
+    steps = []
+
+    class _Done(Exception):
+        pass
+
+    async def _sleep(sec):                  # 不等真的 60 秒；第二轮开始前停下，只验一轮
+        if steps:
+            raise _Done
+        steps.append("sleep 60")
+
+    async def _sweep(sid):
+        steps.append(f"sweep {sid}")
+
+    async def _recycle():
+        steps.append("recycle")
+        raise RuntimeError("回收出了点问题")
+
+    async def _evaluate(expr):
+        steps.append(f"evaluate {expr}")
+        raise RuntimeError("页面已失效")
+
+    monkeypatch.setattr(server, "asyncio", SimpleNamespace(sleep=_sleep))
+    monkeypatch.setattr(executor, "sweep_idle_tabs", _sweep)
+    monkeypatch.setattr(fresh_state, "idle_recycle", _recycle)
+    fresh_state.proxy = _FakeProxy()
+    fresh_state.proxy._page.evaluate = _evaluate
+
+    with pytest.raises(_Done):
+        asyncio.run(server._heartbeat())
+
+    assert steps == ["sleep 60", "sweep None", "recycle", "evaluate 1+1"]
+    out = capsys.readouterr().out
+    assert "空闲回收异常" in out and "心跳检测失败" in out
+
+
 def test_shutdown_reaches_sigterm_even_if_the_cleanup_itself_blows_up(monkeypatch, fresh_state):
     """收尾途中抛出任何异常也必须走到 SIGTERM（finally）：否则进程僵死在维护态，而且
     收尾的幂等闩已经落下，信号路径再进来也不会重做。"""

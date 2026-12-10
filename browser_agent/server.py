@@ -52,6 +52,7 @@ from __future__ import annotations
 import asyncio
 import os
 import sys
+from functools import partial
 from typing import Optional
 
 from .utils import use_utf8_stdio  # noqa: E402  先于重依赖：缺依赖时的报错也要是可读的 UTF-8
@@ -72,7 +73,7 @@ from . import logs  # noqa: E402
 from . import records  # noqa: E402
 from . import routes  # noqa: E402
 from . import shutdown  # noqa: E402
-from .config import (ATTACH, ConfigError, displayless_reason, parse_server_args,  # noqa: E402
+from .config import (ATTACH, Config, ConfigError, displayless_reason, parse_server_args,  # noqa: E402
                      resolve_config, wants_help)
 from .http_guard import json_body_guard, request_guard  # noqa: E402
 from .logs import service as _log  # noqa: E402
@@ -118,6 +119,58 @@ def _fail_startup(msg: str) -> int:
     return 2
 
 
+async def _on_startup(app: web.Application, cfg: Config, port: int, log_path: str) -> None:
+    """监听已开始后的启动收尾：写实例记录 → 记启动日志 → 按模式连接 / 拉起浏览器 → 起心跳。
+
+    走到这里端口已经在手里：现在写的记录只会属于本实例。
+    """
+    app_state.write_instance_record()
+    _log(f"服务启动: pid={os.getpid()} port={port} version={_VERSION} "
+         f"revision={instance.REVISION} instance={instance.INSTANCE_ID} mode={cfg.mode} "
+         f"base_url={cfg.base_url} headless={cfg.headless} "
+         f"config={cfg.config_file or '默认值'} log={log_path}")
+    if cfg.headless_auto:
+        _log(f"{displayless_reason()}：自动使用无头模式（需要有头请配置 Xvfb 并设 DISPLAY）")
+    if cfg.mode == ATTACH:
+        # attach 惰性连接：服务就绪即返回，首个带会话的请求才连用户浏览器。
+        # 不在启动时自动导航（attach 模式不在用户浏览器里凭空开标签页）
+        _log("attach 模式：等待首个请求时连接用户浏览器")
+    else:
+        # HTTP 先开始应答，浏览器在后台拉起（任务挂在 app 上，不被垃圾回收）
+        app["initial_launch"] = asyncio.create_task(app_state.STATE.initial_launch(cfg.base_url))
+
+    _log(f"服务已启动 → http://127.0.0.1:{port}")
+    _log(f"目标地址: {cfg.base_url} | 模式: "
+         f"{'attach（附着日常浏览器）' if cfg.mode == ATTACH else ('无头' if cfg.headless else '有头（可见）')}")
+    asyncio.create_task(_heartbeat())
+
+
+async def _heartbeat() -> None:
+    """每 60 秒一次的兜底循环：页级空闲回收、整体空闲回收、页面活性探测。"""
+    while True:
+        await asyncio.sleep(60)
+        # 页级空闲回收兜底（零流量场景；节流与错误处理复用唯一入口）
+        await executor.sweep_idle_tabs(None)
+        # 空闲回收：所有会话超时无活动 → 关浏览器释放内存（HTTP 服务保留）
+        try:
+            await app_state.STATE.idle_recycle()
+        except Exception as e:
+            _log(f"空闲回收异常: {e}")
+        if app_state.STATE.proxy and app_state.STATE.proxy.is_browser_open() \
+                and app_state.STATE.proxy._page:
+            try:
+                await app_state.STATE.proxy._page.evaluate("1+1")
+            except Exception:
+                _log("⚠️ 心跳检测失败，页面可能已失效")
+
+
+async def _on_cleanup(app: web.Application) -> None:
+    """信号关停（Ctrl+C / SIGTERM / taskkill）走这里；/shutdown 路径已自行收尾，
+    幂等 guard 让这里的二次调用立即返回。后台的首次拉起若还在进行，
+    exit_cleanup 会等它结束（同一把登记锁）再关浏览器"""
+    await shutdown.exit_cleanup()
+
+
 def main(argv: Optional[list] = None) -> int:
     """服务入口。配置有误 / 端口被占时退出码 2，把原因打到 stderr 与日志文件。
 
@@ -152,54 +205,8 @@ def main(argv: Optional[list] = None) -> int:
         app_state.reap_predecessor(port)
 
         app = build_app()
-
-        async def on_startup(app):
-            # 走到这里端口已经在手里：现在写的记录只会属于本实例
-            app_state.write_instance_record()
-            _log(f"服务启动: pid={os.getpid()} port={port} version={_VERSION} "
-                 f"revision={instance.REVISION} instance={instance.INSTANCE_ID} mode={cfg.mode} "
-                 f"base_url={cfg.base_url} headless={cfg.headless} "
-                 f"config={cfg.config_file or '默认值'} log={log_path}")
-            if cfg.headless_auto:
-                _log(f"{displayless_reason()}：自动使用无头模式（需要有头请配置 Xvfb 并设 DISPLAY）")
-            if cfg.mode == ATTACH:
-                # attach 惰性连接：服务就绪即返回，首个带会话的请求才连用户浏览器。
-                # 不在启动时自动导航（attach 模式不在用户浏览器里凭空开标签页）
-                _log("attach 模式：等待首个请求时连接用户浏览器")
-            else:
-                # HTTP 先开始应答，浏览器在后台拉起（任务挂在 app 上，不被垃圾回收）
-                app["initial_launch"] = asyncio.create_task(app_state.STATE.initial_launch(cfg.base_url))
-
-            _log(f"服务已启动 → http://127.0.0.1:{port}")
-            _log(f"目标地址: {cfg.base_url} | 模式: "
-                 f"{'attach（附着日常浏览器）' if cfg.mode == ATTACH else ('无头' if cfg.headless else '有头（可见）')}")
-
-            async def _heartbeat():
-                while True:
-                    await asyncio.sleep(60)
-                    # 页级空闲回收兜底（零流量场景；节流与错误处理复用唯一入口）
-                    await executor.sweep_idle_tabs(None)
-                    # 空闲回收：所有会话超时无活动 → 关浏览器释放内存（HTTP 服务保留）
-                    try:
-                        await app_state.STATE.idle_recycle()
-                    except Exception as e:
-                        _log(f"空闲回收异常: {e}")
-                    if app_state.STATE.proxy and app_state.STATE.proxy.is_browser_open() \
-                            and app_state.STATE.proxy._page:
-                        try:
-                            await app_state.STATE.proxy._page.evaluate("1+1")
-                        except Exception:
-                            _log("⚠️ 心跳检测失败，页面可能已失效")
-            asyncio.create_task(_heartbeat())
-
-        async def on_cleanup(app):
-            # 信号关停（Ctrl+C / SIGTERM / taskkill）走这里；/shutdown 路径已自行收尾，
-            # 幂等 guard 让这里的二次调用立即返回。后台的首次拉起若还在进行，
-            # exit_cleanup 会等它结束（同一把登记锁）再关浏览器
-            await shutdown.exit_cleanup()
-
-        app.on_startup.append(on_startup)
-        app.on_cleanup.append(on_cleanup)
+        app.on_startup.append(partial(_on_startup, cfg=cfg, port=port, log_path=log_path))
+        app.on_cleanup.append(_on_cleanup)
 
         try:
             web.run_app(app, sock=sock, print=lambda *a: None)
