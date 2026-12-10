@@ -85,6 +85,7 @@ def test_list_processes_reports_unavailable_instead_of_empty(monkeypatch) -> Non
 
 
 @pytest.mark.real_reaper
+@pytest.mark.skipif(os.name == "nt", reason="Windows 的进程表走 CIM，不经 ps")
 def test_ps_falls_back_to_the_plain_columns_when_lstart_is_unsupported(monkeypatch) -> None:
     calls = []
 
@@ -93,7 +94,6 @@ def test_ps_falls_back_to_the_plain_columns_when_lstart_is_unsupported(monkeypat
         return None if "lstart" in columns else "  101   100 node driver\n"
     monkeypatch.setattr(pt, "_ps_once", _ps_once)
     monkeypatch.setattr(pt, "_linux_processes", lambda: None)
-    monkeypatch.setattr(pt, "_windows_processes", lambda: None)
     assert pt.list_processes() == [pt.Proc(101, 100, "node driver", "")]
     assert calls == [pt._PS_COLUMNS, pt._PS_COLUMNS_PLAIN]
 
@@ -242,7 +242,7 @@ def test_cmdline_port_is_read_from_the_server_command_line() -> None:
 
 @pytest.mark.real_reaper
 def test_reap_terminates_recorded_leftovers_with_escalation(monkeypatch) -> None:
-    """先 SIGTERM，仍在的再 SIGKILL；只报确认已消失的。"""
+    """POSIX 先 SIGTERM，仍在的再 SIGKILL；Windows 直接强杀。只报确认已消失的。"""
     tree = {"driver_pid": 101, "browser_pid": 102, "profile_dir": PROFILE}
     alive = {101, 102, 103}                  # 104 在列出来之前就已经自己退出了
     signals: list = []
@@ -257,8 +257,12 @@ def test_reap_terminates_recorded_leftovers_with_escalation(monkeypatch) -> None
     monkeypatch.setattr(pt, "is_alive", lambda pid: pid in alive)
     monkeypatch.setattr(pt, "wait_gone", lambda pid, timeout: pid not in alive)
     reaped = pt.reap_tree(tree)
-    assert [s[0] for s in signals if not s[1]] == [101, 102, 103]        # 第一轮 TERM（不含 104）
-    assert (101, True) in signals and (102, True) in signals              # 仍在的升级
+    if os.name == "nt":
+        # Windows 没有面向后台进程的优雅信号：第一轮就是强杀（taskkill /F），一轮收完
+        assert sorted(s[0] for s in signals) == [101, 102, 103] and all(s[1] for s in signals)
+    else:
+        assert [s[0] for s in signals if not s[1]] == [101, 102, 103]    # 第一轮 TERM（不含 104）
+        assert (101, True) in signals and (102, True) in signals          # 仍在的升级
     # 三个都确认消失：101 / 102 是强杀收走的，103 是 TERM 之后就自己退了——都算回收
     assert sorted(pid for pid, _ in reaped) == [101, 102, 103]
     assert 104 not in [s[0] for s in signals] and 104 not in [r[0] for r in reaped]   # 列表前已退出
