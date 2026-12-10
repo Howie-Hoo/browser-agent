@@ -348,6 +348,15 @@ def flag_int(value: str, name: str) -> int:
         raise ValueError(f"参数 {name} 应为整数，收到 {value!r}") from None
 
 
+def wants_help(argv: list) -> bool:
+    """命令行是否在问用法：`-h` / `--help` 出现任意位置（取值位也算，如 `--port -h`）。
+
+    三个入口（client / server / cleanup）同一约定，判断只在这里写一份：问用法就只给
+    用法——先于参数校验，不启动、不清理任何东西。整词相等才算，`--helpme` 不算。
+    """
+    return "-h" in argv or "--help" in argv
+
+
 # ── 服务端命令行参数 ──────────────────────────────────────
 
 # 开关（无值）→ (字段, 取值)

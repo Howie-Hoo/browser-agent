@@ -405,10 +405,8 @@ def test_cli_usage_error_exits_2_and_runs_nothing(monkeypatch, capsys, argv):
     assert "用法: browser-agent-cleanup" in capsys.readouterr().err
 
 
-def test_cli_help_prints_usage(monkeypatch):
-    monkeypatch.setattr(cleanup, "cleanup", lambda **kw: pytest.fail("--help 不该执行清理"))
-    for argv in (["--help"], ["-h"], ["--orphans-only", "--help"], ["--port", "7788", "-h"]):
-        assert cleanup.main(argv) == 0, argv
+# -h / --help 的「任意位置、只打印用法、不执行清理」是三个入口的同一约定，
+# 统一在 test_help_flag.py 里验
 
 
 # ── 优雅关停请求本身 / 受理后迟迟不退出的升级路径 ─────────────

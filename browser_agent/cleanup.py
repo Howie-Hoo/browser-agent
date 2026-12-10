@@ -29,9 +29,12 @@
 进程树 SIGTERM → SIGKILL。Windows 用 `taskkill /T` 树杀。
 幂等：无残留即空操作；清理结果恒退出 0（它只是兜底，不该成为新的失败源），
 只有命令行本身写错了才退出 2——且不执行任何清理（不认识的参数不许被悄悄忽略）。
+唯一的例外是问用法：命令行里带 -h / --help（任意位置，先于一切校验）时只打印本说明
+并退出 0，同样不执行任何清理。
 
 用法：browser-agent-cleanup [--port 端口] [--orphans-only]
      （pip 安装后）或 python -m browser_agent.cleanup
+     -h / --help   只打印本说明，不执行任何清理
 """
 from __future__ import annotations
 
@@ -42,7 +45,7 @@ import urllib.request
 from . import SERVICE_NAME as _SERVICE_NAME
 from . import proc_tree
 from . import records
-from .config import Config, ConfigError, flag_int, flag_value, resolve_config
+from .config import Config, ConfigError, flag_int, flag_value, resolve_config, wants_help
 from .proc_tree import is_alive
 from .utils import SERVICE_EXIT_STUCK_SEC, use_utf8_stdio
 
@@ -268,15 +271,15 @@ def main(argv: list | None = None) -> int:
     会话收尾 hook 把 `--orphans-only` 拼错时，悄悄忽略它会变成一次完整的清理，
     把用户正在用的服务关掉。"""
     args = sys.argv[1:] if argv is None else list(argv)
+    if wants_help(args):       # 与 client / server 同一约定：问用法就只给用法，先于一切校验
+        print(__doc__)
+        return 0
     port, orphans_only = None, False
     i = 0
     while i < len(args):
         arg = args[i]
         if arg == "--orphans-only":
             orphans_only = True
-        elif arg in ("-h", "--help"):
-            print(__doc__)
-            return 0
         elif arg == "--port" or arg.startswith("--port="):
             value, i = flag_value(arg, args, i)
             if value is None:

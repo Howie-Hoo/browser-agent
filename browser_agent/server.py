@@ -13,26 +13,39 @@
   records    实例记录（~/.browser-agent/run/<端口>.json）
   instance   实例身份（实例 id / 源码指纹）
 
-端点：
-  GET  /status          健康检查（含浏览器模式 / 站点经验列表 / 用户数据目录）
-  POST /session/start   启动/重配会话（context=isolated|user）
-  POST /session/reset   重置页面（保留浏览器）
-  POST /run             执行命令批次
-  POST /check           预设检验套件
-  GET  /sites           站点经验列表
-  GET  /site            读取站点经验（?domain= 或 ?url=）
-  POST /site            追加站点经验
-  GET  /attach/discover 列出可附着的本机浏览器
-  POST /attach/select   保存附着偏好
-  POST /shutdown        优雅关闭
+端点（请求 / 响应细节见 docs/command-reference.md；这份清单有守卫测试对着路由表核对）：
+  GET  /status            健康检查（浏览器模式 / 会话 / 站点经验 / 用户数据目录；/ 同）
+  GET  /stream            SSE 实时推送
+  POST /session/start     启动 / 重配会话（context=isolated|user）
+  POST /session/reset     重置页面（保留浏览器）
+  POST /session/refresh   清除当前会话 cookies + storage（保留浏览器）
+  POST /session/stop      关闭单个会话（managed 最后一个会话关闭时顺带关浏览器）
+  POST /run               执行命令批次
+  POST /check             预设检验套件
+  GET  /auth/profiles     列出 profile 元数据（纯文件读，不拉浏览器）
+  POST /auth/ensure       确保已登录：{profile, login_commands, into}
+  GET  /sites             站点经验列表
+  GET  /site              读取站点经验（?domain= 或 ?url=）
+  POST /site              追加站点经验
+  GET  /attach/discover   列出可附着的本机浏览器
+  POST /attach/select     保存 / 清除附着偏好
+  POST /macro/save        保存宏 {name, commands}
+  POST /macro/run         运行宏 {name}
+  GET  /macro/list        列出宏
+  POST /shutdown          优雅关闭（带 /status 里的 instance_id）
 
 启动：
-  python -m browser_agent.server [--port=7788] [--url=http://...] [--headless] [--slow-mo=N]
-                                 [--attach [--attach-dir=<浏览器数据目录> | --cdp-endpoint=<端点>]]
-  # pip 安装后等价：browser-agent-server [--port=7788] ...
+  browser-agent-server [--port=7788] [--url=http://...] [--headless] [--slow-mo=N]
+                       [--http-proxy=http://...] [--no-storage] [--no-stealth] [--no-sandbox]
+                       [--attach [--attach-dir=<浏览器数据目录> | --cdp-endpoint=<端点>]]
+                       [http://...]        # 裸地址等同 --url
+  # 源码直跑：python -m browser_agent.server …（参数相同）
+  # --no-storage 启动时不加载已保存的登录态；--no-stealth 关闭 stealth；
+  # --no-sandbox 关闭 Chromium 沙箱（以 root 运行时自动关闭）
 
+参数是严格的：不认识的参数退出码 2 并列出可用项。
 退出码：0 正常退出；2 配置有误 / 端口被占（原因打到 stderr 与日志文件）。
--h / --help：只打印本说明并退出 0，不启动任何东西。
+-h / --help：放在任意位置都只打印本说明并退出 0——先于配置校验，不启动任何东西。
 """
 from __future__ import annotations
 
@@ -59,7 +72,8 @@ from . import logs  # noqa: E402
 from . import records  # noqa: E402
 from . import routes  # noqa: E402
 from . import shutdown  # noqa: E402
-from .config import ATTACH, ConfigError, displayless_reason, parse_server_args, resolve_config  # noqa: E402
+from .config import (ATTACH, ConfigError, displayless_reason, parse_server_args,  # noqa: E402
+                     resolve_config, wants_help)
 from .http_guard import json_body_guard, request_guard  # noqa: E402
 from .logs import service as _log  # noqa: E402
 from .utils import bind_listener  # noqa: E402
@@ -112,7 +126,7 @@ def main(argv: Optional[list] = None) -> int:
     client 同源，见 config 模块）。
     """
     args = sys.argv[1:] if argv is None else list(argv)
-    if "-h" in args or "--help" in args:
+    if wants_help(args):
         print(__doc__)          # 与 client / cleanup 同一约定：问用法就只给用法，什么都不启动
         return 0
     try:

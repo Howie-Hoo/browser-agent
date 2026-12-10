@@ -18,9 +18,12 @@
   browser-agent-client attach <数据目录或CDP端点>   保存附着偏好并以 attach 模式启动服务
   browser-agent-client attach --forget     清除附着偏好
   browser-agent-client shutdown
+  browser-agent-client -h | --help      只打印本说明并退出 0（任意子命令、任意位置都算问用法）
 
 取值型参数两种写法都认：`--port 8000` 与 `--port=8000`。参数写错了（不认识的参数、
 整数位给了非整数）直接退出码 1 并指出是哪一个——悄悄忽略一个拼错的参数，比报错糟得多。
+唯一的例外是问用法：命令行里带 -h / --help（任意位置，先于一切校验），或什么参数都没给
+时，只打印本说明并退出 0——不解析参数、不构造客户端、不连接服务。
 
 退出码（agent 可据此分支，不必解析输出文本）：
   0  成功
@@ -36,7 +39,7 @@ from typing import Optional
 
 from .client import BrowserAgentClient, _err, _log, attach_pending
 from . import browser_attach
-from .config import ConfigError, flag_int, flag_value, resolve_config
+from .config import ConfigError, flag_int, flag_value, resolve_config, wants_help
 
 SUBCOMMANDS = ("status", "start", "run", "check", "reset", "stop-session", "sites",
                "find-url", "attach", "shutdown")
@@ -230,7 +233,7 @@ def _dispatch(sub: str, pos: list, opts: dict, client: BrowserAgentClient) -> in
 
 def main(argv: Optional[list] = None) -> int:
     args = sys.argv[1:] if argv is None else list(argv)
-    if not args or "-h" in args or "--help" in args:
+    if not args or wants_help(args):
         print(__doc__)          # 与 server / cleanup 同一约定：问用法就只给用法
         return 0
 
