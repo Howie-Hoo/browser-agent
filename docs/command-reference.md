@@ -71,8 +71,8 @@
 
 | 命令 | 参数 | 说明 |
 | --- | --- | --- |
-| `screenshot` | `path`, `full_page`, `selector`, `clip`, `image_type?="png"`, `quality?=80`, `scale?="css"\|"device"` | 全页/区域/元素截图；`image_type: "jpeg"` + `quality` 省 token（内容型页面比 PNG 小 3~5 倍）；`scale: "css"` 高分屏上出图更小 |
-| `clip_screenshot` | `selector`, `padding` | 元素截图（节省 Token） |
+| `screenshot` | `path`, `full_page`, `selector`, `clip`, `image_type?="png"`, `quality?=80`, `scale?="css"\|"device"` | 全页/区域/元素截图（传入的相对 `path` 按服务进程 cwd 写入，返回绝对路径）；`image_type: "jpeg"` + `quality` 省 token（内容型页面比 PNG 小 3~5 倍）；`scale: "css"` 高分屏上出图更小 |
+| `clip_screenshot` | `selector`, `path`, `padding` | 元素截图（节省 Token）；`path` 缺省落报告目录（与执行报告同目录，返回绝对路径，认 `BROWSER_AGENT_REPORT_DIR`） |
 
 ### 多标签页与会话
 

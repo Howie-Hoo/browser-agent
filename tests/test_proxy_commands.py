@@ -3,9 +3,11 @@ dispatch 接线。用假页面替身直调真实 BrowserProxy 方法，不起服
 运行：pytest tests/test_proxy_commands.py -q
 """
 import asyncio
+import base64
 import os
 import sys
 import time
+from pathlib import Path
 
 import pytest
 
@@ -467,3 +469,101 @@ def test_screenshot_infers_type_from_path(tmp_path):
     assert page.shots[-1]["type"] == "jpeg"
     asyncio.run(p.screenshot(path=str(tmp_path / "plain"), full_page=False))
     assert page.shots[-1]["type"] == "png"
+
+
+# ── clip_screenshot 缺省路径：报告目录，而非服务进程 cwd 下的相对 temp/ ──
+
+def _write_bytes(path: str, data: bytes) -> None:
+    with open(path, "wb") as f:
+        f.write(data)
+
+
+class FakeClipLocator:
+    def __init__(self, page: "FakeClipPage") -> None:
+        self._page = page
+
+    async def count(self) -> int:
+        return self._page.match_count
+
+    @property
+    def first(self) -> "FakeClipLocator":
+        return self
+
+    async def screenshot(self, path: str = None, **kwargs) -> None:  # type: ignore[assignment]
+        _write_bytes(path, b"clip-bytes")
+        self._page.clip_paths.append(path)
+
+
+class FakeClipPage(FakePage):
+    def __init__(self, match_count: int = 1) -> None:
+        super().__init__()
+        self.match_count = match_count
+        self.clip_paths: list = []
+
+    def locator(self, selector: str) -> FakeClipLocator:
+        return FakeClipLocator(self)
+
+
+def _clip(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, **kwargs) -> tuple:
+    """在 tmp_path 下跑一次 clip_screenshot，返回 (结果, page)。"""
+    monkeypatch.chdir(tmp_path)
+    p = BrowserProxy()
+    page = FakeClipPage()
+    p._pages = {"default": page}
+    return asyncio.run(p.clip_screenshot("#signup", **kwargs)), page
+
+
+def test_clip_screenshot_defaults_to_report_dir(tmp_path: Path,
+                                               monkeypatch: pytest.MonkeyPatch) -> None:
+    """不传 path：落报告目录（认 BROWSER_AGENT_REPORT_DIR，返回绝对路径）——
+    旧版写相对路径 temp/，落点随服务进程启动目录漂移，也不认环境变量覆盖。"""
+    monkeypatch.setenv("BROWSER_AGENT_REPORT_DIR", "rel-reports")
+    res, page = _clip(tmp_path, monkeypatch)
+    assert res["ok"] is True and res["path"] == page.clip_paths[0]
+    assert res["path"] == os.path.join(os.getcwd(), "rel-reports", os.path.basename(res["path"]))
+    assert os.path.isfile(res["path"])
+    assert os.path.basename(res["path"]).startswith("clip_")
+    assert base64.b64decode(res["screenshot_base64"]) == b"clip-bytes"
+    assert not (tmp_path / "temp").exists()  # 不再在 cwd 下凭空造 temp/
+
+
+def test_clip_screenshot_explicit_path_wins(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("BROWSER_AGENT_REPORT_DIR", "rel-reports")
+    target = str(tmp_path / "explicit.png")
+    res, page = _clip(tmp_path, monkeypatch, path=target)
+    assert res["ok"] is True and page.clip_paths == [target]
+    assert not (tmp_path / "rel-reports").exists()  # 显式路径时不碰报告目录
+
+
+def test_clip_screenshot_explicit_relative_path_returns_absolute(tmp_path: Path,
+                                                                monkeypatch: pytest.MonkeyPatch) -> None:
+    """调用方给相对路径：仍按服务进程 cwd 写入，但返回绝对路径——落盘产物路径
+    一律绝对路径，另一个目录里的 agent 不能按自己的 cwd 去找。"""
+    monkeypatch.setenv("BROWSER_AGENT_REPORT_DIR", "rel-reports")
+    res, page = _clip(tmp_path, monkeypatch, path="shots/btn.png")
+    expected = os.path.join(os.getcwd(), "shots", "btn.png")
+    assert os.path.isabs(expected)
+    assert res["path"] == expected == page.clip_paths[0] and os.path.isfile(expected)
+
+
+def test_screenshot_relative_path_returns_absolute(tmp_path: Path,
+                                                  monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.chdir(tmp_path)
+    p = BrowserProxy()
+    page = FakeShotPage()
+    p._pages = {"default": page}
+    res = asyncio.run(p.screenshot(path="out/shot.png", full_page=False))
+    expected = os.path.join(os.getcwd(), "out", "shot.png")
+    assert os.path.isabs(expected)
+    assert res == {"path": expected} and page.shots[-1]["path"] == expected
+
+
+def test_clip_screenshot_missing_element_reports_hint(tmp_path: Path,
+                                                     monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.chdir(tmp_path)
+    p = BrowserProxy()
+    page = FakeClipPage(match_count=0)
+    p._pages = {"default": page}
+    res = asyncio.run(p.clip_screenshot("#nope"))
+    assert res["ok"] is False and "不存在" in res["error"] and "ai_hint" in res
+    assert page.clip_paths == []

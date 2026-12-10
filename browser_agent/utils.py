@@ -8,12 +8,23 @@ from __future__ import annotations
 
 import json
 import os
+import re
+import subprocess
 import sys
 
 from . import logs
 
-if hasattr(sys.stdout, "reconfigure"):
-    sys.stdout.reconfigure(encoding="utf-8")
+
+def use_utf8_stdio() -> None:
+    """把 stdout / stderr 统一成 UTF-8（各入口模块 import 期调用；无 import 副作用）。
+
+    只改 stdout 是不够的：Windows 上 stderr 默认用系统代码页（cp936 / cp1252）
+    并把无法编码的字符转义成 \\uXXXX——同一条报错在两个流里是两种编码，agent
+    捕获输出时拿到的是乱码或替换字符（按 UTF-8 严格解码的读端甚至整段丢失）。
+    """
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8")
 
 
 def log(msg: str):
@@ -31,35 +42,108 @@ def emit(data: dict):
 # client（start_service）与 server（ensure_proxy）两侧都调用，防绕过。
 
 DEFAULT_MIN_FREE_MB = 768
+_MB = 1024 * 1024
+_CGROUP_ROOT = "/sys/fs/cgroup"
+
+_MEMINFO_AVAILABLE_RE = re.compile(r"^MemAvailable:\s+(\d+)", re.MULTILINE)
+_VM_STAT_PAGE_SIZE_RE = re.compile(r"page size of (\d+) bytes")
+_VM_STAT_PAGES_RE = re.compile(r"^Pages (free|inactive):\s+(\d+)\.", re.MULTILINE)
+
+
+def _proc_meminfo_available_mb() -> float | None:
+    """Linux：/proc/meminfo 的 MemAvailable（MB）。"""
+    with open("/proc/meminfo", encoding="ascii") as f:
+        return _parse_meminfo_available_mb(f.read())
+
+
+def _parse_meminfo_available_mb(text: str) -> float | None:
+    """/proc/meminfo 文本 → MemAvailable（MB）；无该行（极老内核）返回 None。"""
+    m = _MEMINFO_AVAILABLE_RE.search(text)
+    return int(m.group(1)) / 1024 if m else None
+
+
+def _macos_mem_available_mb() -> float | None:
+    """macOS：解析系统自带的 vm_stat（无 procfs；psutil 不是依赖，不能指望它）。"""
+    out = subprocess.run(["/usr/bin/vm_stat"], capture_output=True, timeout=5, check=False)
+    return _parse_vm_stat_mb(out.stdout.decode("ascii", "replace"))
+
+
+def _parse_vm_stat_mb(text: str) -> float | None:
+    """vm_stat 输出 → 可用内存（MB）=（Pages free + Pages inactive）× 页大小。
+
+    口径与 psutil 在 macOS 上取的值一致。macOS 把可回收的页挂在 inactive
+    队列，free 恒很小（几十 MB 属常态）——只看 free 会把正常机器误判成
+    内存不足。关键字段缺失返回 None（预检跳过，可用性优先）。
+    """
+    page_size = _VM_STAT_PAGE_SIZE_RE.search(text)
+    pages = {name: int(count) for name, count in _VM_STAT_PAGES_RE.findall(text)}
+    if not page_size or "free" not in pages or "inactive" not in pages:
+        return None
+    return (pages["free"] + pages["inactive"]) * int(page_size.group(1)) / _MB
+
+
+def _windows_mem_available_mb() -> float | None:
+    """Windows：GlobalMemoryStatusEx 的 ullAvailPhys（MB）。"""
+    import ctypes
+
+    class _MemoryStatusEx(ctypes.Structure):
+        # Win32 MEMORYSTATUSEX：2×DWORD + 7×DWORDLONG（32/64 位下都是 64 字节）
+        _fields_ = [
+            ("dwLength", ctypes.c_ulong), ("dwMemoryLoad", ctypes.c_ulong),
+            ("ullTotalPhys", ctypes.c_ulonglong), ("ullAvailPhys", ctypes.c_ulonglong),
+            ("ullTotalPageFile", ctypes.c_ulonglong), ("ullAvailPageFile", ctypes.c_ulonglong),
+            ("ullTotalVirtual", ctypes.c_ulonglong), ("ullAvailVirtual", ctypes.c_ulonglong),
+            ("ullAvailExtendedVirtual", ctypes.c_ulonglong),
+        ]
+
+    stat = _MemoryStatusEx()
+    stat.dwLength = ctypes.sizeof(_MemoryStatusEx)
+    if not ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.pointer(stat)):
+        return None
+    return stat.ullAvailPhys / _MB
+
+
+# 平台 → 原生可用内存读取器（不在表内的平台走 /proc/meminfo：Linux 与
+# 提供 procfs 的类 Unix 环境都适用）
+_NATIVE_MEM_READERS = {
+    "darwin": _macos_mem_available_mb,
+    "win32": _windows_mem_available_mb,
+}
 
 
 def _host_mem_available_mb() -> float | None:
-    """宿主可用内存（MB）；Linux 走 /proc/meminfo，其余平台尝试 psutil，都不可得返回 None。"""
+    """宿主可用内存（MB）；读不到返回 None（预检跳过）。
+
+    数据源按平台取系统一手信息，不依赖第三方包：Linux /proc/meminfo 的
+    MemAvailable、macOS vm_stat、Windows GlobalMemoryStatusEx。原生读不到
+    （其他平台 / 极老内核）才退回可选的 psutil——psutil 不是依赖，预检能否
+    生效不能押在它身上（只靠它时 macOS / Windows 的预检等于不存在）。
+    """
+    reader = _NATIVE_MEM_READERS.get(sys.platform, _proc_meminfo_available_mb)
     try:
-        with open("/proc/meminfo", encoding="ascii") as f:
-            for line in f:
-                if line.startswith("MemAvailable:"):
-                    return int(line.split()[1]) / 1024
-    except OSError:
-        pass
+        available = reader()
+    except Exception:
+        available = None  # 原生读取器抛错（沙箱禁了 vm_stat 等）与读不到同样处理
+    if available is not None:
+        return available
     try:
         import psutil  # type: ignore
 
-        return psutil.virtual_memory().available / (1024 * 1024)
+        return psutil.virtual_memory().available / _MB
     except Exception:
         return None
 
 
-def _cgroup_mem_available_mb() -> float | None:
+def _cgroup_mem_available_mb(root: str = _CGROUP_ROOT) -> float | None:
     """cgroup v2 限额内余量（MB）；不在容器或读不到返回 None。宿主与容器取较小者才是真实余量。"""
     try:
-        with open("/sys/fs/cgroup/memory.max", encoding="ascii") as f:
+        with open(os.path.join(root, "memory.max"), encoding="ascii") as f:
             limit = f.read().strip()
         if limit == "max":
             return None
-        with open("/sys/fs/cgroup/memory.current", encoding="ascii") as f:
+        with open(os.path.join(root, "memory.current"), encoding="ascii") as f:
             used = int(f.read().strip())
-        return (int(limit) - used) / (1024 * 1024)
+        return (int(limit) - used) / _MB
     except (OSError, ValueError):
         return None
 
@@ -95,9 +179,6 @@ def check_system_resources() -> tuple[bool, str]:
     return True, f"资源预检通过（可用内存 {available:.0f}MB）"
 
 
-# ── 报告产物目录 ──────────────────────────────────────────
-# BROWSER_AGENT_REPORT_DIR 覆盖；默认落在仓库根 temp/（包随 pip 装进
-# site-packages 时退回当前工作目录，不向 site-packages 写文件）
 def safe_join(root: str, name: str, ext: str, kind: str) -> str:
     """把 name.ext 安全拼进 root：正则已在上游校验，这里做纵深防御——
     归一化后必须仍落在 root 内（防路径穿越），否则抛 ValueError。
@@ -162,15 +243,24 @@ def is_pid_alive(pid: int) -> bool:
         return False
 
 
+# ── 报告产物目录 ──────────────────────────────────────────
+# 所有落盘产物（执行报告 / 截图 / 元素截图）的唯一出口：路径一律返回绝对路径
+# ——客户端、agent 与服务进程可能各在不同目录，相对路径对它们没有意义。
 def report_dir() -> str:
+    """报告/截图产物目录（绝对路径）。
+
+    BROWSER_AGENT_REPORT_DIR 覆盖（相对路径按服务进程 cwd 解析）。默认：
+    仓库内直跑落仓库根 temp/；包随 pip 装进 site-packages 时落当前工作目录
+    temp/（不向 site-packages 写文件）。
+    """
     override = os.getenv("BROWSER_AGENT_REPORT_DIR")
     if override:
-        os.makedirs(override, exist_ok=True)
-        return override
-    pkg_dir = os.path.dirname(os.path.abspath(__file__))
-    if "site-packages" in pkg_dir:
-        d = os.path.join(os.getcwd(), "temp")
+        d = os.path.abspath(override)
     else:
-        d = os.path.join(os.path.dirname(pkg_dir), "temp")
+        pkg_dir = os.path.dirname(os.path.abspath(__file__))
+        if "site-packages" in pkg_dir:
+            d = os.path.join(os.getcwd(), "temp")
+        else:
+            d = os.path.join(os.path.dirname(pkg_dir), "temp")
     os.makedirs(d, exist_ok=True)
     return d

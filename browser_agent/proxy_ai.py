@@ -1260,6 +1260,8 @@ class BrowserProxyAI:
         """
         只截取指定元素区域的截图（非全页），大幅减少 Token 消耗（通常 5~15% 全页大小）。
         适用：只需看某个错误消息框、图表、Modal 的具体内容时。
+        path 缺省时落报告目录（report_dir：与执行报告同一出口，认
+        BROWSER_AGENT_REPORT_DIR，返回绝对路径）。
         兜底：
           - 元素不存在 → 返回错误 + 建议用 get_page_summary 定位
           - 截图失败 → 降级到全页截图并告知 AI
@@ -1273,7 +1275,13 @@ class BrowserProxyAI:
                     "ai_hint": "选择器无效或元素未加载。建议：wait_for_stable 后重试，或用 get_page_summary 确认元素是否存在"
                 }
             if not path:
-                path = os.path.join("temp", f"clip_{int(time.time()*1000)}.png")
+                # 旧版写相对路径 temp/——落点取决于服务进程的启动目录，既不认
+                # BROWSER_AGENT_REPORT_DIR，跨目录使用时元素截图还会散落在无关目录
+                path = os.path.join(report_dir(), f"clip_{int(time.time()*1000)}.png")
+            else:
+                # 调用方给的相对路径按服务进程 cwd 写入；返回绝对路径，别让另一个
+                # 目录里的 agent 按自己的 cwd 去找
+                path = os.path.abspath(path)
             os.makedirs(os.path.dirname(os.path.abspath(path)) or ".", exist_ok=True)
             await loc.first.screenshot(path=path)
             with open(path, "rb") as f:

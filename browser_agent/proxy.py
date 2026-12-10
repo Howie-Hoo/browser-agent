@@ -485,6 +485,9 @@ class BrowserProxy(BrowserProxyAI, BrowserProxyTabs, BrowserProxyAuth,
         """
         if image_type not in (None, "png", "jpeg"):
             return {"ok": False, "error": "image_type 仅支持 png | jpeg"}
+        if path:
+            # 相对路径按服务进程 cwd 写入；返回绝对路径（落盘产物路径一律绝对路径）
+            path = os.path.abspath(path)
         if image_type is None:
             ext = os.path.splitext(path or "")[1].lower()
             image_type = "jpeg" if ext in (".jpg", ".jpeg") else "png"
