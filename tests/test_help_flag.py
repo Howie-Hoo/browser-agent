@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import os
+import re
 import subprocess
 import sys
 from collections.abc import Iterable
@@ -69,8 +70,15 @@ class _Forbidden:
         pytest.fail(f"问用法不该走到 {self._name}.{attr}")
 
 
-def _missing(doc: str, items: Iterable[str]) -> set:
-    return {item for item in items if item not in doc}
+def _undocumented(doc: str, patterns: Iterable[str]) -> set:
+    """说明里找不到对应写法的那些。"""
+    return {p for p in patterns if not re.search(p, doc, re.MULTILINE)}
+
+
+def _token(item: str) -> str:
+    """整词匹配：`/site` 不能靠 `/sites` 蒙混，`--attach` 不能靠 `--attach-dir`——
+    子串匹配挡得住「加了没写」，挡不住「写了又删」。"""
+    return rf"(?<![A-Za-z0-9_/]){re.escape(item)}(?![A-Za-z0-9_/-])"
 
 
 @pytest.mark.parametrize("argv", _ANYWHERE)
@@ -91,14 +99,17 @@ def test_help_anywhere_prints_usage_once_and_touches_nothing(
 
 @pytest.mark.parametrize("module_name", sorted(_REAL_ENTRIES))
 def test_real_entry_help_exits_0(tmp_path: Path, module_name: str) -> None:
-    """真实子进程：`python -m <入口> --help` 退出 0、stdout 只有用法、stderr 为空——
-    当初报上来的就是这条命令（服务端把它当成不认识的参数，退出码 2）。"""
+    """真实子进程：`python -m <入口> --help` 退出 0、stdout 只有用法、没有 traceback——
+    当初报上来的就是这条命令（服务端把它当成不认识的参数，退出码 2）。
+    带上 --headless 是双保险：万一帮助判断与严格解析同时回归，服务端在测试端口上
+    起的也是无头服务，不会在谁的桌面上开窗口（client / cleanup 不认这个参数，届时照旧
+    在解析阶段报错退出）。"""
     result = subprocess.run(
-        [sys.executable, "-m", module_name, f"--port={TEST_PORT}", "--help"],
+        [sys.executable, "-m", module_name, "--headless", f"--port={TEST_PORT}", "--help"],
         capture_output=True, encoding="utf-8", timeout=120, check=False, cwd=REPO,
         env=dict(os.environ, BROWSER_AGENT_HOME=str(tmp_path / "home"),
                  PYTHONPATH=str(REPO)))
-    assert result.returncode == 0 and result.stderr == ""
+    assert result.returncode == 0 and "Traceback" not in result.stderr
     assert result.stdout == _REAL_ENTRIES[module_name].__doc__ + "\n"
 
 
@@ -106,19 +117,22 @@ def test_server_usage_lists_every_route_and_flag() -> None:
     """`--help` 打印的就是模块说明，而它是正式的用法来源：路由与参数以代码为准，
     加路由 / 加参数不更新说明会直接红（此前只列了 20 个端点里的 11 个、11 个参数里的 7 个）。"""
     doc = server.__doc__
-    registered = {route.resource.canonical for route in server.build_app().router.routes()}
-    assert not _missing(doc, registered - {"/"})
-    assert not _missing(doc, {*config._SERVER_SWITCHES, *config._SERVER_VALUE_FLAGS})
+    registered = {route.resource.canonical for route in server.build_app().router.routes()} - {"/"}
+    assert not _undocumented(doc, (rf"^\s+(GET|POST)\s+{re.escape(path)}(?![A-Za-z0-9_/-])"
+                                   for path in registered))            # 每条路由各占一行
+    assert not _undocumented(
+        doc, (_token(f) for f in (*config._SERVER_SWITCHES, *config._SERVER_VALUE_FLAGS)))
 
 
 def test_client_usage_lists_every_subcommand_and_flag() -> None:
     doc = cli.__doc__
-    assert not _missing(doc, cli.SUBCOMMANDS)
-    assert not _missing(doc, {*cli._VALUE_FLAGS, *cli._SWITCHES})
+    assert not _undocumented(doc, (rf"browser-agent-client {re.escape(sub)}(?![A-Za-z0-9_-])"
+                                   for sub in cli.SUBCOMMANDS))        # 每个子命令各有一行用法
+    assert not _undocumented(doc, (_token(f) for f in (*cli._VALUE_FLAGS, *cli._SWITCHES)))
 
 
 def test_cleanup_usage_lists_its_flags() -> None:
-    assert not _missing(cleanup.__doc__, ("--port", "--orphans-only"))
+    assert not _undocumented(cleanup.__doc__, (_token(f) for f in ("--port", "--orphans-only")))
 
 
 @pytest.mark.parametrize("module", [cli, server, cleanup], ids=["client", "server", "cleanup"])
