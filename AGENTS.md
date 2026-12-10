@@ -24,13 +24,15 @@
   配置文件查找 `resolve_config_file` / 无显示环境自动无头 `auto_headless_reason`）
   → `browser_agent/server.py`
   （`build_app()` 独立构建，供测试挂载）
-- HTTP 来源校验（回环 Host 白名单 / 拒绝浏览器 Origin / body 必须 JSON——
-  判定为纯函数）→ `browser_agent/http_guard.py`
+- HTTP 来源校验（回环 Host 白名单 / 拒绝浏览器 Origin / body 必须 JSON）与请求体
+  形状校验（顶层必须是 JSON 对象，否则 400）——判定都是纯函数 →
+  `browser_agent/http_guard.py`
 - 全生命周期日志（滚动文件，单写者=服务进程）→ `browser_agent/logs.py`
 - 通用底座（系统资源预检：三平台原生取可用内存 / 报告产物目录 `report_dir` /
   路径穿越谓词 / 进程存活探测）→ `browser_agent/utils.py`
 - 客户端 CLI 与 Python API（`started_by_me`：谁拉起谁清理的事实源，真正
-  Popen 出服务进程才置位）→ `browser_agent/client.py`
+  Popen 出服务进程才置位；实例级配置只在显式给出时才下发给服务端）→
+  `browser_agent/client.py`
 - 进程清理（幂等精确进程树：三重身份核对 + 优雅关停优先 + 孤儿回收时机 +
   `--orphans-only` 兜底模式，跨平台，绝不按进程名全局查杀）→
   `browser_agent/cleanup.py`
@@ -38,7 +40,7 @@
 ## 回归验证
 
 ```bash
-pytest tests/ -q                            # 281 单测：会话模型/锁语义/dispatch 命名空间/守卫/维护态/页级空闲回收
+pytest tests/ -q                            # 305 单测：会话模型/锁语义/dispatch 命名空间/守卫/维护态/页级空闲回收
                                            #       （含在途会话锁守卫/撕裂快照容错/越界 profile 拒绝）/用户数据迁移/站点经验（含自由文本匹配）/
                                            #       本地资源检索/attach 解析+pin+四分类+受控探测/click_xy/scroll direction/端口防护/
                                            #       HTTP 来源校验+关停实例门（真实中间件链+全路由攻防矩阵）/精确清理决策/全生命周期日志/
@@ -47,7 +49,8 @@ pytest tests/ -q                            # 281 单测：会话模型/锁语�
                                            #       CLI 错误原因可见性与标准流编码（真实子进程）/clip 缺省路径/
                                            #       清理的命令行核对与孤儿回收（两平台判定 + 各平台真机终止）/
                                            #       孤儿回收时机与 --orphans-only（绝不关停活服务）
-                                           #       （另有 66 个 E2E 用例默认跳过）
+                                           #       HTTP 请求体形状校验（纯判定 + 全路由矩阵）/ client 只下发显式给出的实例级配置
+                                           #       （另有 67 个 E2E 用例默认跳过）
 RUN_E2E=1 pytest tests/test_e2e_managed.py -v        # E2E 标的：managed 全命令面 + 并行证明（真并行/同会话保序/跨会话隔离）
                                                    #        + clip_screenshot 缺省落报告目录
 RUN_E2E=1 pytest tests/test_e2e_absorbed.py -v       # E2E：click_xy 真命中/scroll 方向/实例身份/maintenance 排水/页级回收
@@ -55,6 +58,7 @@ RUN_E2E=1 pytest tests/test_e2e_attach.py -v         # E2E：attach 真机（CDP
                                                    #        CLI attach 成功全链路 + 挂死端点连接超时）
 RUN_E2E=1 pytest tests/test_e2e_absorbed_attach.py -v  # E2E：调试端口防护真拦截 + 运行中 pin 拒切 + probe 真机
 RUN_E2E=1 pytest tests/test_e2e_lifecycle.py -v      # E2E 生命周期闭环：CLI 全链路（默认有头启动 + 关停日志链）/
+                                                   #   不传 --url 时配置里的 base_url 生效、显式 --url 优先/
                                                    #   attach 就绪与退出码 2/
                                                    #   精确清理真机（优雅+挂死强杀+硬杀后孤儿回收）/
                                                    #   经验前置闭环/go_back/JPEG/多文件上传/list_frames/隔离求值/日志链完整性
@@ -175,6 +179,16 @@ scripts/release.sh          # 预检 → 版本一致性 → 单测 → tag → 
   由它真正执行（防任意网页 CSRF 驱动本机服务 / DNS rebinding 读响应）；判定是
   纯函数 `guard_rejection`，拒绝必须落日志。协议级拒绝用真实状态码（403/415/409），
   **业务端点恒返 200** 的契约不变（`_json` 的 status 参数只供协议级拒绝）。
+- **请求体形状校验**（`json_body_guard`，最内层中间件，排在来源校验与维护态之后）：
+  带 body 的 JSON 请求顶层必须是对象——解析失败或顶层是数组 / 字符串 / 数字 / null
+  一律 400（`body_shape_rejection` 纯函数，报文不回显请求体）。处理函数按对象取
+  字段，这类请求体以前会砸穿处理函数变 500。处理函数取请求体一律
+  `await request.read()`：最内层中间件已把流读到末尾，`can_read_body` 此时恒为
+  False，不能拿它判断「有没有请求体」。
+- **client 只下发显式给出的实例级配置**：`--url` / `--slow-mo` 没给就不传
+  （CLI 的 `--headless` 保持「无头即无延迟」，显式传 0），`/session/start` 的请求体
+  同理只带显式给出的键。client 的默认值不是用户的意图，默认下发会把服务端配置
+  文件整个盖掉。`--port` 例外：client 必须靠它通信，总是下发。
 - **关停实例门**：`/shutdown` 必须携带当前 `instance_id`（GET /status 取得），
   失配 409 回显当前 id——防维护竞态误杀已被替换的新实例；排水语义不变。
 - **进程清理只精确不全局**：cleanup.py 三重身份核对（pid 文件 → HTTP 身份 →

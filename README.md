@@ -151,7 +151,8 @@ pip install git+https://github.com/Howie-Hoo/browser-agent && playwright install
 
 ## 配置
 
-从 `config.example.yaml` 复制一份改名 `browser_agent.yaml`，放到 `~/.browser-agent/`（安装后的全局位置：在任何目录启动服务都读得到；源码直跑也可放仓库根），或用 `BROWSER_AGENT_CONFIG` 指定路径。命令行参数优先级最高。
+从 `config.example.yaml` 复制一份改名 `browser_agent.yaml`，放到 `~/.browser-agent/`（安装后的全局位置：在任何目录启动服务都读得到；源码直跑也可放仓库根），或用 `BROWSER_AGENT_CONFIG` 指定路径。命令行参数优先级最高；经 client 启动时，没显式
+传的 `--url` / `--slow-mo` 以配置文件为准。
 
 | 环境变量 | 默认 | 说明 |
 | --- | --- | --- |

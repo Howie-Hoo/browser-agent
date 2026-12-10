@@ -280,6 +280,11 @@ python -m browser_agent.client start --port=7788
 源码直跑时放仓库根也可以；或用环境变量 `BROWSER_AGENT_CONFIG` 指定任意路径。
 查找顺序：环境变量 → 仓库根 → 用户数据目录；命令行参数优先级最高。
 
+**经 client 启动时哪些配置生效**：client 只把你显式给出的参数下发给服务——不传
+`--url` / `--slow-mo` 时，配置里的 `browser.base_url` / `browser.slow_mo` 生效；传了
+则命令行优先。端口例外：client 必须知道端口才能通信，`--port` 总是由 client 决定
+（要改端口就给 client 传 `--port`）。
+
 ```yaml
 browser:
   mode: managed          # managed | attach
@@ -353,12 +358,14 @@ curl -s -X POST http://127.0.0.1:7788/run \
 ```
 
 - 带 body 的请求必须 `Content-Type: application/json`（否则 415）；
+- 请求体顶层必须是 JSON 对象：数组、字符串、`null` 或非法 JSON 一律 400，不会执行
+  任何命令（`{"commands": [...]}` 才对，直接发 `[{...}]` 不行）；
 - 带浏览器 `Origin` 头的请求一律 403——浏览器页面不是本服务的客户端（防任意网页
   跨站驱动本机服务，attach 模式下那等于交出用户登录态）；
 - `Host` 必须是本机回环主机名（防 DNS rebinding 读走响应）；
 - `/shutdown` 是实例门控的维护端点：先 `GET /status` 取 `instance_id`，随
   `POST /shutdown {"instance_id": "..."}` 提交；不匹配返回 409（防止误停已被替换的
-  新实例）。业务端点恒返 200（成败看 `ok`），协议级拒绝（403/415/409）除外。
+  新实例）。业务端点恒返 200（成败看 `ok`），协议级拒绝（400/403/415/409）除外。
 
 **CLI 退出码**（agent 脚本可分支，不必解析输出文本；stdout / stderr 均为 UTF-8，失败原因
 见 stderr）：`0` 成功；`1` 硬失败（原因已打到输出里）；`2` 需要用户动作——服务已在但浏览器未连上（attach 等授权弹窗、目标浏览器未开/未开

@@ -174,8 +174,9 @@ CLI 等价：`browser-agent-client find-url [关键词…] [--only …] [--brows
 
 **调用约束（来源校验）**：带 body 的请求必须 `Content-Type: application/json`（否则
 415）；带浏览器 `Origin` 头一律 403（浏览器页面不是本服务的客户端——防任意网页
-跨站驱动本机服务）；`Host` 必须为回环主机名（防 DNS rebinding）。业务端点恒返 200
-（成败看 `ok` 字段），协议级拒绝（403/415/409）用真实状态码。curl 示例：
+跨站驱动本机服务）；`Host` 必须为回环主机名（防 DNS rebinding）；请求体顶层必须是
+JSON 对象（数组 / 字符串 / `null` / 非法 JSON → 400）。业务端点恒返 200
+（成败看 `ok` 字段），协议级拒绝（400/403/415/409）用真实状态码。curl 示例：
 
 ```bash
 curl -s http://127.0.0.1:7788/status

@@ -152,7 +152,8 @@ However you installed, `browser-agent-client status` confirms the service is in 
 
 ## Configuration
 
-Copy `config.example.yaml` to `browser_agent.yaml` in `~/.browser-agent/` (the global location once installed: read no matter which directory the service starts from; the repo root also works when running from source), or point `BROWSER_AGENT_CONFIG` at any path. CLI flags take precedence.
+Copy `config.example.yaml` to `browser_agent.yaml` in `~/.browser-agent/` (the global location once installed: read no matter which directory the service starts from; the repo root also works when running from source), or point `BROWSER_AGENT_CONFIG` at any path. CLI flags take precedence; when the service is
+started through the client, `base_url` / `slow_mo` come from the config file unless passed explicitly.
 
 | Env var | Default | Meaning |
 | --- | --- | --- |
