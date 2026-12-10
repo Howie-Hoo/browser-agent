@@ -445,15 +445,16 @@ def test_close_user_session_closes_own_pages_only():
 # ── 关停维护态（排水拒绝新批）──────────────────────────────
 
 class _FakeReq:
+    """aiohttp 请求替身：与真实请求同一接口——read() 返回请求体字节（无请求体 → b""）。"""
+
     path = "/run"
     method = "POST"
 
     def __init__(self, body=None):
-        self._body = body
-        self.can_read_body = body is not None
+        self._raw = b"" if body is None else json.dumps(body).encode("utf-8")
 
-    async def json(self):
-        return self._body or {}
+    async def read(self):
+        return self._raw
 
 
 def test_shutdown_requires_matching_instance_id(monkeypatch):

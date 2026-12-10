@@ -52,7 +52,7 @@ from . import site_patterns
 from . import user_data
 from . import logs
 from .utils import SERVER_DRAIN_SEC
-from .http_guard import request_guard
+from .http_guard import json_body_guard, request_guard
 from . import __version__ as _VERSION
 from . import SERVICE_NAME as _SERVICE_NAME
 
@@ -1534,10 +1534,13 @@ def _json(data: dict, status: int = 200) -> web.Response:
 
 
 async def _read_body(request: web.Request) -> dict:
-    if not request.can_read_body:
+    # 直接 read()（aiohttp 缓存请求体）：不能先看 can_read_body——最内层的请求体
+    # 校验中间件已经把流读到末尾，那个属性此时恒为 False，会误判成「没有请求体」
+    raw = await request.read()
+    if not raw.strip():
         return {}
     try:
-        return await request.json()
+        return json.loads(raw)
     except Exception as e:
         _log(f"解析请求体 JSON 失败（{request.path}）: {e}")
         return {}
@@ -1680,9 +1683,11 @@ def _remove_pid():
 def build_app() -> web.Application:
     """构建 HTTP 应用（路由 + 中间件）。独立于 main()，供测试直接挂载。
 
-    中间件顺序：来源校验（最外层，垃圾请求最先拒）→ 维护态。
+    中间件顺序：来源校验（最外层，垃圾请求最先拒）→ 维护态 → 请求体形状校验
+    （最内层：只对放行到处理函数的请求读请求体）。
     """
-    app = web.Application(middlewares=[request_guard, _maintenance_middleware])
+    app = web.Application(
+        middlewares=[request_guard, _maintenance_middleware, json_body_guard])
     app.router.add_get("/status", handle_status)
     app.router.add_get("/", handle_status)
     app.router.add_get("/stream", handle_stream)

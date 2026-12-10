@@ -18,7 +18,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 from aiohttp.test_utils import TestClient, TestServer  # noqa: E402
 
 from browser_agent import server as browser_server  # noqa: E402
-from browser_agent.http_guard import guard_rejection  # noqa: E402
+from browser_agent.http_guard import body_shape_rejection, guard_rejection  # noqa: E402
 
 # ── 纯判定函数 ───────────────────────────────────────────
 
@@ -45,6 +45,36 @@ def test_pure_function_requires_json_content_type_for_body():
     assert guard_rejection("127.0.0.1", "", "application/json; charset=utf-8", True) is None
     # 无 body 的 GET 不受 content-type 约束
     assert guard_rejection("127.0.0.1", "", "", False) is None
+
+
+# ── 请求体形状：带 body 的 JSON 请求顶层必须是对象 ──────────
+
+@pytest.mark.parametrize("raw", [b"", b"   ", b'{"a": 1}', b'{}', b'\xef\xbb\xbf{"a": 1}'])
+def test_body_shape_allows_empty_and_object_bodies(raw: bytes) -> None:
+    """空 / 纯空白视作没有请求体；JSON 对象（含带 BOM 的）放行。"""
+    assert body_shape_rejection(raw) is None
+
+
+@pytest.mark.parametrize("raw,kind", [
+    (b"[]", "数组"), (b'[{"a": 1}, {"b": 2}]', "数组"), (b'"text"', "str"), (b"42", "int"),
+    (b"3.14", "float"), (b"true", "bool"), (b"null", "null"),
+])
+def test_body_shape_rejects_non_object_json(raw: bytes, kind: str) -> None:
+    status, error, reason = body_shape_rejection(raw)
+    assert (status, reason) == (400, "json-not-object") and kind in error
+
+
+@pytest.mark.parametrize("raw", [b"{", b"{not json}", b"{'single': 1}", b"\xff\xfe"])
+def test_body_shape_rejects_unparsable_json(raw: bytes) -> None:
+    status, error, reason = body_shape_rejection(raw)
+    assert (status, reason) == (400, "json-invalid") and "不是合法 JSON" in error
+
+
+def test_body_shape_errors_do_not_echo_payload() -> None:
+    """报文只说类型与出错位置，不回显请求体内容。"""
+    secret = b'{"token": "s3cr3t-value"'
+    _, error, _ = body_shape_rejection(secret)
+    assert "s3cr3t-value" not in error
 
 
 # ── 真实应用集成（guard → maintenance → handler 全链）────────
@@ -182,9 +212,12 @@ def _bogus_attach_state(monkeypatch):
 
 
 def test_route_matrix_all_post_routes_guarded(app, monkeypatch):
-    """三条攻击面（Origin / Host / text/plain）在**每一个** POST 端点上一致拦截；
-    正常 JSON 请求全部放行（业务成败 200+ok 字段，绝不因防护误伤）。"""
+    """三条攻击面（Origin / Host / text/plain）与两种坏请求体（非对象 / 非法 JSON）
+    在**每一个** POST 端点上一致拦截；正常 JSON 请求全部放行到业务层
+    （业务成败 200+ok 字段，绝不因防护误伤）。"""
     _bogus_attach_state(monkeypatch)
+
+    json_hdr = {"Content-Type": "application/json"}
 
     async def sweep(client):
         results = {}
@@ -196,15 +229,45 @@ def test_route_matrix_all_post_routes_guarded(app, monkeypatch):
                                      headers={"Origin": "https://evil.example"})
             r_host = await client.post(path, json=payload,
                                        headers={"Host": "evil.example"})
-            results[path] = (r_ok.status, r_ct.status, r_or.status, r_host.status)
+            r_list = await client.post(path, data="[]", headers=json_hdr)
+            r_bad = await client.post(path, data="{not json", headers=json_hdr)
+            results[path] = (r_ok.status, (await r_ok.json()).get("ok"),
+                             r_ct.status, r_or.status, r_host.status,
+                             r_list.status, (await r_list.json()).get("rejected"),
+                             r_bad.status, (await r_bad.json()).get("rejected"))
         return results
     res = _run(app, sweep)
-    for path, (s_ok, s_ct, s_or, s_host) in res.items():
+    for path, (s_ok, ok_ok, s_ct, s_or, s_host, s_list, rs_list, s_bad, rs_bad) in res.items():
         expect_ok = 409 if path == "/shutdown" else 200  # 空instance_id → 409（门自身）
         assert s_ok == expect_ok, f"{path} 正常请求被误伤: {s_ok}"
+        assert ok_ok is not None, f"{path} 正常请求没走到业务层（请求体丢了？）"
         assert s_ct == 415, f"{path} text/plain 未拦"
         assert s_or == 403, f"{path} Origin 未拦"
         assert s_host == 403, f"{path} 伪 Host 未拦"
+        # 非对象 / 非法 JSON 请求体：每个端点都是干净的 400（此前会砸穿处理函数变 500）
+        assert (s_list, rs_list) == (400, "json-not-object"), f"{path} 数组请求体: {s_list}"
+        assert (s_bad, rs_bad) == (400, "json-invalid"), f"{path} 非法 JSON: {s_bad}"
+
+
+def test_body_guard_reads_body_once_and_handler_still_gets_it(app, isolated_home):
+    """中间件读过请求体后，处理函数拿到的仍是同一份（aiohttp 缓存）。"""
+    async def check(client):
+        r = await client.post("/site", json={"domain": "cached.example", "patterns": ["p"]})
+        return r.status, (await r.json()).get("ok")
+    status, ok = _run(app, check)
+    assert status == 200 and ok is True
+    assert (isolated_home / "site-patterns" / "cached.example.md").exists()
+
+
+def test_empty_body_with_json_content_type_passes_body_guard(app):
+    """空请求体不算坏请求：走到处理函数（/shutdown 的实例门自己回 409）。"""
+    async def check(client):
+        r = await client.post("/shutdown", data=b"",
+                              headers={"Content-Type": "application/json"})
+        return r.status, (await r.json()).get("rejected")
+    status, rejected = _run(app, check)
+    assert status == 409 and rejected is None
+    assert browser_server._state.maintenance is False
 
 
 def test_route_matrix_all_get_routes_guarded(app, monkeypatch):
