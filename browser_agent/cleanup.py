@@ -10,8 +10,10 @@
 清理对象按**身份三重核对**锁定（防 PID 复用误杀无辜进程）：
 1. pid 文件（~/.browser-agent/browser_agent.pid）记录的 pid + port；
 2. HTTP /status 确认 service=browser_agent 且 pid 一致（服务还响应时）；
-3. 进程命令行包含 browser_agent.server / browser-agent-server（服务无响应时的兜底；
-   Windows 取不到命令行，退化为 pid 存在性核对）。
+3. 进程命令行包含 browser_agent.server / browser-agent-server（服务无响应时的兜底）。
+   命令行来源按平台取：Linux 读 procfs，macOS 走 ps，Windows 走 PowerShell
+   CIM——三平台走同一条核对路径，拿不到命令行就放过（不退化成「pid 活着就杀」，
+   PID 被复用时会错杀无辜进程）。
 
 顺序：优雅关停（带 instance_id 的 POST /shutdown）→ 等待退出 → 仍在则对
 进程组 SIGTERM（服务以独立进程组启动：server → playwright driver → Chromium
@@ -38,9 +40,11 @@ import sys
 import time
 import urllib.request
 
-from .utils import SERVER_DRAIN_SEC, is_pid_alive, read_json
+from .utils import SERVER_DRAIN_SEC, is_pid_alive, read_json, use_utf8_stdio
 from .user_data import PID_FILE_NAME, home_root
 from . import SERVICE_NAME as _SERVICE_NAME
+
+use_utf8_stdio()
 
 _SERVER_MARKS = ("browser_agent.server", "browser-agent-server")
 # 优雅关停等待 = 服务排水上限 + 落盘/退出余量（与 server._do_shutdown 同源推导）
@@ -70,13 +74,54 @@ def _http_get_json(port: int, path: str, timeout: float = 2.0):
         return None
 
 
+# Windows 无 procfs / ps：命令行与进程表经 PowerShell CIM 取（系统自带）。
+# pid 恒由 int 格式化拼入，没有注入面。输出统一 UTF-8（命令行可能含非 ASCII 路径；
+# 解码时剥掉 PowerShell 可能带上的 BOM，见 _powershell）
+_PS_COMMON = "[Console]::OutputEncoding=[Text.Encoding]::UTF8; "
+_PS_CMDLINE = _PS_COMMON + "(Get-CimInstance Win32_Process -Filter 'ProcessId={pid}').CommandLine"
+_PS_PROCS = (_PS_COMMON + "Get-CimInstance Win32_Process | Select-Object ProcessId,"
+             "ParentProcessId,CommandLine | ConvertTo-Json -Compress")
+
+
+def _powershell_exe() -> str:
+    """powershell.exe 的确定位置（%SystemRoot%\\System32\\WindowsPowerShell\\v1.0）；
+    按环境变量找不到再退回 PATH 上的 powershell。"""
+    root = os.environ.get("SystemRoot") or os.environ.get("windir") or ""
+    exe = os.path.join(root, "System32", "WindowsPowerShell", "v1.0", "powershell.exe")
+    return exe if root and os.path.isfile(exe) else "powershell"
+
+
+# agent 常在无控制台的进程里调本工具：Windows 上起系统命令须带 CREATE_NO_WINDOW，
+# 否则每次探测都会闪一个控制台窗口（POSIX 无此概念，creationflags 只能为 0）
+_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+
+
+def _powershell(script: str, timeout: float) -> str:
+    """跑一段 PowerShell 并取 stdout（UTF-8）；不可用/超时/失败一律返回空串。"""
+    try:
+        out = subprocess.run(
+            [_powershell_exe(), "-NoProfile", "-NonInteractive", "-Command", script],
+            capture_output=True, timeout=timeout, check=False, creationflags=_NO_WINDOW)
+    except (OSError, subprocess.SubprocessError):  # 不存在 / 无权限 / 超时
+        return ""
+    # utf-8-sig：Windows PowerShell 把控制台输出编码设成 UTF-8 后，重定向的输出
+    # 带一个 BOM——不剥掉的话进程表的 JSON 解析会失败，孤儿回收静默失效
+    return out.stdout.decode("utf-8-sig", "replace").strip().lstrip("\ufeff")
+
+
+def _cmdline_windows(pid: int) -> str:
+    return _powershell(_PS_CMDLINE.format(pid=int(pid)), timeout=15)
+
+
 def _cmdline(pid: int) -> str:
-    """进程完整命令行（拿不到返回空串）。Linux 读 /proc，其余走 ps。"""
+    """进程完整命令行（拿不到返回空串）。Linux 读 /proc，Windows 走 PowerShell，其余走 ps。"""
     try:
         with open(f"/proc/{pid}/cmdline", "rb") as f:
             return f.read().replace(b"\0", b" ").decode("utf-8", "replace")
     except OSError:
         pass
+    if os.name == "nt":
+        return _cmdline_windows(pid)
     try:
         out = subprocess.run(["ps", "-o", "command=", "-p", str(pid)],
                              capture_output=True, text=True, timeout=5)
@@ -85,17 +130,35 @@ def _cmdline(pid: int) -> str:
         return ""
 
 
-def _is_our_server(pid: int, port: int) -> tuple[bool, str]:
-    """身份核对：返回 (是否本服务, 结论说明)。宁可放过不可错杀。"""
+def _status_verdict(status, pid: int) -> bool | None:
+    """/status 对「pid 是否为本服务」的判定：True 确认；False 端口上不是这个实例
+    （别的服务 / pid 不符 / 报文不是对象）；None 没有可用响应（无服务或非 JSON）。
+    端口上可能是任何程序在应答——报文形状不可信，坏报文只许导致「放过」。"""
+    if status is None:
+        return None
+    if not isinstance(status, dict) or status.get("service") != _SERVICE_NAME:
+        return False
+    try:
+        return int(status.get("pid") or 0) == pid
+    except (TypeError, ValueError):
+        return False
+
+
+def _is_our_server(pid: int, port: int) -> tuple[bool, str, dict | None]:
+    """身份核对：返回 (是否本服务, 结论说明, /status 响应)。宁可放过不可错杀。"""
     status = _http_get_json(port, "/status")
-    if status is not None:
-        if status.get("service") == _SERVICE_NAME and int(status.get("pid") or 0) == pid:
-            return True, "HTTP /status 身份确认", status
+    verdict = _status_verdict(status, pid)
+    if verdict is True:
+        return True, "HTTP /status 身份确认", status
+    if verdict is False:
         return False, f"端口 {port} 上的服务与 pid 文件不符（已被替换？），不动它", None
-    # 服务不响应（挂死/半死）——退回命令行核对
-    if os.name == "nt":
-        return is_pid_alive(pid), "Windows 无法核对命令行，按 pid 存在性处理", None
+    # 服务不响应（挂死/半死）——退回命令行核对（三平台同一条路径）
     cmdline = _cmdline(pid)
+    if not cmdline:
+        # 与「PID 被复用」是两回事：读不到多半是权限（提权启动的服务）或系统接口
+        # 不可用，照实说——别让人据此以为 pid 文件是残留而手工删掉
+        return False, (f"读不到 pid {pid} 的命令行（权限不足或系统接口不可用），"
+                       "无法核对身份，不动它"), None
     if any(mark in cmdline for mark in _SERVER_MARKS):
         return True, "进程命令行确认", None
     return False, f"pid {pid} 的命令行不含本服务标记（PID 可能已被复用），不动它", None
@@ -127,7 +190,8 @@ def _terminate_tree(pid: int, force: bool = False) -> None:
     if os.name == "nt":
         cmd = ["taskkill", "/PID", str(pid), "/T"] + (["/F"] if force else [])
         try:
-            subprocess.run(cmd, capture_output=True, timeout=10)
+            subprocess.run(cmd, capture_output=True, timeout=10, check=False,
+                           creationflags=_NO_WINDOW)
         except Exception:
             pass
         return
@@ -177,35 +241,85 @@ def _reap_and_drop() -> int:
     return 0
 
 
-def _reap_playwright_orphans() -> list:
-    """回收孤儿化的 playwright 子进程（服务被 SIGKILL 后残留的 Chromium/driver）。
+def _is_playwright_residual(cmd: str) -> bool:
+    """Playwright 残留特征：driver（node …/playwright/driver/…）或其拉起的 Chromium
+    （命令行带 --user-data-dir= 临时 profile）。两平台的孤儿判定共用这一条。"""
+    if "playwright" not in cmd:
+        return False
+    if "--user-data-dir=" in cmd:
+        return True
+    norm = cmd.replace("\\", "/")  # Windows 驱动路径是 …\playwright\driver\…，归一后同一判据
+    return "/driver" in norm or "driver" in norm.split(" ")[0]
 
-    判定收窄到「**父进程已是 init**（ppid==1）+ playwright 特征」：活着的
-    playwright 一定有活的祖先链（driver → 其调用方），被 init 收养只可能是
-    父链已断的残留——不会命中其他项目正在跑的实例（与全局 pkill 的本质
-    区别）。仅 POSIX；识别不了的就留着（宁可放过）。
+
+def _posix_orphans(ps_output: str) -> list:
+    """`ps -axo pid=,ppid=,command=` 输出 → 孤儿 [(pid, cmd)]。
+
+    POSIX 上父进程退出的进程会被 init 收养（ppid 变 1）——活着的 playwright
+    一定有活的祖先链（driver → 其调用方），被 init 收养只可能是父链已断的残留。
+    """
+    found = []
+    for line in ps_output.splitlines():
+        parts = line.strip().split(None, 2)
+        if len(parts) == 3 and parts[0].isdigit() and parts[1] == "1" \
+                and _is_playwright_residual(parts[2]):
+            found.append((int(parts[0]), parts[2][:80]))
+    return found
+
+
+def _windows_orphans(processes: list) -> list:
+    """Windows 进程表 [(pid, ppid, cmd)] → 孤儿 [(pid, cmd)]。
+
+    Windows 不把孤儿过继给 init，而是保留已死父进程的 pid——所以判据是
+    「父 pid 不在存活进程表里」。父 pid 被新进程复用只会漏判（放过），不会错杀。
+    """
+    alive = {pid for pid, _ppid, _cmd in processes}
+    return [(pid, cmd[:80]) for pid, ppid, cmd in processes
+            if ppid not in alive and _is_playwright_residual(cmd)]
+
+
+def _list_processes_windows() -> list:
+    """Windows：全部进程 [(pid, ppid, cmd)]；拿不到返回空表（空表即不回收任何人）。"""
+    raw = _powershell(_PS_PROCS, timeout=30)
+    try:
+        rows = json.loads(raw) if raw else []
+    except ValueError:
+        return []
+    if isinstance(rows, dict):  # 单进程时 ConvertTo-Json 输出对象而非数组
+        rows = [rows]
+    return [(int(r["ProcessId"]), int(r["ParentProcessId"]), r.get("CommandLine") or "")
+            for r in rows
+            if isinstance(r, dict) and str(r.get("ProcessId", "")).isdigit()
+            and str(r.get("ParentProcessId", "")).isdigit()]
+
+
+def _reap_playwright_orphans() -> list:
+    """回收孤儿化的 playwright 子进程（服务被强杀后残留的 Chromium/driver）。
+
+    判定收窄到「**父链已断** + playwright 特征」：不会命中其他项目正在跑的
+    实例（它们有活的父链）——这是与全局 pkill 的本质区别。父链是否断开各
+    平台判法不同：POSIX 看是否已被 init 收养（ppid==1），Windows 看父 pid
+    是否还在存活进程表里。识别不了的就留着（宁可放过）。
     """
     if os.name == "nt":
-        return []
+        # Windows 没有面向后台进程的优雅信号：taskkill /T /F 整树带走
+        orphans = _windows_orphans(_list_processes_windows())
+        for pid, _cmd in orphans:
+            _terminate_tree(pid, force=True)
+        # 只报真收走的（与 POSIX 路径只计 kill 成功者一致）：taskkill 失败或
+        # 进程在快照与终止之间自行退出，都不算「已回收」
+        return [(pid, cmd) for pid, cmd in orphans if _wait_gone(pid, 3.0)]
     try:
         out = subprocess.run(["ps", "-axo", "pid=,ppid=,command="],
-                             capture_output=True, text=True, timeout=10).stdout
+                             capture_output=True, text=True, timeout=10)
+        orphans = _posix_orphans(out.stdout)
     except Exception:
         return []
     reaped = []
-    for line in out.splitlines():
-        parts = line.strip().split(None, 2)
-        if len(parts) < 3 or parts[1] != "1":
-            continue
-        cmd = parts[2]
-        orphan_chromium = "playwright" in cmd and "--user-data-dir=" in cmd
-        orphan_driver = "playwright" in cmd and ("/driver" in cmd or "driver" in cmd.split(" ")[0])
-        if not (orphan_chromium or orphan_driver):
-            continue
+    for pid, cmd in orphans:
         try:
-            pid = int(parts[0])
             os.kill(pid, signal.SIGTERM)
-            reaped.append((pid, cmd[:80]))
+            reaped.append((pid, cmd))
         except OSError:
             pass
     return reaped
