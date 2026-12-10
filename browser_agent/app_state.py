@@ -645,7 +645,6 @@ class AppState:
     async def _close_browser(self, stopping: bool, stuck: bool) -> bool:
         if self.proxy is None:
             return True
-        attached = self.proxy.mode == "attach"
         if self.config.get("auto_save_state") and self.proxy._page:
             if self.proxy._in_user_context():
                 _log("auto_save 跳过：活跃页在共享用户上下文（attach/user），不导出用户全部登录态")
@@ -663,8 +662,7 @@ class AppState:
         self.session_id = None
         self.sessions.clear()
         if closed:
-            records.clear_tree()          # 关干净了就不留过期的 pid
-            _log("已断开浏览器连接（用户浏览器保持运行）" if attached else "浏览器已关闭")
+            records.clear_tree()          # 关干净了就不留过期的 pid（关没关的那行日志由 stop() 记）
             return True
         # 没关干净（driver 挂死 / 无响应）：按登记回收——attach 模式的登记里只有
         # driver，用户自己的浏览器不在其中，永远轮不到这里去动它

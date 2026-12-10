@@ -443,7 +443,9 @@ class BrowserProxy(BrowserProxyAI, BrowserProxyTabs, BrowserProxyAuth,
         """
         try:
             await asyncio.wait_for(self._close_all(), timeout=BROWSER_STOP_SEC)
-            log("已断开浏览器连接（用户浏览器保持运行）" if self._shared_default_context else "浏览器已关闭")
+            # 关没关只有这里知道：日志记在这一层、只记一次（调用方不再重复）。
+            # attach 只断开连接、用户浏览器原样保留——按模式说，不看连接时有没有现成的 context
+            log("已断开浏览器连接（用户浏览器保持运行）" if self.mode == "attach" else "浏览器已关闭")
             return True
         except asyncio.TimeoutError:
             log(f"⚠️ 浏览器在 {BROWSER_STOP_SEC}s 内未关闭（driver 无响应），放弃等待")

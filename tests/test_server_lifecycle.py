@@ -31,6 +31,7 @@ from browser_agent import routes  # noqa: E402  HTTP 处理函数
 from browser_agent import server  # noqa: E402  进程入口
 from browser_agent import shutdown  # noqa: E402  关停流程
 from browser_agent import utils  # noqa: E402
+from browser_agent.proxy import BrowserProxy  # noqa: E402  浏览器操作核心（只构造、不启动）
 
 # 一次性的 Playwright profile 目录：绝对路径（Windows 上 "/tmp/…" 不是绝对路径，校验不认）
 _PROFILE = os.path.join(tempfile.gettempdir(), "playwright_chromiumdev_profile-x")
@@ -262,14 +263,16 @@ def test_browser_stop_gives_up_on_a_frozen_driver(monkeypatch):
     assert _run_bounded(frozen.stop()) is False
 
 
-def test_browser_stop_reports_a_clean_close_and_a_crashing_one(monkeypatch):
-    from browser_agent.proxy import BrowserProxy
-    proxy = BrowserProxy.__new__(BrowserProxy)
+def test_browser_stop_reports_a_clean_close_and_a_crashing_one(monkeypatch, capsys) -> None:
+    """stop() 不抛异常：干净关闭返回 True，关闭途中抛错返回 False（调用方据返回值处理残留）。"""
+    proxy = BrowserProxy(mode="attach")      # 正常构造、不启动：stop() 读的是实例上的 mode
     proxy._shared_default_context = True
-    proxy._close_all = _returns(None)
+    monkeypatch.setattr(proxy, "_close_all", _returns(None))
     assert asyncio.run(proxy.stop()) is True
-    proxy._close_all = _raises(RuntimeError("Target closed"))
+    assert "已断开浏览器连接" in capsys.readouterr().out
+    monkeypatch.setattr(proxy, "_close_all", _raises(RuntimeError("Target closed")))
     assert asyncio.run(proxy.stop()) is False                 # 不抛：调用方据返回值处理残留
+    assert "关闭浏览器时出错" in capsys.readouterr().out
 
 
 def _raises(error):
@@ -912,6 +915,29 @@ def test_heartbeat_sweeps_recycles_then_probes_the_page(monkeypatch, fresh_state
     assert steps == ["sleep 60", "sweep None", "recycle", "evaluate 1+1"]
     out = capsys.readouterr().out
     assert "空闲回收异常" in out and "心跳检测失败" in out
+
+
+def test_closing_the_browser_logs_one_line_and_attach_says_disconnected(monkeypatch, fresh_state, capsys) -> None:
+    """关浏览器只记一行，由真正关浏览器的 BrowserProxy.stop() 来记（运行态那一层不再
+    重复——此前日志里连着两行「浏览器已关闭」）：managed「浏览器已关闭」；attach「已断开
+    浏览器连接（用户浏览器保持运行）」——按模式说，不看连接时有没有现成的 context
+    （attach 永不关用户的浏览器）。"""
+    async def _close_nothing():
+        return None
+
+    def _real_proxy(mode: str) -> BrowserProxy:      # 真的 stop()，只把「关什么」换成空操作
+        proxy = BrowserProxy(mode=mode)
+        monkeypatch.setattr(proxy, "_close_all", _close_nothing)
+        return proxy
+
+    fresh_state.proxy = _real_proxy("managed")
+    assert asyncio.run(fresh_state.shutdown_browser()) is True
+    assert capsys.readouterr().out.count("浏览器已关闭") == 1
+
+    fresh_state.proxy = _real_proxy("attach")
+    assert asyncio.run(fresh_state.shutdown_browser()) is True
+    out = capsys.readouterr().out
+    assert "已断开浏览器连接（用户浏览器保持运行）" in out and "浏览器已关闭" not in out
 
 
 def test_shutdown_reaches_sigterm_even_if_the_cleanup_itself_blows_up(monkeypatch, fresh_state):
