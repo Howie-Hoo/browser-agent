@@ -407,7 +407,8 @@ def test_cli_usage_error_exits_2_and_runs_nothing(monkeypatch, capsys, argv):
 
 def test_cli_help_prints_usage(monkeypatch):
     monkeypatch.setattr(cleanup, "cleanup", lambda **kw: pytest.fail("--help 不该执行清理"))
-    assert cleanup.main(["--help"]) == 0 and cleanup.main(["-h"]) == 0
+    for argv in (["--help"], ["-h"], ["--orphans-only", "--help"], ["--port", "7788", "-h"]):
+        assert cleanup.main(argv) == 0, argv
 
 
 # ── 优雅关停请求本身 / 受理后迟迟不退出的升级路径 ─────────────

@@ -247,7 +247,9 @@ def test_unknown_subcommand_and_flags_exit_1_without_a_client(monkeypatch, isola
     assert cli.main(["strt"]) == 1 and "未知子命令: strt" in capsys.readouterr().err
     assert cli.main(["start", "--headles"]) == 1 and "不认识的参数 --headles" in capsys.readouterr().err
     assert cli.main([]) == 0 and "browser-agent-client status" in capsys.readouterr().out   # 用法总览
-    assert cli.main(["--help"]) == 0 and cli.main(["-h"]) == 0
+    # 问用法就只给用法：-h / --help 放在任意位置都退出 0，不构造客户端、不做任何事
+    for argv in (["--help"], ["-h"], ["start", "--help"], ["find-url", "x", "-h"], ["--port=7788", "--help"]):
+        assert cli.main(argv) == 0, argv
 
 
 def test_run_without_a_batch_is_a_usage_error(monkeypatch, isolated_home, capsys) -> None:

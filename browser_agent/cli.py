@@ -230,8 +230,8 @@ def _dispatch(sub: str, pos: list, opts: dict, client: BrowserAgentClient) -> in
 
 def main(argv: Optional[list] = None) -> int:
     args = sys.argv[1:] if argv is None else list(argv)
-    if not args or args[0] in ("-h", "--help"):
-        print(__doc__)
+    if not args or "-h" in args or "--help" in args:
+        print(__doc__)          # 与 server / cleanup 同一约定：问用法就只给用法
         return 0
 
     try:

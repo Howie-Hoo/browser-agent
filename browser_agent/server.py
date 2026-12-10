@@ -32,6 +32,7 @@
   # pip 安装后等价：browser-agent-server [--port=7788] ...
 
 退出码：0 正常退出；2 配置有误 / 端口被占（原因打到 stderr 与日志文件）。
+-h / --help：只打印本说明并退出 0，不启动任何东西。
 """
 from __future__ import annotations
 
@@ -110,8 +111,12 @@ def main(argv: Optional[list] = None) -> int:
     拉浏览器。配置是用户的明确意图，写错了就直接报错，不替人退回默认值（解析规则与
     client 同源，见 config 模块）。
     """
+    args = sys.argv[1:] if argv is None else list(argv)
+    if "-h" in args or "--help" in args:
+        print(__doc__)          # 与 client / cleanup 同一约定：问用法就只给用法，什么都不启动
+        return 0
     try:
-        cfg = resolve_config(parse_server_args(sys.argv[1:] if argv is None else list(argv)))
+        cfg = resolve_config(parse_server_args(args))
     except ConfigError as e:
         print(f"[错误] 配置有误：{e}", file=sys.stderr)
         return 2

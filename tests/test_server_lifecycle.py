@@ -909,3 +909,14 @@ def test_shutdown_takes_the_locks_when_they_are_free(monkeypatch, fresh_state, c
     assert asyncio.run(fresh_state.shutdown_browser()) is True
     assert records.current_tree() == records.empty_tree()
     assert not fresh_state._registry_lock.locked() and not fresh_state._broker_lock.locked()
+
+
+def test_server_help_prints_usage_and_starts_nothing(monkeypatch, fresh_state, capsys):
+    """-h / --help 放在任意位置都只打印用法、退出 0：不解析配置、不绑端口、不起服务。
+    以前它被当成「不认识的服务端参数」以退出码 2 报错。"""
+    monkeypatch.setattr(server, "bind_listener", lambda port: pytest.fail("--help 不该绑定端口"))
+    monkeypatch.setattr(server, "build_app", lambda: pytest.fail("--help 不该装配应用"))
+    for argv in (["--help"], ["-h"], ["--port=7788", "--help"], ["--attach", "-h"]):
+        assert server.main(argv) == 0
+    out = capsys.readouterr().out
+    assert out.count("browser-agent-server") >= 4 and "退出码" in out
