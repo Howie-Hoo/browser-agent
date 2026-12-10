@@ -567,7 +567,7 @@ browser-agent-cleanup --port 7810        # 目标 = 端口 7810 上的实例
 browser-agent-cleanup --orphans-only     # 兜底模式：绝不关停任何活服务，只回收已死实例的残留
 ```
 
-两个 CLI 都支持 `-h` / `--help`。
+三个入口（client / server / cleanup）都支持 `-h` / `--help`，放在任意位置都只打印用法、退出 0。
 
 **实例记录**：每个服务实例在 `~/.browser-agent/run/<端口>.json` 记下自己的 pid、端口、
 实例 id，以及它拉起的浏览器树身份（driver pid、浏览器 pid、本次启动独有的

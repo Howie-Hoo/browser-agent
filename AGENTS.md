@@ -62,7 +62,7 @@
 ## 回归验证
 
 ```bash
-pytest tests/ -q                            # 583 单测（macOS 上 579 通过，4 支 Windows 专属用例跳过）：
+pytest tests/ -q                            # 584 单测（macOS 上 580 通过，4 支 Windows 专属用例跳过）：
                                            #  会话模型/锁语义/dispatch 命名空间/守卫/维护态/页级空闲回收
                                            #  （含在途会话锁守卫/撕裂快照容错/越界 profile 拒绝）/用户数据迁移/
                                            #  站点经验（含自由文本匹配）/本地资源检索/attach 解析+pin+四分类+受控探测/
@@ -188,6 +188,8 @@ scripts/release.sh          # 预检 → 版本一致性 → 单测 → tag → 
   窗口：两个会话同时冷启动时，后到的实例正是在窗口里盖掉先到实例的记录、回收掉它刚
   拉起的浏览器。HTTP 先开始应答，浏览器在后台拉起（`AppState.initial_launch`：计入
   inflight、与建会话同一把登记锁）——冷启动慢不该拖住 `/status` 与维护端点。
+- **三个入口的 `-h` / `--help` 同一约定**（client / server / cleanup）：放在参数任意
+  位置都只打印用法并退出 0——不解析配置、不绑端口、不构造客户端、不执行清理。
 - **实例级配置只作用于它触发的那一次冷启动**：`/session/start` 请求体里的
   `INSTANCE_KEYS` 交给 `ensure_proxy(launch)`，只影响这次拉起的浏览器，不写服务级
   配置（`AppState.config` 启动后不再变）；当前浏览器实际采用的记在
