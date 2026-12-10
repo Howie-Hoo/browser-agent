@@ -11,7 +11,6 @@ import subprocess
 import sys
 import tempfile
 import time
-from types import SimpleNamespace
 
 import pytest
 
@@ -21,7 +20,7 @@ pytestmark = pytest.mark.skipif(not os.getenv("RUN_E2E"), reason="需要 RUN_E2E
 
 from e2e_helpers import (Service, fresh_home, cleanup_home, start_page_server,  # noqa: E402
                          ok_step, run_cli, descendant_pids, wait_pid_gone,
-                         suspend_process, resume_process)
+                         suspend_process, resume_process, pid_alive)
 
 PAGE_PORT = 18801
 SVC_PORT = 18802
@@ -31,6 +30,7 @@ CLEAN_PORT = 18805
 FORCE_PORT = 18806
 ORPHAN_PORT = 18807
 CFG_PORT = 18808
+CFG_PORT_ONLY = 18809
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
@@ -69,6 +69,10 @@ def test_cli_full_lifecycle(pages):
         code, out = _cli(home, "status", f"--port={CLI_PORT}")
         assert code == 0 and '"service": "browser_agent"' in out, out
         assert '"log_file"' in out  # 日志路径对 agent 可见
+        for field in ('"browser_error"', '"config_file"', '"headless_auto"', '"sandbox"'):
+            assert field in out, f"/status 缺字段 {field}: {out}"
+        assert '"browser_error": null' in out            # 浏览器正常：没有失败原因挂着
+        assert '"state": "on"' in out or '"state": "degraded"' in out   # 沙箱默认开启；环境不支持时如实降级
 
         code, out = _cli(home, "run",
                          json.dumps([
@@ -167,6 +171,57 @@ def test_cli_start_honors_base_url_from_config_file():
         except Exception:
             pass
         c.close()
+        cleanup_home(home)
+
+
+def test_cli_reads_the_port_from_the_config_file():
+    """client 没显式给端口时按配置文件解析——此前配置里的 server.port 经 client 启动不生效。"""
+    import subprocess
+    home = fresh_home("ba-cli-port-")
+    os.makedirs(home, exist_ok=True)
+    with open(os.path.join(home, "browser_agent.yaml"), "w", encoding="utf-8") as f:
+        f.write(f"server: {{port: {CFG_PORT_ONLY}}}\n")
+
+    def _cli(*args):
+        # 不带 --port：端口完全由配置文件决定。只用只读的 status / 受控的 start、shutdown
+        r = subprocess.run(
+            [sys.executable, "-m", "browser_agent.client", *args],
+            capture_output=True, encoding="utf-8", timeout=90, check=False, cwd=REPO,
+            env=dict(os.environ, BROWSER_AGENT_HOME=home, PYTHONPATH=REPO))
+        return r.returncode, r.stdout + r.stderr
+
+    try:
+        code, out = _cli("start", "--headless", "--url=data:text/html,<title>from-cfg-port</title>")
+        assert code == 0, out
+        assert f"启动服务 → :{CFG_PORT_ONLY}" in out, out
+        code, out = _cli("status")
+        assert code == 0 and f'"port": {CFG_PORT_ONLY}' in out, out
+        assert _title_on(CFG_PORT_ONLY) == "from-cfg-port"
+        code, out = _cli("shutdown")
+        assert code == 0, out
+    finally:
+        _wait_port_closed(CFG_PORT_ONLY)
+        cleanup_home(home)
+
+
+def test_orphans_only_hook_never_touches_a_live_service(pages):
+    """会话收尾 hook 的兜底模式：服务在跑就什么都不动（它是机器级多会话共享的单例）。"""
+    home = fresh_home("ba-orphans-only-")
+    s = Service(ORPHAN_PORT, home, extra_args=[f"--url={pages}"])
+    s.start()
+    try:
+        _wait_browser_active(s)
+        _wait_tree_recorded(home)
+        r = subprocess.run(
+            [sys.executable, "-m", "browser_agent.cleanup", "--orphans-only"],
+            capture_output=True, encoding="utf-8", timeout=120, check=False,
+            env=dict(os.environ, BROWSER_AGENT_HOME=home, PYTHONPATH=REPO), cwd=REPO)
+        assert r.returncode == 0, r.stdout + r.stderr
+        assert "归它自己管" in r.stdout and "回收" not in r.stdout, r.stdout
+        assert s.get("/status").get("browser_active") is True       # 服务与浏览器分毫未动
+        assert os.path.exists(os.path.join(home, "browser_agent.pid"))
+    finally:
+        s.shutdown()
         cleanup_home(home)
 
 
@@ -358,52 +413,55 @@ def test_cleanup_force_kills_unresponsive_server(pages: str) -> None:
         cleanup_home(home)
 
 
-def _restrict_reaper_view(monkeypatch: pytest.MonkeyPatch, allowed: set) -> None:
-    """让孤儿回收只看得见 allowed 里的 pid（其余进程一律不在场）。
-
-    回收判据是全局的：真扫本机进程表会动到其他项目可能残留的 Playwright，
-    测试不碰真实环境——只验「本次造出的残留确实被收走」。
-    """
-    from browser_agent import cleanup
-
-    if os.name == "nt":
-        real_list = cleanup._list_processes_windows
-        monkeypatch.setattr(cleanup, "_list_processes_windows",
-                            lambda: [row for row in real_list() if row[0] in allowed])
-    else:
-        real_run = subprocess.run
-
-        def _ps_only_allowed(*args, **kwargs):
-            out = real_run(*args, **kwargs)
-            kept = [line for line in out.stdout.splitlines()
-                    if line.split()[:1] and line.split()[0] in allowed]
-            return SimpleNamespace(stdout="\n".join(kept) + "\n")
-
-        monkeypatch.setattr(cleanup.subprocess, "run", _ps_only_allowed)
+def _wait_tree_recorded(home: str, timeout: float = 40.0) -> dict:
+    """等服务把浏览器树记进 pid 文件（拉起浏览器之后在工作线程里记）。"""
+    path = os.path.join(home, "browser_agent.pid")
+    deadline = time.time() + timeout
+    tree = {}
+    while time.time() < deadline:
+        try:
+            with open(path, encoding="utf-8") as f:
+                tree = (json.load(f) or {}).get("tree") or {}
+        except (OSError, ValueError):
+            tree = {}
+        if tree.get("driver_pid") and tree.get("profile_dir"):
+            return tree
+        time.sleep(0.2)
+    raise AssertionError(f"pid 文件里没有浏览器树记录: {tree}")
 
 
-def test_cleanup_reaps_leftovers_after_hard_kill(pages: str,
-                                                 monkeypatch: pytest.MonkeyPatch) -> None:
-    """服务本体被硬杀且不带进程树（OOM / 任务管理器结束进程）：残留的 playwright
-    子进程由清理工具的孤儿回收收尾，stale pid 文件一并清掉。"""
-    from browser_agent import cleanup
+def test_cleanup_reaps_leftovers_after_hard_kill(pages: str) -> None:
+    """服务被硬杀、driver 被冻结（不会自己退出）：清理工具按 pid 文件里记录在案的
+    进程树回收残留——driver、浏览器及其子进程一个不漏，也只认这一棵。
+
+    实测：服务被硬杀后 driver 与浏览器通常会自己退出（stdin / 调试管道关闭），
+    所以这里先把 driver 冻住再造孤儿，否则用例验证不到回收本身。
+    三平台同一套用例：挂起 / 进程探测的平台差异在 e2e_helpers。"""
+    from browser_agent import proc_tree
 
     home = fresh_home("ba-clean-orphan-")
     s = Service(ORPHAN_PORT, home, extra_args=[f"--url={pages}"])
     s.start()
     try:
         _wait_browser_active(s)
-        kids = {str(p) for p in descendant_pids(s.proc.pid)}
-        assert kids, "应有 playwright/Chromium 子进程树"
-        s.proc.kill()   # 只结束服务本体，不动子进程
+        tree = _wait_tree_recorded(home)
+        driver_pid, browser_pid = tree["driver_pid"], tree["browser_pid"]
+        assert pid_alive(driver_pid) and pid_alive(browser_pid)
+        assert {p.pid for p in proc_tree.tree_leftovers(tree)} >= {driver_pid, browser_pid}
+
+        suspend_process(driver_pid)      # 冻结 driver：它的管道不会关，浏览器也就不会自己退
+        s.proc.kill()                    # 只结束服务本体
         s.proc.wait(timeout=15)
-        _restrict_reaper_view(monkeypatch, kids)
-        monkeypatch.setenv("BROWSER_AGENT_HOME", home)
-        assert cleanup.cleanup() == 0
+        time.sleep(1.5)
+        assert pid_alive(driver_pid) and pid_alive(browser_pid), "孤儿应仍在（这正是要回收的）"
+
+        r = _run_cleanup(home)
+        assert r.returncode == 0, r.stdout + r.stderr
+        assert "回收" in r.stdout and str(driver_pid) in r.stdout and str(browser_pid) in r.stdout, r.stdout
+        for pid, name in ((driver_pid, "driver"), (browser_pid, "浏览器")):
+            assert wait_pid_gone(pid, 30), f"回收后 {name}（pid {pid}）仍在"
+        assert proc_tree.tree_leftovers(tree) == []
         assert not os.path.exists(os.path.join(home, "browser_agent.pid"))
-        # 子进程可能已随管道关闭自行退出，也可能靠孤儿回收——只验最终不残留
-        for p in kids:
-            assert wait_pid_gone(int(p), 30), f"硬杀后子进程 {p} 残留（孤儿回收未生效）"
     finally:
         s.proc = None
         s.http.close()

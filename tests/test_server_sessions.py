@@ -508,6 +508,35 @@ def test_maintenance_open_routes_still_served(monkeypatch):
         assert served.get("hit") is True, path
 
 
+# ── 意外崩溃：完整 traceback 落日志，调用方拿到一行可读原因 ──────
+
+@pytest.mark.parametrize("path,handler,crash", [
+    ("POST /run", "handle_run", "命令批崩溃"),
+    ("POST /check", "handle_check", "检验崩溃"),
+])
+def test_crash_is_logged_in_full_and_reported_concisely(monkeypatch, path, handler, crash):
+    """以前只把 traceback 的倒数第二行回给调用方、服务日志里什么都没有——
+    出错了却查不到在哪错的。"""
+    logged = []
+    monkeypatch.setattr(browser_server.logs, "log", lambda msg, level="info": logged.append((level, msg)))
+    state = _make_state()
+    state.proxy.current_url = "http://page.example/"     # 页面有内容：不在导航处提前出错
+
+    async def _boom(*args, **kwargs):
+        raise RuntimeError("something broke inside")
+
+    monkeypatch.setattr(browser_server, "_state", state)
+    monkeypatch.setattr(browser_server, "execute_commands", _boom)
+    monkeypatch.setattr(browser_server, "execute_check", _boom)
+    req = _FakeReq({"commands": [{"action": "get_title"}], "type": "dom"})
+    resp = asyncio.run(getattr(browser_server, handler)(req))
+    body = json.loads(resp.text)
+    assert resp.status == 200 and body["ok"] is False            # 业务失败仍是 200
+    assert body["error"] == f"{crash}: RuntimeError: something broke inside"
+    assert logged and logged[-1][0] == "error"
+    assert "Traceback (most recent call last)" in logged[-1][1] and "something broke inside" in logged[-1][1]
+
+
 # ── 页级空闲回收 ───────────────────────────────────────────
 
 class _LiveBrowser:

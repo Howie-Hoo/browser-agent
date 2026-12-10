@@ -24,6 +24,7 @@
 """
 import asyncio
 import hashlib
+import traceback
 import sys
 import uuid
 from contextlib import asynccontextmanager
@@ -52,6 +53,7 @@ from . import logs
 from .utils import SERVER_DRAIN_SEC
 from .config import ATTACH, Config, ConfigError, displayless_reason, parse_server_args, resolve_config
 from .http_guard import VALIDATED_BODY, json_body_guard, request_guard
+from . import proc_tree
 from . import __version__ as _VERSION
 from . import SERVICE_NAME as _SERVICE_NAME
 
@@ -287,6 +289,9 @@ class AppState:
                     self.proxy = None
                     raise
                 self.browser_error = None
+                # 把这棵浏览器树记进 pid 文件（清理工具据此回收残留）——
+                # 浏览器可用之前就记好，硬杀之后才有据可查
+                await asyncio.to_thread(_record_browser_tree)
                 self.sessions.clear()
                 # 首个（通常是 default）会话直接落在浏览器自带的 default context 上
                 self._register_session(DEFAULT_SESSION, context_mode="user")
@@ -612,6 +617,17 @@ def _log(msg: str):
     """服务日志：stdout（直跑调试用）+ 全生命周期日志文件（activate 后）。"""
     print(f"[服务] {datetime.now().strftime('%H:%M:%S')} {msg}", flush=True)
     logs.log(msg)
+
+
+def _crash_report(what: str) -> str:
+    """命令批 / 检验意外崩溃的收尾：完整 traceback 以 ERROR 级落服务日志（排障要靠它），
+    给调用方一行可读的原因。以前只把 traceback 的倒数第二行回给调用方、
+    服务日志里什么都没有——出错了却查不到在哪错的。"""
+    tb = traceback.format_exc()
+    logs.log(f"{what}意外崩溃:\n{tb}", "error")
+    lines = [ln for ln in tb.strip().splitlines() if ln.strip()]
+    print(f"[服务] ⚠️ {what}意外崩溃: {lines[-1] if lines else '未知异常'}", flush=True)
+    return f"{what}崩溃: {lines[-1] if lines else '未知异常'}"
 
 
 # ─────────────────────────────────────────────────────────
@@ -1143,10 +1159,10 @@ def write_check_report(session_id, check_type, screenshots, data, out_dir) -> st
         lines.append("")
     if "a11y" in data:
         cnt = data["a11y"].get("a11y_report", {}).get("issueCount", 0)
-        lines += [f"## 可访问性", "", f"发现 **{cnt}** 个问题。", ""]
+        lines += ["## 可访问性", "", f"发现 **{cnt}** 个问题。", ""]
     if "interact" in data:
         ir = data["interact"]
-        lines += [f"## 交互", "", f"通过 **{ir.get('passed',0)}/{ir.get('total',0)}**。", ""]
+        lines += ["## 交互", "", f"通过 **{ir.get('passed',0)}/{ir.get('total',0)}**。", ""]
     os.makedirs(out_dir, exist_ok=True)
     with open(path, "w", encoding="utf-8") as f:
         f.write("\n".join(lines))
@@ -1439,10 +1455,8 @@ async def handle_run(request: web.Request) -> web.Response:
                 session_id=sid,
             )
             return _json(report)
-        except Exception as e:
-            import traceback
-            err_msg = traceback.format_exc().split('\n')[-2]
-            return _json({"success": False, "ok": False, "error": f"执行崩溃: {err_msg}"})
+        except Exception:
+            return _json({"success": False, "ok": False, "error": _crash_report("命令批")})
 
 
 async def handle_check(request: web.Request) -> web.Response:
@@ -1468,10 +1482,8 @@ async def handle_check(request: web.Request) -> web.Response:
                 await _state.proxy.navigate(_state.config["base_url"])
             report = await execute_check(check_type, report_dir(), session_id=sid)
             return _json(report)
-        except Exception as e:
-            import traceback
-            err_msg = traceback.format_exc().split('\n')[-2]
-            return _json({"success": False, "ok": False, "error": f"检查崩溃: {err_msg}"})
+        except Exception:
+            return _json({"success": False, "ok": False, "error": _crash_report("检验")})
 
 
 async def handle_shutdown(request: web.Request) -> web.Response:
@@ -1660,7 +1672,8 @@ async def handle_attach_select(request: web.Request) -> web.Response:
     body = await _read_body(request)
     if body.get("forget"):
         browser_attach.save_preference(attach_dir="", cdp_endpoint="")
-        return _json({"ok": True, "message": "附着偏好已清除"})
+        return _json({"ok": True, "message": "附着偏好已清除；下次启动按配置文件 / 环境变量"
+                                             "指定的模式（都没写就是 managed 模式）"})
     attach_dir = body.get("attach_dir") or ""
     cdp_endpoint = body.get("cdp_endpoint") or ""
     if not attach_dir and not cdp_endpoint:
@@ -1675,8 +1688,25 @@ async def handle_attach_select(request: web.Request) -> web.Response:
             return _json(res)
         attach_dir = res["dir"]
     res = browser_attach.save_preference(attach_dir=attach_dir, cdp_endpoint=cdp_endpoint)
-    res["message"] = "偏好已保存；重启服务后按新偏好连接（POST /shutdown 后下次请求自动拉起）"
+    # 如实说明重启后到底会连谁：配置文件 / 环境变量显式指定的模式与目标优先于偏好
+    res["message"] = await asyncio.to_thread(_attach_select_message, attach_dir or cdp_endpoint)
     return _json(res)
+
+
+def _attach_select_message(target: str) -> str:
+    """保存偏好后重启服务会不会按它连接——按配置优先级说，别让人以为存了就一定生效。"""
+    try:
+        cfg = resolve_config()
+    except ConfigError as e:
+        return f"偏好已保存，但当前配置有误（{e}）——修正后重启服务才连得上"
+    explicit = cfg.attach_dir or cfg.cdp_endpoint
+    if cfg.mode == ATTACH and explicit == target:
+        return "偏好已保存；重启服务后按它连接（POST /shutdown 后下次请求自动拉起）"
+    if cfg.mode == ATTACH:
+        return (f"偏好已保存，但重启后不会按它连接：配置文件 / 环境变量显式指定了另一个"
+                f"目标（{explicit}），显式配置优先于偏好")
+    return (f"偏好已保存，但重启后不会进入 attach 模式：配置文件 / 环境变量显式指定了 "
+            f"mode={cfg.mode}，显式配置优先于偏好")
 
 
 async def handle_attach_discover(request: web.Request) -> web.Response:
@@ -1689,9 +1719,40 @@ async def handle_attach_discover(request: web.Request) -> web.Response:
 # ─────────────────────────────────────────────────────────
 # PID 管理
 # ─────────────────────────────────────────────────────────
-def _write_pid(port: int):
-    with open(user_data.pid_file(), "w") as f:
-        json.dump({"pid": os.getpid(), "port": port, "service": _SERVICE_NAME}, f)
+# 本服务当前浏览器树的身份记录（driver pid / 浏览器 pid / user-data-dir）。
+# 写进 pid 文件，清理工具据此回收残留——只认记录在案的进程，不做全机扫描。
+_TREE: dict = {}
+
+
+def _write_pid(port: int) -> None:
+    """原子写 pid 文件（先写临时文件再替换）：清理工具随时可能来读，不能读到半截。"""
+    path = user_data.pid_file()
+    tmp = f"{path}.{os.getpid()}.tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump({"pid": os.getpid(), "port": port, "service": _SERVICE_NAME,
+                   "tree": dict(_TREE)}, f)
+    os.replace(tmp, path)
+
+
+def _record_browser_tree() -> None:
+    """浏览器拉起后更新进程树记录（在工作线程里跑：Windows 取进程表要起 PowerShell）。
+
+    先回收上一次记录的残留（driver 挂死时留下的那一棵——服务自己能收，不必等外部
+    清理工具），再记下这次的。attach 模式不拉浏览器，记录为空。
+    """
+    global _TREE
+    previous, _TREE = _TREE, {}
+    try:
+        reaped = proc_tree.reap_tree(previous)
+        if reaped:
+            _log(f"回收上一次启动遗留的 {len(reaped)} 个浏览器进程: {[pid for pid, _ in reaped]}")
+        if _state.proxy is not None and _state.proxy.mode != ATTACH:
+            _TREE = proc_tree.snapshot_tree(os.getpid())
+    except Exception as e:
+        _log(f"⚠️ 记录浏览器进程树失败（清理工具将无从回收残留）: {e}")
+    if _TREE["profile_dir"]:
+        _log(f"浏览器进程树已记录: driver={_TREE['driver_pid']} browser={_TREE['browser_pid']}")
+    _write_pid(_state.config["port"])
 
 
 def _remove_pid():

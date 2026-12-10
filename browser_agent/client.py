@@ -45,7 +45,7 @@ from typing import Optional, Union
 
 from . import SERVICE_NAME as _SERVICE_NAME
 from .config import ATTACH, MANAGED, ConfigError, resolve_config
-from .utils import SERVER_DRAIN_SEC, is_pid_alive, check_system_resources, use_utf8_stdio
+from .utils import SERVER_DRAIN_SEC, check_system_resources, use_utf8_stdio
 
 use_utf8_stdio()
 
@@ -99,18 +99,6 @@ def _log(msg: str):
 
 def _err(msg: str):
     print(f"[错误] {msg}", file=sys.stderr, flush=True)
-
-
-# ─────────────────────────────────────────────────────────
-# PID 工具
-# ─────────────────────────────────────────────────────────
-def _read_pid() -> Optional[dict]:
-    from . import user_data
-    try:
-        with open(user_data.pid_file()) as f:
-            return json.load(f)
-    except Exception:
-        return None
 
 
 # ─────────────────────────────────────────────────────────
@@ -331,12 +319,6 @@ class BrowserAgentClient:
                 return True
             _err(f"端口 {self.port} 已被其他服务占用（service={status.get('service')}）")
             return False
-
-        pid_info = _read_pid()
-        if pid_info and pid_info.get("port") == self.port:
-            if is_pid_alive(pid_info["pid"]):
-                # 测试模式下不再试图自杀重启
-                pass
 
         if not self.auto_start:
             return True # 在不自启动的调试模式下，始终放行进行 HTTP 尝试
@@ -785,7 +767,8 @@ def main():
             if forget:
                 from . import browser_attach
                 browser_attach.save_preference(attach_dir="", cdp_endpoint="")
-                _log("附着偏好已清除（下次 start 回到 managed 模式）")
+                _log("附着偏好已清除（下次 start 按配置文件 / 环境变量指定的模式启动，"
+                     "都没写就是 managed 模式）")
                 sys.exit(0)
             target = pos[0] if pos else ""
             if client.attach(target):

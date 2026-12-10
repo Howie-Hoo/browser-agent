@@ -219,30 +219,6 @@ def read_json(path: str, default=None):
 SERVER_DRAIN_SEC = 10
 
 
-def is_pid_alive(pid: int) -> bool:
-    """跨平台进程存活探测。
-
-    Windows 下 `os.kill(pid, 0)` 并非无副作用探测——signal 0 即 CTRL_C_EVENT，
-    走 GenerateConsoleCtrlEvent 路径：对无控制台的进程失败（误判已退出），
-    对共享控制台组的不相关进程则真的送达一次 Ctrl+C。必须走
-    OpenProcess / GetExitCodeProcess（client 与 cleanup 共用本实现）。
-    """
-    try:
-        if os.name == "nt":
-            import ctypes
-            handle = ctypes.windll.kernel32.OpenProcess(0x1000, False, pid)
-            if not handle:
-                return False
-            code = ctypes.c_ulong()
-            ctypes.windll.kernel32.GetExitCodeProcess(handle, ctypes.byref(code))
-            ctypes.windll.kernel32.CloseHandle(handle)
-            return code.value == 259  # STILL_ACTIVE
-        os.kill(pid, 0)
-        return True
-    except OSError:
-        return False
-
-
 # ── 下载落点 ──────────────────────────────────────────────
 # 下载文件名来自网页（Content-Disposition / URL），是不可信输入
 _DOWNLOAD_FORBIDDEN = re.compile(r'[\x00-\x1f\x7f<>:"/\\|?*]')
