@@ -218,6 +218,17 @@ def read_json(path: str, default=None):
     return data if isinstance(data, dict) else default
 
 
+def decode_text_with_bom(raw: bytes) -> str:
+    """按 BOM 判断编码并解码：UTF-16（带 BOM）或 UTF-8（带不带 BOM 都行）。
+
+    Windows 的记事本写出的 UTF-8 带 BOM，PowerShell 5.1 的重定向写出的是 UTF-16——
+    只按 UTF-8 读，后者会被读成一串 NUL。解码不了抛 UnicodeDecodeError（ValueError），
+    消息里只有出错的字节位置，不带内容。
+    """
+    encoding = "utf-16" if raw[:2] in (b"\xff\xfe", b"\xfe\xff") else "utf-8-sig"
+    return raw.decode(encoding)
+
+
 # ── 命令批的形状（client 校验入参与服务端 400 报文共用一份口径）──────
 # 命令对象 = 带非空字符串 action 的 JSON 对象。client（run 的入参）与服务端
 # （/run、/macro/save、/auth/ensure 的请求体）判的是同一个形状，报文也说是同一句话。

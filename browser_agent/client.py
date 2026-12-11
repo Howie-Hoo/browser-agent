@@ -68,9 +68,9 @@ _RUN_INPUT_SHAPE = ('run 的入参是命令数组（[{"action": …}, …]）或
                     '每条命令都要有非空字符串的 action')
 
 
-# 像文件路径（或一个裸单词）的文本才在报错里回显：写坏的命令数组必然带着这些结构字符，
-# 它的内容里可能有口令
-_PATH_LIKE_FORBIDDEN = set('{}[]",')
+# 像文件路径（或一个裸单词）的文本才在报错里回显：写坏的命令数组必然带着引号、花括号或
+# 逗号，它的内容里可能有口令。方括号不算——`file[1].json` 这类重名下载的文件名里很常见
+_PATH_LIKE_FORBIDDEN = set('{}",')
 _MAX_ECHOED_PATH = 260
 
 
@@ -79,12 +79,10 @@ def _looks_like_path(text: str) -> bool:
 
 
 def _read_batch_file(path: str) -> Any:
-    """读命令批文件：带 BOM 的也认——记事本写出的 UTF-8 带 BOM，PowerShell 5.1 的重定向
-    写的是 UTF-16。按 BOM 判断编码，其余按 UTF-8。"""
+    """读命令批文件：带 BOM 的也认（记事本写出的 UTF-8、PowerShell 5.1 的重定向写出的
+    UTF-16），编码判断见 utils.decode_text_with_bom。"""
     with open(path, "rb") as f:
-        raw = f.read()
-    encoding = "utf-16" if raw[:2] in (b"\xff\xfe", b"\xfe\xff") else "utf-8-sig"
-    return json.loads(raw.decode(encoding))
+        return json.loads(utils.decode_text_with_bom(f.read()))
 
 
 def _load_commands(text: str) -> Any:

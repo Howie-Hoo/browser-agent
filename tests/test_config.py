@@ -146,7 +146,7 @@ def test_config_errors_never_echo_a_password(isolated, isolated_home) -> None:
     with pytest.raises(cfg.ConfigError) as e:
         cfg.resolve_config()
     assert "proxy.password 应为字符串" in str(e.value) and "123456" not in str(e.value)
-    assert "<已隐藏>" in str(e.value)
+    assert "<已隐藏>（整数）" in str(e.value)      # 取值藏起来，类型留着：这句错多半是口令没加引号
 
     _user_yaml(isolated_home, 'server: {port: 7001}\nproxy:\n  password: "S3cret-Passw0rd\n')   # 引号没闭合
     with pytest.raises(cfg.ConfigError) as e:
@@ -158,6 +158,25 @@ def test_config_errors_never_echo_a_password(isolated, isolated_home) -> None:
     with pytest.raises(cfg.ConfigError) as e:
         cfg.resolve_config()
     assert "'fast'" in str(e.value)
+
+
+@pytest.mark.parametrize("encoding", ["utf-8", "utf-8-sig", "utf-16"])
+def test_config_file_is_decoded_by_its_bom(isolated, isolated_home, encoding) -> None:
+    """配置文件按 BOM 判断编码：记事本写出的 UTF-8 带 BOM，PowerShell 5.1 的 Out-File 写出的是 UTF-16。"""
+    isolated_home.mkdir(parents=True, exist_ok=True)
+    (isolated_home / "browser_agent.yaml").write_bytes("server: {port: 7011}\n".encode(encoding))
+    assert cfg.resolve_config().port == 7011
+
+
+def test_undecodable_config_file_is_a_config_error_not_a_traceback(isolated, isolated_home) -> None:
+    """latin-1 之类的编码：以前抛 UnicodeDecodeError（CLI 给一页 traceback），现在是 ConfigError——
+    指明文件、出错的字节位置并提示另存为 UTF-8，退出码 2；不回显内容。"""
+    isolated_home.mkdir(parents=True, exist_ok=True)
+    (isolated_home / "browser_agent.yaml").write_bytes(b"# caf\xe9\nserver: {port: 7011}\n")
+    with pytest.raises(cfg.ConfigError) as e:
+        cfg.resolve_config()
+    assert "不是 UTF-8 文本" in str(e.value) and "另存为 UTF-8" in str(e.value)
+    assert "caf" not in str(e.value)
 
 
 def test_empty_config_file_means_defaults(isolated, isolated_home) -> None:

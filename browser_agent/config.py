@@ -28,7 +28,7 @@ from typing import Any, Callable, Mapping, Optional
 
 import yaml
 
-from . import browser_attach
+from . import browser_attach, utils
 from .user_data import home_root
 
 MANAGED = "managed"
@@ -220,7 +220,11 @@ _SECRET_KEY_PARTS = ("password", "secret", "token")
 
 def _reject(where: str, path: str, value: Any, spec: _Spec) -> None:
     key = path.rsplit(".", 1)[-1].lower()
-    shown = "<已隐藏>" if any(part in key for part in _SECRET_KEY_PARTS) else repr(value)
+    if any(part in key for part in _SECRET_KEY_PARTS):
+        # 取值不回显，但类型要说——最常见的错就是口令没加引号、被读成了数字
+        shown = f"<已隐藏>（{utils.json_type_name(value)}）"
+    else:
+        shown = repr(value)
     raise ConfigError(f"{where}：{path} 应为{spec.typ}，收到 {shown}")
 
 
@@ -261,12 +265,18 @@ def load_config_file(path: str) -> dict:
     if not path:
         return {}
     try:
-        with open(path, "r", encoding="utf-8") as f:
+        with open(path, "rb") as f:
             raw = f.read()
     except OSError as e:
         raise ConfigError(f"读不了配置文件 {path}：{e}") from None
     try:
-        table = yaml.safe_load(raw)
+        # 带 BOM 的 UTF-8 / UTF-16 也认（PowerShell 5.1 的 Out-File 写出的是后者）
+        text = utils.decode_text_with_bom(raw)
+    except UnicodeDecodeError as e:
+        # 以前这里抛的是 UnicodeDecodeError：CLI 给一页 traceback，而不是指明原因 + 退出码 2
+        raise ConfigError(f"配置文件 {path} 不是 UTF-8 文本（{e}）——请另存为 UTF-8") from None
+    try:
+        table = yaml.safe_load(text)
     except yaml.YAMLError as e:
         raise ConfigError(f"配置文件 {path} 不是合法 YAML：{_yaml_error_summary(e)}") from None
     if table is None:

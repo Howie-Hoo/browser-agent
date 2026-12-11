@@ -4,6 +4,7 @@
 运行：pytest tests/test_client.py -q
 """
 import os
+import re
 import sys
 import time
 
@@ -498,6 +499,7 @@ def _untouching_client(monkeypatch: pytest.MonkeyPatch) -> "ba_client.BrowserAge
     ('"action": "fill", "value": "S3cret-Passw0rd"}', "不是合法 JSON"),   # 丢了开头的括号：按 JSON 报
     ("/no/such/batch.json", "命令批文件不存在"),
     ("my batch.json", "命令批文件不存在：my batch.json"),   # 带空格的路径：照旧回显它
+    ("C:\\Users\\me\\[draft].json", "命令批文件不存在：C:\\Users\\me\\[draft].json"),   # 文件名里的方括号（重名下载）
     ("get_title", "命令批文件不存在"),          # 裸单词：既不是文件也不是 JSON
     ("true", "顶层必须是 JSON 数组或对象"),      # 合法 JSON、顶层是标量：不能说成「文件不存在」
     ("   ", "入参为空"),
@@ -506,7 +508,7 @@ def _untouching_client(monkeypatch: pytest.MonkeyPatch) -> "ba_client.BrowserAge
 def test_run_rejects_a_bad_batch_before_touching_the_service(
         monkeypatch: pytest.MonkeyPatch, isolated_home, commands, expected) -> None:
     c = _untouching_client(monkeypatch)
-    with pytest.raises(ba_client.CommandInputError, match=expected) as raised:
+    with pytest.raises(ba_client.CommandInputError, match=re.escape(expected)) as raised:
         c.run(commands)
     assert isinstance(raised.value, ValueError)      # 一直是「入参解析失败抛 ValueError」，老调用方照旧
 
