@@ -20,6 +20,7 @@ from browser_harness import (  # noqa: E402
     attached_with_user_tabs as _attached_with_user_tabs,
     post as _post,
     run_batch as _run,
+    stub_attach_endpoint,
     tab_urls as _tab_urls,
     wired as _wired,
 )
@@ -44,11 +45,7 @@ def test_connecting_to_the_users_browser_opens_no_tab(monkeypatch):
     inbox = user.add_page("https://mail.example/inbox")
     patch_playwright(monkeypatch, connect=Browser(contexts=[user]))
     pinned = []
-    monkeypatch.setattr(browser_attach, "resolve_endpoint", lambda attach_dir, cdp_endpoint: {
-        "ok": True, "endpoint": "http://127.0.0.1:9/devtools/browser/x",
-        "browser_dir": "/users/chrome", "source": "dir"})
-    monkeypatch.setattr(browser_attach, "attach_identity", lambda info: "identity")
-    monkeypatch.setattr(browser_attach, "pin_mismatch_error", lambda identity: "")
+    stub_attach_endpoint(monkeypatch)
     monkeypatch.setattr(browser_attach, "set_pinned_dir", lambda identity: pinned.append(identity))
 
     proxy = BrowserProxy(mode="attach", stealth_enabled=False)

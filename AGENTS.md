@@ -107,7 +107,7 @@ Python ≥ 3.10；Windows / macOS / Linux 三平台同一套代码，
 ## 回归验证
 
 ```bash
-pytest tests/ -q                            # 841 单测（macOS 上 837 通过，4 支 Windows 专属用例跳过）。
+pytest tests/ -q                            # 842 单测（macOS 上 838 通过，4 支 Windows 专属用例跳过）。
                                            #  台架：fake_browser（假浏览器栈）+ browser_harness / server_harness /
                                            #  session_harness（各自领域共用的运行态与替身）；用例按关注点分文件：
                                            #  会话模型/锁语义/dispatch 命名空间/路由 ContextVar/标签页键归属/
@@ -129,7 +129,8 @@ pytest tests/ -q                            # 841 单测（macOS 上 837 通过�
                                            #  命令名单对着分发器的命令表核对（test_command_lists）；等锁期间会话被关
                                            #  与没有页时的存储清除（test_session_storage）；网络记录（test_network_log：
                                            #  没配置不监听、页面开着就能读到、监听器随页注销撤掉、同名再次收养不叠加）；
-                                           #  站点经验（含自由文本匹配）/本地资源检索/attach 解析+pin+四分类+受控探测/
+                                           #  站点经验（含自由文本匹配）/本地资源检索/attach 解析+pin+四分类+受控探测
+                                           #  （单测里看不到本机真实的浏览器目录）/命令行/
                                            #  click_xy/scroll direction/端口防护/HTTP 来源校验+请求体字段 schema/
                                            #  配置解析（定位/严格校验/优先级/模式推导/命令行/示例即默认值）/
                                            #  客户端 API（启动契约/就绪等待/身份核对/失败原因可见性）与 CLI（严格解析/退出码）/
@@ -247,6 +248,12 @@ Chrome 实例（`--remote-debugging-port=0` 自管端口），不碰用户日常
 - **单测不起真的 Playwright driver / 浏览器**（conftest 全局禁止 `async_playwright()`）：
   不走替身的用例在这道闸上直接判失败——没有这道闸，它会真的拉起浏览器，
   在桌面上弹出有头浏览器窗口。需要它的用例自己打桩替身（盖在闸上）。
+- **单测不做真实的浏览器发现**（conftest 全局 autouse）：`browser_attach.default_roots` 与
+  `browser_probe.app_data_roots` 默认返回空清单。attach 模式下的 `start()`、
+  `attach --discover`、`/attach/discover`、本地检索找 profile 走到发现路径时得到「没找到
+  浏览器」的确定结果，不会去读用户真实的浏览器数据目录、探测它们的调试端口，开发机与
+  CI 的结果一致。需要伪造目录的用例自己 monkeypatch 盖在闸上（`tests/fakes.py`；
+  attach 模式下起浏览器用台架的 `stub_attach_endpoint`）。
 - E2E 里实例记录的路径要按**用例自己的临时 HOME** 拼：`records.path_for` 解析的是
   pytest 进程的 `BROWSER_AGENT_HOME`（没设就是用户的真实目录）。
 - E2E 起的服务一律显式清理；用例中途失败留下的监听要按实例身份（临时 HOME + 测试

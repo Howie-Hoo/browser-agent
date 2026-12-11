@@ -13,7 +13,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
 from browser_agent import proxy_network  # noqa: E402  网络记录所在的模块
 from browser_agent import routes  # noqa: E402  HTTP 处理函数
-from browser_harness import actions, post, run_batch, wired  # noqa: E402  台架（与惰性建页的用例共用）
+from browser_harness import actions, post, run_batch, stub_attach_endpoint, wired  # noqa: E402  台架
 import fake_browser  # noqa: E402
 from fake_browser import Browser, patch_playwright  # noqa: E402
 
@@ -137,7 +137,10 @@ def test_each_page_keeps_only_the_most_recent_calls(monkeypatch):
 # ── HAR 文件：只由服务自己建的 default context 写 ──────────────
 
 def _launch(monkeypatch, record_har_path, mode="managed", user_contexts=None):
-    """走一遍真实的 start()。返回（proxy, 假浏览器）——假浏览器记下了每次 new_context 收到的参数。"""
+    """走一遍真实的 start()。返回（proxy, 假浏览器）——假浏览器记下了每次 new_context 收到的参数。
+    attach 模式下端点解析必须打桩：不打桩 start() 会去做真实的浏览器发现。"""
+    if mode == "attach":
+        stub_attach_endpoint(monkeypatch)
     state, proxy = wired(monkeypatch, mode=mode)
     proxy.record_har_path = record_har_path
     browser = Browser(contexts=list(user_contexts or []))
@@ -171,12 +174,6 @@ def test_an_attached_browser_records_the_har_file_only_when_the_service_made_the
     """attach：default context 是用户浏览器自己的——没法再给它加录制；没有现成的 context、
     服务自己建的那一个可以带。"""
     har = str(tmp_path / "net.har")
-    from browser_agent import browser_attach
-    monkeypatch.setattr(browser_attach, "resolve_endpoint", lambda d, e: {
-        "ok": True, "endpoint": "http://127.0.0.1:9/devtools/browser/x", "browser_dir": "/c", "source": "dir"})
-    monkeypatch.setattr(browser_attach, "attach_identity", lambda info: "identity")
-    monkeypatch.setattr(browser_attach, "pin_mismatch_error", lambda identity: "")
-    monkeypatch.setattr(browser_attach, "set_pinned_dir", lambda identity: None)
     _, browser = _launch(monkeypatch, record_har_path=har, mode="attach")
     assert browser.context_args == [{"record_har_path": har}]
     # 用户浏览器已经有自己的 context：原样共享，不建新的、不挂录制

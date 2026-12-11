@@ -95,6 +95,24 @@ def reaper_is_a_stub(request, monkeypatch):
                         lambda pid, force=False: pytest.fail("单测不该终止任何进程"))
 
 
+@pytest.fixture(autouse=True)
+def no_real_browser_discovery(request, monkeypatch):
+    """测试纪律的代码保障：单测不做真实的浏览器发现。
+
+    浏览器发现（attach 的端点解析、attach --discover、/attach/discover、本地检索找
+    profile）会读本机真实的浏览器数据目录、探测它们的调试端口——那是用户的日常浏览器。
+    这里把两份「从哪儿找」的清单默认换成空的：没打桩就走到发现路径的用例得到「没找到
+    浏览器」的确定结果，摸不到用户的环境，CI 与开发机的结果一致。需要伪造目录的用例自己
+    再 monkeypatch 盖在它之上。E2E 要连真实的浏览器，不套这层。
+    """
+    if os.getenv("RUN_E2E") or request.node.get_closest_marker("real_browser"):
+        return
+    from browser_agent import browser_attach, browser_probe
+
+    monkeypatch.setattr(browser_attach, "default_roots", lambda: [])
+    monkeypatch.setattr(browser_probe, "app_data_roots", lambda: [])
+
+
 @pytest.fixture
 def repo_root() -> Path:
     """仓库根（文档与示例配置的守卫测试用：AGENTS.md / SKILL.md / config.example.yaml）。"""

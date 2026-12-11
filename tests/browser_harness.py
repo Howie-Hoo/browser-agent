@@ -3,7 +3,7 @@
 """假浏览器集成测试台架 — 真实 BrowserProxy + 真实运行态 + 真实执行器跑在假浏览器上。
 
 供 tests/test_lazy_pages.py、test_adopted_tab_lifecycle.py、test_fallback_chain.py、
-test_auth_ensure.py、test_command_lists.py、test_session_storage.py 共享：
+test_auth_ensure.py、test_command_lists.py、test_session_storage.py、test_network_log.py 共享：
 经 HTTP 处理函数驱动真实执行链路，底下是假浏览器（tests/fake_browser.py），
 断言「浏览器里实际多出了几个标签页、开在哪个 context」。
 """
@@ -17,12 +17,25 @@ import sys
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
 from browser_agent import app_state  # noqa: E402  运行态
+from browser_agent import browser_attach  # noqa: E402  attach 的端点解析（stub_attach_endpoint 用）
 from browser_agent import routes  # noqa: E402  HTTP 处理函数
 from browser_agent.proxy import BrowserProxy  # noqa: E402  浏览器操作核心（底下是假栈）
 import fake_browser  # noqa: E402
 from fake_browser import Browser, Context, open_tabs  # noqa: E402
 
 BASE = "http://base.example"
+
+
+def stub_attach_endpoint(monkeypatch) -> None:
+    """让 attach 模式的 start() 不做真实的浏览器发现：端点解析、身份核对、进程级 pin
+    换成固定的答案（Playwright 那层由 fake_browser.patch_playwright 打桩）。不打桩的话
+    start() 会去读本机真实的浏览器数据目录、探测它们的调试端口。"""
+    monkeypatch.setattr(browser_attach, "resolve_endpoint", lambda attach_dir, cdp_endpoint: {
+        "ok": True, "endpoint": "http://127.0.0.1:9/devtools/browser/x",
+        "browser_dir": "/users/chrome", "source": "dir"})
+    monkeypatch.setattr(browser_attach, "attach_identity", lambda info: "identity")
+    monkeypatch.setattr(browser_attach, "pin_mismatch_error", lambda identity: "")
+    monkeypatch.setattr(browser_attach, "set_pinned_dir", lambda identity: None)
 
 
 class Req:
