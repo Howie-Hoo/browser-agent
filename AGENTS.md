@@ -1,8 +1,8 @@
 # browser-agent
 
 面向 AI 编程代理的本地浏览器微服务（Playwright）：感知优先、selector 兜底、多会话
-隔离、认证 profile 复用；v2026.11.20 起支持附着用户日常浏览器（attach 模式）与
-站点经验积累。Python ≥ 3.10；Windows / macOS / Linux 三平台同一套代码，
+隔离、认证 profile 复用，支持附着用户日常浏览器（attach 模式）与站点经验积累。
+Python ≥ 3.10；Windows / macOS / Linux 三平台同一套代码，
 由 CI 三平台矩阵真实执行保证（见「回归验证」）。
 
 ## 模块地图
@@ -58,6 +58,9 @@
 - 进程清理（只认实例记录：身份三重核对 + 优雅关停优先 + 按登记回收浏览器树 +
   多实例下只动目标实例 + `--orphans-only` 兜底模式；绝不按进程名全局查杀）→
   `browser_agent/cleanup.py`（命令行入口 `browser-agent-cleanup`）
+- 预设检验套件（`check full|panels|dom|perf|a11y|interact|all`：经运行态与 BrowserProxy
+  做截图 / DOM / 性能 / 可访问性 / 交互的只读检验；`CHECK_TYPES` 同时约束 `/check` 的
+  入参）→ `browser_agent/run_check.py`
 
 依赖方向是单向的：`instance` ← `app_state` ← `executor` ← `routes` ← `shutdown` ← `server`；
 `records` / `proc_tree` / `config` / `http_guard` / `logs` / `utils` 各自只被下游引用。
@@ -67,7 +70,7 @@
 ## 回归验证
 
 ```bash
-pytest tests/ -q                            # 660 单测（macOS 上 656 通过，4 支 Windows 专属用例跳过）：
+pytest tests/ -q                            # 661 单测（macOS 上 657 通过，4 支 Windows 专属用例跳过）：
                                            #  会话模型/锁语义/dispatch 命名空间/守卫/维护态/页级空闲回收
                                            #  （含在途会话锁守卫/撕裂快照容错/越界 profile 拒绝）/用户数据迁移/
                                            #  站点经验（含自由文本匹配）/本地资源检索/attach 解析+pin+四分类+受控探测/
@@ -133,7 +136,9 @@ HOME，并对该端口上的服务先关停、再以 attach 模式重启——�
   “浏览器已附着 ✓”；**不点** → 2s 授权提示 + 20s 窗口超时 → 退出码 2 且服务
   存活（`browser_active: false`）；重跑 attach → 再弹框 → 点允许 → 0。全程只操作
   自建标签页（空白自建页会被自动导航到 base_url，注意传 `--url` 或知悉此行为）。
-  2026-11-21 已在真实日常 Chrome（新式开关 + ws 端点 + HTTP 404）全链路验证。
+- **授权点得慢**：CLI 在 20s 窗口放弃后（退出码 2），服务端仍会等到连接超时
+  （`BROWSER_AGENT_CONNECT_TIMEOUT_MS`，默认 120s）——这段时间里点「允许」，连接
+  自动完成（`/status` 的 `browser_active` 变为 true，不需要新请求），随后的命令照常执行。
 - **用完即关**：attach 成功（退出 0）与等授权超时（退出 2，服务存活）两种结局都会把
   服务留在那个测试端口上——在同一个临时 HOME 下 `browser-agent-client shutdown
   --port=18870`。端口别用 18899：那是单测真实子进程的固定端口，上面留着一台服务会让
@@ -151,7 +156,7 @@ Chrome 实例（`--remote-debugging-port=0` 自管端口），不碰用户日常
   会话的服务。清理工具没有只读模式：不带参数会关停配置端口上的实例，`--orphans-only` 也会
   回收已死实例的残留。
 - **不得访问真实服务端口**：conftest 把发往 7788 的 httpx / urllib 请求一律拦下
-  （client 的就绪等待曾因替身没盖住而打到用户正在用的服务）。E2E 助手 `run_cli`
+  （就绪等待之类的代码路径在替身没盖住时会打到用户正在用的服务）。E2E 助手 `run_cli`
   的端口是必填关键字；**真实 CLI / 清理工具子进程一律显式指定测试端口**——哪怕是
   只读的 `status` 或 attach 失败后的退出码判定，不指定就会落到默认端口（那是用户
   真实服务的端口），用例结果还会随那台服务的状态漂移。
@@ -160,7 +165,7 @@ Chrome 实例（`--remote-debugging-port=0` 自管端口），不碰用户日常
   `list_processes` / `terminate_tree` 直接判失败。要验证回收链本身的用例标
   `real_reaper` 才拿回真函数，且只动测试自己起的进程。
 - **单测不起真的 Playwright driver / 浏览器**（conftest 全局禁止 `async_playwright()`）：
-  走到真实 `ensure_proxy` 而没打桩的用例，曾在本机桌面上弹出一个有头浏览器窗口。
+  不打桩的用例会走到真实 `ensure_proxy`，在桌面上弹出有头浏览器窗口。
   需要它的用例自己打桩替身（盖在闸上）。
 - E2E 里实例记录的路径要按**用例自己的临时 HOME** 拼：`records.path_for` 解析的是
   pytest 进程的 `BROWSER_AGENT_HOME`（没设就是用户的真实目录）。
@@ -168,12 +173,11 @@ Chrome 实例（`--remote-debugging-port=0` 自管端口），不碰用户日常
   端口段）优雅关掉，不按名查杀。
 - **手工探针 / 临时验证脚本与用例同一纪律**：pytest 之外起的服务同样要隔离——临时
   `BROWSER_AGENT_HOME` + 显式的非默认端口 + **无头** + 用完即关。会自动拉起服务的子命令
-  （`run` / `check` / `reset` …）同样要带 `--headless`：2026-12-11 一次 `run` 探测漏了它，
-  client 在桌面上开了一个有头浏览器窗口。不要在 `python -c` 里进程内调用入口函数：
-  `server.main` 的空参数就是「按默认值启动」，会占住 7788 并拉起有头浏览器（同日一次
-  代码评审的探针就这样做过）；`cleanup.main` 的空参数是对配置端口上的实例做一次完整
-  清理。把排查 / 评审委派给子代理时，这条纪律要写进它的任务简报——子代理不受 conftest
-  的闸保护。
+  （`run` / `check` / `reset` …）同样要带 `--headless`：漏了它，自动拉起的服务会在桌面
+  上开一个有头浏览器窗口。不要在 `python -c` 里进程内调用入口函数：
+  `server.main` 的空参数就是「按默认值启动」，会占住 7788 并拉起有头浏览器；
+  `cleanup.main` 的空参数是对配置端口上的实例做一次完整清理。把排查 / 评审委派给
+  子代理时，这条纪律要写进它的任务简报——子代理不受 conftest 的闸保护。
 
 ## 发版流程
 
@@ -181,9 +185,9 @@ Chrome 实例（`--remote-debugging-port=0` 自管端口），不碰用户日常
 scripts/release.sh          # 预检 → 版本一致性 → 单测 → tag → 推送 → GitHub Release
 ```
 
-- **提交与发版的前置**：提交前 `pytest tests/ -q` 全绿并做过一次独立评审（只读子代理；几次
-  评审的发现全是真的）；`release.sh` 会打 tag、推送并发布 GitHub Release，只在用户要求时跑，
-  此前先看三平台 CI 全绿
+- **提交与发版的前置**：提交前 `pytest tests/ -q` 全绿并做过一次独立评审（只读子代理）；
+  `release.sh` 会打 tag、推送并发布 GitHub Release，只在用户要求时跑，此前先看三平台
+  CI 全绿
 - 版本号三处必须一致才能发：`browser_agent/__init__.py`、`.claude-plugin/plugin.json`
   （插件市场靠它识别更新）、版本提交（惯例 `feat: vX — 主题`，**正文会被原样用作
   release notes**）；脚本会逐一校验，不一致即中止
@@ -246,8 +250,7 @@ scripts/release.sh          # 预检 → 版本一致性 → 单测 → tag → 
 - **三个入口的 `-h` / `--help` 同一约定**（client / server / cleanup）：判断先于一切
   参数校验、只有一份实现（`config.wants_help`）——所以 `--port -h`、`--port abc --help`、
   `--bogus --help` 在三个入口都是同一个结果：只打印用法、退出 0，不解析参数、不绑端口、
-  不构造客户端、不执行清理。（曾经各写一份，cleanup 把判断留在逐个参数的循环里，
-  文档承诺的「任意位置」在它这里不成立。）打印的是各入口的模块说明，而 `--help`
+  不构造客户端、不执行清理。打印的是各入口的模块说明，而 `--help`
   既然是正式的用法来源，说明就必须列全：服务的全部路由与全部参数、client 的全部
   子命令与参数——守卫测试对着路由表 / 参数表核对，加路由或参数不更新说明会直接红。
 - **实例级配置只作用于它触发的那一次冷启动**：`/session/start` 请求体里的
@@ -302,8 +305,8 @@ scripts/release.sh          # 预检 → 版本一致性 → 单测 → tag → 
   主动清缓存，进程外的手改靠目录 mtime 键兜底。
 - **关停不断链**（谁拉起谁清理，落在服务内部的三处）：
   - `BrowserProxy.stop()` **限时**并返回布尔：driver 挂死时 Playwright 的 close 永不
-    返回（实测：冻结 driver 后 POST /shutdown 被受理，服务却卡在关浏览器这一步、
-    永久停在维护态）。等待上限 `utils.BROWSER_STOP_SEC`；放弃后返回 False，不抛。
+    返回，关停会卡在关浏览器这一步、永久停在维护态。等待上限
+    `utils.BROWSER_STOP_SEC`；放弃后返回 False，不抛。
   - SIGTERM 在 `do_shutdown` 的 `finally` 里：收尾途中抛出任何异常也必须走到它——
     否则进程僵死在维护态，而收尾的幂等闩已经落下，信号路径再进来也不会重做。
     `logs.service` 因此不因 stdout 坏掉而抛异常（stdout 只是给人看的副本）。
@@ -319,8 +322,8 @@ scripts/release.sh          # 预检 → 版本一致性 → 单测 → tag → 
     关干净了则清空登记（`records.clear_tree`）——过期的 driver pid 迟早被别的进程占用。
   - 关停不等卡死的建会话 / 拉起：`shutdown_browser` 拿登记锁与浏览器锁都只等
     `SHUTDOWN_LOCK_WAIT_SEC`。拿不到说明有建会话 / 拉起浏览器正卡在一个不再应答的
-    driver 上（实测：driver 在启动导航途中被冻结——此前这里会无限等锁，整个进程陪它
-    一起卡死），排水阶段已经等过它。这时照样往下关，并先把卡住的那一半按进程表补登记
+    driver 上（driver 可以在启动导航途中被冻结），无限等锁会让整个进程陪它一起
+    卡死，而排水阶段已经等过它。这时照样往下关，并先把卡住的那一半按进程表补登记
     （`register_stray_tree`）再按登记回收，否则进程一退出它就是没人认领的孤儿。
   - 关停时限三处同源（`utils`）：排水 `SERVER_DRAIN_SEC` + 等锁 `SHUTDOWN_LOCK_WAIT_SEC`
     + 关浏览器 `BROWSER_STOP_SEC` + 回收余量 `REAP_WORST_SEC` = `SERVICE_EXIT_SEC`；
@@ -428,8 +431,8 @@ scripts/release.sh          # 预检 → 版本一致性 → 单测 → tag → 
 - **校验函数只说合格与否，不抛异常**：`config` 里的取值判定会被 cleanup、server、
   HTTP 入口三处调用，`urlsplit` 遇到非法 IPv6 地址会自己抛 ValueError——包住。
 - `load_profile(into="new")` 默认要导航到 profile 的 origin：新建的页要接住
-  `_register_page` 的返回值再导航（曾用一个不存在的名字，NameError 被吞进日志，
-  默认路径从没导航过而响应报成功）。
+  `_register_page` 的返回值再导航——它是协程，不接返回值拿不到页；NameError 被上层
+  吞掉时，默认路径没导航而响应照样报成功。
 - 业务端点恒返 200，逻辑成败看 `ok` 字段；凭证只落文件，不进日志/响应/站点经验。
 - 全生命周期日志（logs.py）**单写者**：只有服务进程 activate(port)；`log_path(port)`
   无副作用（不建目录不触发迁移）；新增事件打点走 `logs.service`（stdout + 文件），

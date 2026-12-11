@@ -116,8 +116,8 @@ browser-agent-client find-url --since 7d --sort visits   # 最近一周高频访
 | 本地浏览器资源检索 | `find-url` / `search_local`：从本机浏览器**书签+历史**检索 URL（公网搜不到的内部系统、之前看过的页面）；多浏览器多 profile、时间窗/频度排序；纯本地只读 |
 | 用户数据外置 | profiles / 站点经验 / 状态 / 下载全在 `~/.browser-agent/`，pip 升级重装不丢；旧数据首次运行自动迁移（只复制不覆盖） |
 | 配置同源且严格 | client 与 server 共用同一份配置解析：优先级为显式给出 > 环境变量 > 配置文件 > 上次 attach 记住的选择 > 默认值；键名与类型严格校验，写错了启动即报错并指出哪一项（不悄悄退回默认值）；配置里的端口 / 地址 / 模式经 client 启动照样生效 |
-| 启动即就绪 | `start` 在两种模式下都以「浏览器真正可用」为成功标准：managed 下 Chromium 起不来不再假成功，原因即时带出（也在 `/status` 的 `browser_error` 里）；服务进程启动即退出（端口被占、配置有误）时立刻带出退出码与服务日志末尾，不空等启动窗口 |
-| Chromium 沙箱 | managed 模式默认开启（此前恒为 `--no-sandbox` 且未写进文档）；以 root 运行时自动关闭，环境不支持时降级并记入 `/status` 的 `sandbox` |
+| 启动即就绪 | `start` 在两种模式下都以「浏览器真正可用」为成功标准：managed 下 Chromium 起不来即失败，原因即时带出（也在 `/status` 的 `browser_error` 里）；服务进程启动即退出（端口被占、配置有误）时立刻带出退出码与服务日志末尾，不空等启动窗口 |
+| Chromium 沙箱 | managed 模式默认开启；以 root 运行时自动关闭，环境不支持时降级并记入 `/status` 的 `sandbox` |
 | 资源预检 fail-fast | 启动前查内存（宿主与 cgroup v2 取较小者），低于 `BROWSER_AGENT_MIN_FREE_MB` 拒绝拉起，防低配机器被 Chromium 压垮（attach 模式跳过）；可用内存按平台原生读取——Linux `/proc/meminfo`、macOS `vm_stat`、Windows `GlobalMemoryStatusEx`，不依赖额外安装 |
 | AI 友好细节 | 恒返 200 + `ok` 字段（协议级拒绝 400/403/415/409 除外）、失败自动截图 + possible_cause、导航自动附页面摘要 + 站点经验提示、裁剪/JPEG 截图省 token、stealth 防指纹、CLI 退出码 0/1/2（1=硬失败或命令行用法有误，2=需用户动作或配置有误）、stdout / stderr 统一 UTF-8 |
 | HTTP 入口校验 | 绑 127.0.0.1 之外再加四道门：回环 Host 白名单、拒绝带浏览器 Origin 的请求、带 body 必须 application/json、请求体按端点校验字段（未知字段 / 类型不对 / 缺必填 → 400 并指明字段）——任意网页无法跨站驱动本机服务（防 CSRF / DNS rebinding），坏请求体到不了业务层 |
@@ -185,8 +185,8 @@ pip install git+https://github.com/Howie-Hoo/browser-agent && playwright install
 
 ## 升级与数据迁移
 
-v2026.11.20 起用户数据（登录态 profile、站点经验、会话状态）全部落在
-`~/.browser-agent/`，pip 升级 / 重装不丢；旧版落在包目录里的数据**首次运行自动迁移**
+用户数据（登录态 profile、站点经验、会话状态）全部落在
+`~/.browser-agent/`，pip 升级 / 重装不丢；包目录里的旧数据**首次运行自动迁移**
 （只复制、不覆盖、不删除）。验证步骤与手动迁移命令见
 [docs/migration-2026.11.20.md](docs/migration-2026.11.20.md)。
 
