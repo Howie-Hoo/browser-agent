@@ -17,10 +17,11 @@ MAX_CLAUDE_MD_BYTES = 3072
 
 # 每条硬规则的标志性写法：CLAUDE.md 里必须都有，且在 AGENTS.md 里都找得到
 HARD_RULE_MARKERS = (
-    "7788", "~/.browser-agent", "GET /status",              # 不碰用户真实的服务、浏览器与数据
-    "BROWSER_AGENT_HOME", "--headless", "server.main", "cleanup.main",   # 探测必须隔离
-    "browser-agent-cleanup", "pkill -f", "--orphans-only",  # 清理只走清理工具
-    "pytest tests/ -q", "scripts/release.sh",               # 提交与发版的前置
+    "7788", "~/.browser-agent", "GET /status", "不替他重启或关停",   # 不碰用户真实的服务、浏览器与数据
+    "BROWSER_AGENT_HOME", "--headless", "server.main", "cleanup.main",          # 探测必须隔离
+    "browser-agent-cleanup", "pkill -f", "--orphans-only", "没有只读模式",       # 清理只走清理工具
+    "pytest tests/ -q", "独立评审", "scripts/release.sh", "只在用户要求时",     # 提交与发版的前置
+    "任务简报",                                                                 # 委派子代理
 )
 
 
