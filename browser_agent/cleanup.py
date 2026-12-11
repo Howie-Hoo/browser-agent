@@ -173,6 +173,26 @@ def _reap_and_drop(port: int, info: dict | None) -> None:
     records.remove(port, str((info or {}).get("instance_id") or ""))
 
 
+def _stop_server_process(port: int, pid: int, info: dict, status: dict | None) -> None:
+    """优雅关停优先，超时或无响应依次升级为进程树终止与强制终止，最后回收并删记录。"""
+    if _graceful_shutdown(port, status):
+        _say("已请求优雅关停（排水 → 关浏览器 → 退出），等待退出…")
+        if proc_tree.wait_gone(pid, _GRACEFUL_WAIT_SEC):
+            _say("已退出 ✓")
+            return _reap_and_drop(port, info)
+        _say("优雅关停未在期限内完成，升级为进程树终止")
+    else:
+        _say("服务无响应，直接进程树终止")
+
+    proc_tree.terminate_tree(pid)
+    if proc_tree.wait_gone(pid, _TERM_WAIT_SEC):
+        _say("已退出 ✓")
+        return _reap_and_drop(port, info)
+    proc_tree.terminate_tree(pid, force=True)
+    _say("已强制终止（SIGKILL / taskkill /F）")
+    _reap_and_drop(port, info)
+
+
 def _clean_record(port: int, info: dict | None, target: int | None, orphans_only: bool) -> None:
     """处理一份实例记录。target = 允许关停的那台实例的端口（None = 不关停任何活服务）。"""
     if info is None:
@@ -220,22 +240,7 @@ def _clean_record(port: int, info: dict | None, target: int | None, orphans_only
         return
 
     _say(f"端口 {port}：目标 pid {pid}（{why}）")
-    if _graceful_shutdown(port, status):
-        _say("已请求优雅关停（排水 → 关浏览器 → 退出），等待退出…")
-        if proc_tree.wait_gone(pid, _GRACEFUL_WAIT_SEC):
-            _say("已退出 ✓")
-            return _reap_and_drop(port, info)
-        _say("优雅关停未在期限内完成，升级为进程树终止")
-    else:
-        _say("服务无响应，直接进程树终止")
-
-    proc_tree.terminate_tree(pid)
-    if proc_tree.wait_gone(pid, _TERM_WAIT_SEC):
-        _say("已退出 ✓")
-        return _reap_and_drop(port, info)
-    proc_tree.terminate_tree(pid, force=True)
-    _say("已强制终止（SIGKILL / taskkill /F）")
-    _reap_and_drop(port, info)
+    _stop_server_process(port, pid, info, status)
 
 
 def _default_target() -> int:

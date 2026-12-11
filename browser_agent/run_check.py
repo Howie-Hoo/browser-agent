@@ -123,6 +123,27 @@ async def check_a11y(proxy: BrowserProxy) -> dict:
     return {"a11y_report": res.get("value", {})}
 
 
+async def _check_input_and_scroll(proxy: BrowserProxy, ok, fail) -> None:
+    """检验可见输入框点击与页面滚动。"""
+    try:
+        vis = await proxy.is_visible("input:not([type=hidden])")
+        if vis["visible"]:
+            await proxy.click("input:not([type=hidden])")
+            await ok("输入框可点击")
+        else:
+            await ok("输入框不存在（跳过）")
+    except Exception as e:
+        await fail("输入框交互", str(e))
+
+    try:
+        await proxy.scroll(y=300)
+        await proxy.wait_ms(300)
+        await proxy.scroll(y=-300)
+        await ok("页面滚动")
+    except Exception as e:
+        await fail("页面滚动", str(e))
+
+
 async def check_interact(proxy: BrowserProxy) -> dict:
     items = []
 
@@ -153,23 +174,7 @@ async def check_interact(proxy: BrowserProxy) -> dict:
     except Exception:
         await ok("JS 错误检测（跳过）")
 
-    try:
-        vis = await proxy.is_visible("input:not([type=hidden])")
-        if vis["visible"]:
-            await proxy.click("input:not([type=hidden])")
-            await ok("输入框可点击")
-        else:
-            await ok("输入框不存在（跳过）")
-    except Exception as e:
-        await fail("输入框交互", str(e))
-
-    try:
-        await proxy.scroll(y=300)
-        await proxy.wait_ms(300)
-        await proxy.scroll(y=-300)
-        await ok("页面滚动")
-    except Exception as e:
-        await fail("页面滚动", str(e))
+    await _check_input_and_scroll(proxy, ok, fail)
 
     passed = sum(1 for i in items if i["ok"])
     return {"interact_report": {"items": items, "passed": passed, "total": len(items)},

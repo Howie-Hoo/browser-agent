@@ -163,6 +163,46 @@ def _search_bookmarks(profile_dir: str, browser: str, profile: str,
 
 # ── 历史检索（SQLite 复制后只读查询） ──────────────────────
 
+def _build_history_query(keywords: Tuple[str, ...], since: Optional[float],
+                         sort: str, q_limit: int) -> tuple:
+    """构造历史库只读查询 SQL 与参数列表。"""
+    conds = ["last_visit_time > 0"]
+    params: list = []
+    for kw in keywords:
+        esc = (kw.lower().replace("\\", "\\\\")
+               .replace("%", "\\%").replace("_", "\\_"))
+        conds.append(r"LOWER(title || ' ' || url) LIKE ? ESCAPE '\'")
+        params.append(f"%{esc}%")
+    if since is not None:
+        conds.append("last_visit_time >= ?")
+        params.append(int(since * 1_000_000) + _WEBKIT_EPOCH_DIFF_US)
+    order = ("visit_count DESC, last_visit_time DESC" if sort == "visits"
+             else "last_visit_time DESC")
+    # 全局 top-limit 由各 profile 的同序 top-limit 归并而来即可，
+    # 不必每 profile 都拉满硬上限
+    row_cap = min(q_limit, _MAX_HISTORY_ROWS) if q_limit else _MAX_HISTORY_ROWS
+    sql = (f"SELECT title, url, visit_count, last_visit_time FROM urls "
+           f"WHERE {' AND '.join(conds)} ORDER BY {order} LIMIT ?")
+    params.append(row_cap)
+    return sql, params
+
+
+def _format_history_rows(rows: list, browser: str, profile: str) -> list:
+    """将 SQLite 查询行转为结果字典，过滤腐坏时间戳。"""
+    out = []
+    for title, url, visits, ts_us in rows:
+        ts = int((ts_us - _WEBKIT_EPOCH_DIFF_US) / 1_000_000)
+        # 廉价范围校验替代逐行 fromtimestamp：腐坏时间戳（pre-1970/远未来，
+        # 后者在 Windows 会让 fromtimestamp 抛错）在切顶前就丢弃
+        if not 0 < ts < 4102444800:  # 1970 → 2100
+            continue
+        out.append({"browser": browser, "profile": profile,
+                    "title": str(title or ""), "url": str(url or ""),
+                    "visit_count": int(visits or 0),
+                    "visited_at": ts})
+    return out
+
+
 def _search_history(profile_dir: str, browser: str, profile: str,
                     keywords: Tuple[str, ...], since: Optional[float],
                     sort: str, q_limit: int = 0) -> list:
@@ -183,24 +223,7 @@ def _search_history(profile_dir: str, browser: str, profile: str,
         except OSError:
             # 浏览器持有独占锁（Windows 常见）：该 profile 本次无历史可查
             return []
-        conds = ["last_visit_time > 0"]
-        params: list = []
-        for kw in keywords:
-            esc = (kw.lower().replace("\\", "\\\\")
-                   .replace("%", "\\%").replace("_", "\\_"))
-            conds.append(r"LOWER(title || ' ' || url) LIKE ? ESCAPE '\'")
-            params.append(f"%{esc}%")
-        if since is not None:
-            conds.append("last_visit_time >= ?")
-            params.append(int(since * 1_000_000) + _WEBKIT_EPOCH_DIFF_US)
-        order = ("visit_count DESC, last_visit_time DESC" if sort == "visits"
-                 else "last_visit_time DESC")
-        # 全局 top-limit 由各 profile 的同序 top-limit 归并而来即可，
-        # 不必每 profile 都拉满硬上限
-        row_cap = min(q_limit, _MAX_HISTORY_ROWS) if q_limit else _MAX_HISTORY_ROWS
-        sql = (f"SELECT title, url, visit_count, last_visit_time FROM urls "
-               f"WHERE {' AND '.join(conds)} ORDER BY {order} LIMIT ?")
-        params.append(row_cap)
+        sql, params = _build_history_query(keywords, since, sort, q_limit)
         conn = sqlite3.connect(Path(tmp).as_uri() + "?mode=ro", uri=True)
         try:
             try:
@@ -210,18 +233,7 @@ def _search_history(profile_dir: str, browser: str, profile: str,
                 return []
         finally:
             conn.close()
-        out = []
-        for title, url, visits, ts_us in rows:
-            ts = int((ts_us - _WEBKIT_EPOCH_DIFF_US) / 1_000_000)
-            # 廉价范围校验替代逐行 fromtimestamp：腐坏时间戳（pre-1970/远未来，
-            # 后者在 Windows 会让 fromtimestamp 抛错）在切顶前就丢弃
-            if not 0 < ts < 4102444800:  # 1970 → 2100
-                continue
-            out.append({"browser": browser, "profile": profile,
-                        "title": str(title or ""), "url": str(url or ""),
-                        "visit_count": int(visits or 0),
-                        "visited_at": ts})
-        return out
+        return _format_history_rows(rows, browser, profile)
     finally:
         for leftover in (tmp, f"{tmp}-wal", f"{tmp}-journal"):
             try:
@@ -231,6 +243,22 @@ def _search_history(profile_dir: str, browser: str, profile: str,
 
 
 # ── 检索入口 ───────────────────────────────────────────────
+
+def _finalize_local_search(bookmarks: list, history: list,
+                           q: LocalSearchQuery) -> tuple:
+    """跨 profile / 浏览器合并后全局重排、切顶并格式化 ISO 时间。"""
+    if q.sort == "visits":
+        history.sort(key=lambda h: (-h["visit_count"], -h["visited_at"]))
+    else:
+        history.sort(key=lambda h: -h["visited_at"])
+    if q.limit:
+        bookmarks, history = bookmarks[:q.limit], history[:q.limit]
+    # ISO 只对切顶后存活的行为格式化（fromtimestamp 不再为丢弃行付费）
+    for h in history:
+        h["visited_at_iso"] = datetime.fromtimestamp(
+            h["visited_at"]).isoformat(timespec="seconds")
+    return bookmarks, history
+
 
 def run_local_search(q: LocalSearchQuery) -> dict:
     """执行检索。返回 {"ok", "bookmarks", "history", "counts", "searched"}。"""
@@ -274,18 +302,7 @@ def run_local_search(q: LocalSearchQuery) -> dict:
                 "remedy": "确认本机已安装 Chrome / Edge / Brave 等；"
                           "browser-agent-client attach --discover 可查看已知目录清单"}
 
-    # 跨 profile / 浏览器合并后全局重排 + 切顶
-    if q.sort == "visits":
-        history.sort(key=lambda h: (-h["visit_count"], -h["visited_at"]))
-    else:
-        history.sort(key=lambda h: -h["visited_at"])
-    if q.limit:
-        bookmarks, history = bookmarks[:q.limit], history[:q.limit]
-    # ISO 只对切顶后存活的行为格式化（fromtimestamp 不再为丢弃行付费）
-    for h in history:
-        h["visited_at_iso"] = datetime.fromtimestamp(
-            h["visited_at"]).isoformat(timespec="seconds")
-
+    bookmarks, history = _finalize_local_search(bookmarks, history, q)
     return {"ok": True,
             "bookmarks": bookmarks, "history": history,
             "counts": {"bookmarks": len(bookmarks), "history": len(history)},

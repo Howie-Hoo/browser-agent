@@ -178,6 +178,33 @@ def _run_attach(pos: list, opts: dict, client: BrowserAgentClient) -> int:
     return 2 if needs_user_action(client) else 1
 
 
+def _run_commands(pos: list, client: BrowserAgentClient) -> int:
+    if not pos:
+        _err("用法: browser-agent-client run '<命令数组的JSON或JSON文件路径>'\n"
+             "例如: browser-agent-client run '[{\"action\": \"get_url\"}]'")
+        return 1
+    try:
+        result = client.run(pos[0])
+    except CommandInputError as e:      # 入参不对：一句原因，不是一页 traceback
+        _err(str(e))
+        return 1
+    return 0 if result.get("ok") else 1
+
+
+def _run_sites(pos: list, client: BrowserAgentClient) -> int:
+    if pos:
+        result = client.read_site(pos[0])
+        if result.get("matched"):
+            print(f"# {result['domain']}（更新于 {result.get('updated','-')}，匹配方式 {result.get('match_type')}）")
+            print(result.get("content", "（无内容）"))
+        else:
+            print(json.dumps(result, ensure_ascii=False, indent=2))
+    else:
+        result = client.sites()
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+    return 0 if result.get("ok") else 1
+
+
 def _dispatch(sub: str, pos: list, opts: dict, client: BrowserAgentClient) -> int:
     if sub == "status":
         s = client.get_status()
@@ -193,16 +220,7 @@ def _dispatch(sub: str, pos: list, opts: dict, client: BrowserAgentClient) -> in
         return 2 if needs_user_action(client) else 1
 
     if sub == "run":
-        if not pos:
-            _err("用法: browser-agent-client run '<命令数组的JSON或JSON文件路径>'\n"
-                 "例如: browser-agent-client run '[{\"action\": \"get_url\"}]'")
-            return 1
-        try:
-            result = client.run(pos[0])
-        except CommandInputError as e:      # 入参不对：一句原因，不是一页 traceback
-            _err(str(e))
-            return 1
-        return 0 if result.get("ok") else 1
+        return _run_commands(pos, client)
 
     if sub == "check":
         return 0 if client.check(pos[0] if pos else "full").get("ok") else 1
@@ -217,17 +235,7 @@ def _dispatch(sub: str, pos: list, opts: dict, client: BrowserAgentClient) -> in
         return 0 if client.stop_session().get("ok") else 1
 
     if sub == "sites":
-        if pos:
-            result = client.read_site(pos[0])
-            if result.get("matched"):
-                print(f"# {result['domain']}（更新于 {result.get('updated','-')}，匹配方式 {result.get('match_type')}）")
-                print(result.get("content", "（无内容）"))
-            else:
-                print(json.dumps(result, ensure_ascii=False, indent=2))
-        else:
-            result = client.sites()
-            print(json.dumps(result, ensure_ascii=False, indent=2))
-        return 0 if result.get("ok") else 1
+        return _run_sites(pos, client)
 
     if sub == "find-url":
         result = client.find_url(

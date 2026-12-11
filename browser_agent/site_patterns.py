@@ -165,6 +165,38 @@ def _matched_payload(best: dict, match_type: str) -> dict:
     }
 
 
+def _find_by_level(all_items: list, host: str, level: str):
+    best = None
+    for i in all_items:
+        d = i["domain"].lower()
+        hit = False
+        if level == "exact":
+            hit = host == d
+        elif level == "subdomain":
+            hit = host.endswith("." + d) or d.endswith("." + host)
+        elif level == "alias":
+            aliases = i["aliases"] if isinstance(i["aliases"], list) else []
+            hit = host in [str(a).lower() for a in aliases]
+        if hit and (best is None or (i["updated"] or "") > (best["updated"] or "")):
+            best = i
+    return best
+
+
+def _match_free_text(all_items: list, target: str):
+    """自由文本回退匹配：域名要求边界，别名保持纯子串，多命中取 updated 最新。"""
+    text = (target or "").strip().lower()
+    hits = []
+    for i in all_items:
+        aliases = [str(a).lower() for a in
+                   (i["aliases"] if isinstance(i["aliases"], list) else [])]
+        dom = i["domain"].lower()
+        dom_hit = dom in text and re.search(
+            rf"(?<![a-z0-9.-]){re.escape(dom)}(?![a-z0-9.-])", text)
+        if dom_hit or any(a in text for a in aliases):
+            hits.append(i)
+    return max(hits, key=lambda i: i.get("updated") or "") if hits else None
+
+
 def match_site(target: str) -> dict:
     """按 URL/域名找最佳匹配的经验文件。
 
@@ -180,24 +212,8 @@ def match_site(target: str) -> dict:
         return {"ok": False, "error": "无法从入参解析域名", "target": target}
     all_items = _load_all()  # 完整解析结果（含正文），免二次读盘
 
-    def _find(level):
-        best = None
-        for i in all_items:
-            d = i["domain"].lower()
-            hit = False
-            if level == "exact":
-                hit = host == d
-            elif level == "subdomain":
-                hit = host.endswith("." + d) or d.endswith("." + host)
-            elif level == "alias":
-                aliases = i["aliases"] if isinstance(i["aliases"], list) else []
-                hit = host in [str(a).lower() for a in aliases]
-            if hit and (best is None or (i["updated"] or "") > (best["updated"] or "")):
-                best = i
-        return best
-
     for level in ("exact", "subdomain", "alias"):
-        best = _find(level)
+        best = _find_by_level(all_items, host, level)
         if best is not None:
             return _matched_payload(best, level)
 
@@ -206,18 +222,8 @@ def match_site(target: str) -> dict:
     # 域名匹配要求边界（a.co 不得命中 xa.co.cn）；别名（多为中文站名，
     # 无词边界概念）保持纯子串
     if validate_domain(host) is not None:
-        text = (target or "").strip().lower()
-        hits = []
-        for i in all_items:
-            aliases = [str(a).lower() for a in
-                       (i["aliases"] if isinstance(i["aliases"], list) else [])]
-            dom = i["domain"].lower()
-            dom_hit = dom in text and re.search(
-                rf"(?<![a-z0-9.-]){re.escape(dom)}(?![a-z0-9.-])", text)
-            if dom_hit or any(a in text for a in aliases):
-                hits.append(i)
-        if hits:
-            best = max(hits, key=lambda i: i.get("updated") or "")
+        best = _match_free_text(all_items, target)
+        if best is not None:
             return _matched_payload(best, "text")
     return {
         "ok": True, "matched": False, "domain": host,
@@ -235,6 +241,59 @@ def _as_str_list(value, field: str) -> tuple:
     if isinstance(value, list) and all(isinstance(i, str) and i.strip() for i in value):
         return value, None
     return [], f"{field} 需为非空字符串或字符串数组"
+
+
+def _render_pattern_content(domain: str, existing: dict, norm_entries: dict,
+                            new_aliases: list, today: str) -> tuple:
+    """合并别名与段落并渲染经验文件正文，返回 (content, appended, merged_aliases)。"""
+    old_aliases = existing["aliases"] if isinstance(existing["aliases"], list) else []
+    merged_aliases = list(dict.fromkeys(
+        [str(a) for a in old_aliases] + [str(a) for a in new_aliases]
+    ))
+    meta = {
+        "domain": domain,
+        "aliases": merged_aliases,
+        "updated": today,
+    }
+
+    # 重组正文：固定段落顺序（既有条目在前、新条目追加段尾），
+    # 之后**原样保留**未知段落（标题 + 正文行，防手改内容丢失）
+    body_parts = []
+    appended = 0
+    for key, title in SECTION_TITLES.items():
+        section_lines = list(existing["sections"].get(key, []))
+        for item in norm_entries[key]:
+            section_lines.append(f"- ({today}) {item.strip()}")
+            appended += 1
+        if section_lines:
+            body_parts.append(f"## {title}\n" + "\n".join(section_lines))
+    # 未知段落按原样保留（键即原始标题）。已知段落已按固定顺序发射过，
+    # 这里必须按**规范键**（platform/patterns/pitfalls）排除，防止重复发射
+    for sec_key, sec_lines in existing["sections"].items():
+        if sec_key in SECTION_TITLES or not sec_lines:
+            continue
+        body_parts.append(f"## {sec_key}\n" + "\n".join(sec_lines))
+
+    front = yaml.safe_dump(meta, allow_unicode=True, sort_keys=False).strip()
+    content = f"---\n{front}\n---\n\n" + "\n\n".join(body_parts) + "\n"
+    return content, appended, merged_aliases
+
+
+def _atomic_write_pattern(path: str, content: str) -> None:
+    """原子写经验文件：先写临时文件再替换，避免半截文件。"""
+    root = site_patterns_dir()
+    os.makedirs(root, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=root, suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(content)
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+        raise
 
 
 def write_pattern(domain: str, aliases: Optional[list] = None,
@@ -267,52 +326,9 @@ def write_pattern(domain: str, aliases: Optional[list] = None,
             "ai_hint": "经验应精炼而非堆积：delete_site 后只重写仍然有效的事实",
         }
     existing = _parse(path) if os.path.isfile(path) else {"aliases": [], "content": "", "sections": {}}
-
-    old_aliases = existing["aliases"] if isinstance(existing["aliases"], list) else []
-    merged_aliases = list(dict.fromkeys(
-        [str(a) for a in old_aliases] + [str(a) for a in new_aliases]
-    ))
-    meta = {
-        "domain": domain,
-        "aliases": merged_aliases,
-        "updated": today,
-    }
-
-    # 重组正文：固定段落顺序（既有条目在前、新条目追加段尾），
-    # 之后**原样保留**未知段落（标题 + 正文行，防手改内容丢失）
-    body_parts = []
-    appended = 0
-    for key, title in SECTION_TITLES.items():
-        section_lines = list(existing["sections"].get(key, []))
-        for item in norm_entries[key]:
-            section_lines.append(f"- ({today}) {item.strip()}")
-            appended += 1
-        if section_lines:
-            body_parts.append(f"## {title}\n" + "\n".join(section_lines))
-    # 未知段落按原样保留（键即原始标题）。已知段落已按固定顺序发射过，
-    # 这里必须按**规范键**（platform/patterns/pitfalls）排除，防止重复发射
-    for sec_key, sec_lines in existing["sections"].items():
-        if sec_key in SECTION_TITLES or not sec_lines:
-            continue
-        body_parts.append(f"## {sec_key}\n" + "\n".join(sec_lines))
-
-    front = yaml.safe_dump(meta, allow_unicode=True, sort_keys=False).strip()
-    content = f"---\n{front}\n---\n\n" + "\n\n".join(body_parts) + "\n"
-
-    root = site_patterns_dir()
-    os.makedirs(root, exist_ok=True)
-    # 原子写：先写临时文件再替换，避免半截文件
-    fd, tmp = tempfile.mkstemp(dir=root, suffix=".tmp")
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
-            f.write(content)
-        os.replace(tmp, path)
-    except BaseException:
-        try:
-            os.remove(tmp)
-        except OSError:
-            pass
-        raise
+    content, appended, merged_aliases = _render_pattern_content(
+        domain, existing, norm_entries, new_aliases, today)
+    _atomic_write_pattern(path, content)
     if appended:
         log(f"站点经验已更新: {domain}（+{appended} 条）")
     # 写路径主动失效缓存：mtime 键在时钟粒度窗口内不更新（tmpfs 实测同一

@@ -382,6 +382,21 @@ class BrowserAgentClient:
         for line in logs.tail(self.port):
             _err(f"  {line}")
 
+    def _report_ready_timeout(self, attach: bool, status: Optional[dict],
+                              ready_sec: float) -> None:
+        """浏览器就绪等待超时后的分模式提示输出。"""
+        if attach:
+            if status and status.get("browser_error"):
+                _err(f"附着日常浏览器失败：{status['browser_error']}")
+            else:
+                _err(f"浏览器在 {ready_sec:.0f}s 内未连上（等待授权 / 目标浏览器不可用）。"
+                     "服务保持运行：完成授权或打开目标浏览器后，下一个请求会自动重试")
+            from . import logs
+            _err(f"排障: browser-agent-client attach --discover 查看状态；"
+                 f"服务日志 {logs.log_path(self.port)}")
+        else:
+            _err(f"浏览器在 {ready_sec:.0f}s 内未就绪；服务保持运行，稍后重试或查看服务日志")
+
     def _await_browser_ready(self, status: Optional[dict] = None) -> bool:
         """等浏览器真正可用——两种模式一个口径，返回 True 才算 `start` 成功。
 
@@ -429,17 +444,7 @@ class BrowserAgentClient:
                              "没有弹窗则检查目标浏览器是否在运行、调试开关是否开启")
                 hint_shown = True
             time.sleep(0.5)
-        if attach:
-            if s and s.get("browser_error"):
-                _err(f"附着日常浏览器失败：{s['browser_error']}")
-            else:
-                _err(f"浏览器在 {ready_sec:.0f}s 内未连上（等待授权 / 目标浏览器不可用）。"
-                     "服务保持运行：完成授权或打开目标浏览器后，下一个请求会自动重试")
-            from . import logs
-            _err(f"排障: browser-agent-client attach --discover 查看状态；"
-                 f"服务日志 {logs.log_path(self.port)}")
-        else:
-            _err(f"浏览器在 {ready_sec:.0f}s 内未就绪；服务保持运行，稍后重试或查看服务日志")
+        self._report_ready_timeout(attach, s, ready_sec)
         return False
 
     def ensure_service_running(self) -> bool:

@@ -251,9 +251,10 @@ def test_port_listening_true_then_false():
 # ── 清单外浏览器受控探测 ──────────────────────────────────
 
 def _fake_probe_root(tmp_path, monkeypatch):
+    from browser_agent import browser_probe
     root = tmp_path / "AppSupport"
     root.mkdir()
-    monkeypatch.setattr(ba, "app_data_roots", lambda: [str(root)])
+    monkeypatch.setattr(browser_probe, "app_data_roots", lambda: [str(root)])
     return root
 
 
