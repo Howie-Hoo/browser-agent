@@ -264,6 +264,7 @@ def _sync_session_tab(sess: Optional[app_state.Session], proxy) -> None:
     current = proxy._tab()
     if current:
         sess.active_tab = current
+        app_state.STATE.note_own_tab(sess.sid, current)   # 停在自建页上：之后回落到这一页
     sess.touch()
 
 

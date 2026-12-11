@@ -88,8 +88,9 @@ class AppState(SessionPages):
         # O2（升级）：命令批按**会话**排队——不同会话的批真并行（contextvar 标签
         # 上下文隔离操作目标页），同一会话内仍串行（页面状态有序变更）
         self._session_locks: dict = {}
-        # 会话 → 它当前这一批入口所在的操作目标（批结束收回养的页时挪回去）
-        self._batch_entry_tab: dict = {}
+        # 会话 → 它当前这一批最近停过的自建页（批入口那一页，或批里自己切过去的那一页）；
+        # 收养没成功之后的降级命令、批结束时收回养的页，都回到这一页
+        self._batch_own_tab: dict = {}
         self._registry_lock = asyncio.Lock()  # 会话注册的 check-and-create 互斥
         self.inflight = 0                    # 正在执行的命令批数（关停排水用）
         # 浏览器启动中（attach 时≈等待用户在浏览器点「允许」）：/status 可见，
@@ -154,7 +155,7 @@ class AppState(SessionPages):
                     self.proxy._begin_batch(sid, tab)
                     ran_batch = not control
                     if ran_batch:
-                        self._batch_entry_tab[sid] = tab     # 批结束收回养的页时挪回这一页
+                        self._batch_own_tab[sid] = tab       # 批入口那一页；之后停在别的自建页上会更新
                 yield BatchPermit()
         finally:
             if acquired is not None:
@@ -167,7 +168,7 @@ class AppState(SessionPages):
                 except Exception as e:
                     _log(f"命令批结束时放开收养的标签页没做完（登记留给空闲回收）: {failure_reason(e)}")
                 finally:
-                    self._batch_entry_tab.pop(sid, None)   # 收尾被取消到没跑起来，也不留陈旧的入口记录
+                    self._batch_own_tab.pop(sid, None)    # 收尾被取消到没跑起来，也不留陈旧的记录
                     acquired.release()
 
     @staticmethod

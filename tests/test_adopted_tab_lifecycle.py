@@ -300,7 +300,7 @@ def test_the_session_lock_is_released_even_if_the_batch_exit_cleanup_is_cancelle
 
     state = run(_scenario())
     assert state.session_lock("s").locked() is False
-    assert state._batch_entry_tab == {}             # 入口那一页的记录也不留
+    assert state._batch_own_tab == {}               # 「最近停过的自建页」的记录也不留
 
 
 def test_the_session_lock_is_released_when_the_batch_exit_cleanup_hangs(monkeypatch):
@@ -424,6 +424,23 @@ def test_a_page_picked_inside_the_batch_stays_the_one_the_fallback_runs_on(monke
     assert report["ok"] and proxy._pages["s::work2"].url == "about:blank", report
     assert report["steps"][-1]["data"]["url"] == "about:blank"   # 降级命令落在 work2 上
     assert state.sessions["s"].active_tab == "s::work2"
+
+
+def test_a_fallback_returns_to_the_page_the_batch_was_working_on_before_adopting(monkeypatch):
+    """批入口有 home 页，批里自己开了工作页、之后收养了用户的页、再一次收养没成功：降级
+    命令回到工作页——这一批最近停过的自建页，不是批入口的 home 页（落在 home 上读到的
+    是另一页的数据，而且不报错）。"""
+    state, proxy, (inbox,) = _attached_with_user_tabs(monkeypatch, "https://mail.example/inbox")
+    _run([{"action": "get_url"}])                               # 会话有了 home 页
+    report = _run([{"action": "new_tab", "name": "work"},
+                   {"action": "navigate", "url": "http://work.example/"},
+                   {"action": "adopt_tab", "url": "mail.example"},
+                   {"action": "adopt_tab", "url": "nope.example",
+                    "if_error_then": [{"action": "get_url"}]}])
+    assert report["ok"], report
+    assert report["steps"][-1]["data"]["url"] == "http://work.example/"
+    assert proxy._pages["s"].url == BASE                         # home 页没被碰
+    assert state.sessions["s"].active_tab == "s::work"            # 批结束也回到工作页
 
 
 def test_an_unregistration_cut_short_leaves_no_half_registration(monkeypatch):
