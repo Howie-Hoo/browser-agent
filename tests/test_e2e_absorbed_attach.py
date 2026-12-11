@@ -120,13 +120,14 @@ def test_pin_blocks_silent_browser_switch(pages):
 
 def test_probe_finds_real_installed_chrome():
     from browser_agent import browser_attach as ba
+    from browser_agent import browser_probe as bp
     # 只在「本机 Chrome 真的建过用户数据目录」时有意义：CI 上装了 Chrome 二进制，
     # 但没人用它建过 profile（应用数据根目录下只有空壳的 Google 文件夹）
     chrome_roots = [raw for name, raw in ba.default_roots() if name == "Chrome"]
     if not find_chrome() or not any(
             ba.is_browser_data_dir(ba.expand_path(raw)) for raw in chrome_roots):
         pytest.skip("本机无 Chrome，或 Chrome 尚未建立用户数据目录")
-    res = ba.probe_app_data_folder("Google")
+    res = bp.probe_app_data_folder("Google")
     assert res["ok"], res.get("error")
     browsers = res["folders"][0]["browsers"]
     assert browsers, "应探测到 Chrome 数据目录"

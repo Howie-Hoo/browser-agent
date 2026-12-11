@@ -513,9 +513,9 @@ def _attach_select_message(target: str) -> str:
 
 async def handle_attach_discover(request: web.Request) -> web.Response:
     """GET /attach/discover — 列出本机可附着的浏览器（含远程调试开关状态）。"""
-    from . import browser_attach
+    from . import browser_probe
     # 根目录 readdir + 逐项 stat 是文件 IO：下线程，不占事件循环
-    return json_response(await asyncio.to_thread(browser_attach.discover_payload))
+    return json_response(await asyncio.to_thread(browser_probe.discover_payload))
 
 
 # ─────────────────────────────────────────────────────────

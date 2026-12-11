@@ -632,13 +632,13 @@ class BrowserAgentClient:
 
     def attach_discover(self) -> dict:
         """列出本机可附着的浏览器（含远程调试开关状态；与 HTTP 端点共用构造）。"""
-        from . import browser_attach
-        return browser_attach.discover_payload()
+        from . import browser_probe
+        return browser_probe.discover_payload()
 
     def attach_probe(self, folder: str) -> dict:
         """在应用数据根目录内受控探测 Chromium 数据目录（清单外浏览器）。"""
-        from . import browser_attach
-        return browser_attach.probe_app_data_folder(folder)
+        from . import browser_probe
+        return browser_probe.probe_app_data_folder(folder)
 
     def attach(self, target: str = "") -> bool:
         """保存附着偏好并以 attach 模式（重新）启动服务。

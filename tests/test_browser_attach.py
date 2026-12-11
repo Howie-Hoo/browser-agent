@@ -13,6 +13,7 @@ import pytest
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
 from browser_agent import browser_attach as ba  # noqa: E402
+from browser_agent import browser_probe as bp  # noqa: E402  清单外浏览器的受控探测
 
 
 @pytest.fixture
@@ -263,7 +264,7 @@ def test_probe_finds_browser_with_debug_state(tmp_path, monkeypatch):
     data = root / "Dia" / "User Data"
     data.mkdir(parents=True)
     (data / "Local State").write_text("{}", encoding="utf-8")
-    res = ba.probe_app_data_folder("Dia")
+    res = bp.probe_app_data_folder("Dia")
     assert res["ok"]
     browsers = res["folders"][0]["browsers"]
     assert len(browsers) == 1
@@ -283,7 +284,7 @@ def test_probe_reports_listening_port(tmp_path, monkeypatch):
         s.listen(1)
         port = s.getsockname()[1]
         (data / "DevToolsActivePort").write_text(f"{port}\n/devtools/browser/x\n")
-        res = ba.probe_app_data_folder("Chrome")
+        res = bp.probe_app_data_folder("Chrome")
     b = res["folders"][0]["browsers"][0]
     assert b["remote_debugging"]["enabled"] is True and b["remote_debugging"]["port"] == port
     assert b["remote_debugging"]["detail"] == ""
@@ -291,16 +292,16 @@ def test_probe_reports_listening_port(tmp_path, monkeypatch):
 
 def test_probe_rejects_tilde_and_outside(tmp_path, monkeypatch):
     _fake_probe_root(tmp_path, monkeypatch)
-    assert not ba.probe_app_data_folder("~")["ok"]
+    assert not bp.probe_app_data_folder("~")["ok"]
     outside = tmp_path / "elsewhere"
     outside.mkdir()
-    res = ba.probe_app_data_folder(str(outside))
+    res = bp.probe_app_data_folder(str(outside))
     assert not res["ok"] and "已拒绝" in res["error"]
 
 
 def test_probe_rejects_parent_escape(tmp_path, monkeypatch):
     _fake_probe_root(tmp_path, monkeypatch)
-    res = ba.probe_app_data_folder("../" + tmp_path.name)
+    res = bp.probe_app_data_folder("../" + tmp_path.name)
     assert not res["ok"]
 
 
@@ -318,7 +319,7 @@ def test_probe_symlink_escape_rejected(tmp_path, monkeypatch):
     outside.mkdir()
     (outside / "Local State").write_text("{}", encoding="utf-8")
     _symlink_or_skip(root / "evil", outside)
-    res = ba.probe_app_data_folder("evil")
+    res = bp.probe_app_data_folder("evil")
     # 软链接指向根目录之外：不当作浏览器发现
     assert not res["ok"] or all(
         b["data_dir"] != str(outside) for f in res["folders"] for b in f["browsers"])
@@ -332,14 +333,14 @@ def test_probe_in_root_symlink_allowed(tmp_path, monkeypatch):
     revision.mkdir(parents=True)
     (revision / "Local State").write_text("{}", encoding="utf-8")
     _symlink_or_skip(snap_app / "current", "1234")
-    res = ba.probe_app_data_folder("chromium-snap")
+    res = bp.probe_app_data_folder("chromium-snap")
     assert res["ok"]
     assert res["folders"][0]["browsers"][0]["name"] == "chromium"
 
 
 def test_probe_missing_folder(tmp_path, monkeypatch):
     _fake_probe_root(tmp_path, monkeypatch)
-    res = ba.probe_app_data_folder("Nope")
+    res = bp.probe_app_data_folder("Nope")
     assert not res["ok"] and "没有文件夹" in res["error"]
 
 
@@ -389,12 +390,12 @@ def test_pin_identity_endpoint_token(home):
 
 
 def test_strictly_inside_rejects_root_itself(tmp_path):
-    assert ba._strictly_inside(str(tmp_path), str(tmp_path)) is False  # relpath '.'
+    assert bp._strictly_inside(str(tmp_path), str(tmp_path)) is False  # relpath '.'
 
 
 def test_probe_rejects_root_itself(tmp_path, monkeypatch):
     _fake_probe_root(tmp_path, monkeypatch)
-    res = ba.probe_app_data_folder(".")
+    res = bp.probe_app_data_folder(".")
     assert not res["ok"]
 
 
@@ -403,7 +404,7 @@ def test_strictly_inside_cross_drive_valueerror(monkeypatch, tmp_path):
     def _raise(path, root):
         raise ValueError("path is on mount 'D:', start on mount 'C:'")
     monkeypatch.setattr(ba.os.path, "relpath", _raise)
-    assert ba._strictly_inside("D:\\x", "C:\\Users") is False
+    assert bp._strictly_inside("D:\\x", "C:\\Users") is False
 
 
 # ── 端口文件四分类 / 提示 / 身份归一 ────────────────────────
@@ -444,7 +445,7 @@ def test_launch_hint_per_platform():
 
 def test_discover_payload_has_agent_next_steps(home, monkeypatch, tmp_path, always_listening):
     _install_fake_roots(monkeypatch, tmp_path, {"chrome": 9333})
-    payload = ba.discover_payload()
+    payload = bp.discover_payload()
     assert payload["ok"] and len(payload["next_steps"]) == 4
     assert any("--probe" in s for s in payload["next_steps"])
 

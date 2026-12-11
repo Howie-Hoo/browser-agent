@@ -153,6 +153,15 @@ def _expand_safe(path: str) -> str:
         return os.path.normpath(os.path.expanduser(_QUOTED.sub(r"\2", str(path).strip())))
 
 
+def _realpath_or_self(p: str) -> str:
+    """解析软链接后的真实路径；解析不了（OSError）原样返回。浏览器发现、身份核对与
+    清单外探测（browser_probe）共用。"""
+    try:
+        return os.path.realpath(p)
+    except OSError:
+        return p
+
+
 def is_browser_data_dir(path: str) -> bool:
     """判定目录是否为 Chromium 系浏览器数据目录（标志文件 Local State）。"""
     try:
@@ -652,17 +661,3 @@ def port_listening(port: int, host: str = "127.0.0.1", timeout: float = 1.0) -> 
     except OSError:
         return False
 
-
-# ── 清单外浏览器探测（实现在 browser_probe.py，原样再导出）────
-from .browser_probe import (  # noqa: E402, F401
-    PROBE_MAX_DEPTH,
-    PROBE_MAX_DIRS,
-    _known_browser_names,
-    _realpath_or_self,
-    _resolve_probe_targets,
-    _strictly_inside,
-    app_data_roots,
-    discover_payload,
-    list_app_data_folders,
-    probe_app_data_folder,
-)

@@ -333,8 +333,8 @@ def _bogus_attach_state(monkeypatch):
     monkeypatch.setitem(app_state.STATE.config, "attach_dir",
                         "/nonexistent-ba-guard-matrix")
     # 封闭性：discover 端点打桩，矩阵测试不读真机浏览器目录
-    from browser_agent import browser_attach
-    monkeypatch.setattr(browser_attach, "discover_payload",
+    from browser_agent import browser_probe
+    monkeypatch.setattr(browser_probe, "discover_payload",
                         lambda: {"ok": True, "browsers": [], "app_data_folders": [],
                                  "next_steps": [], "probe_hint": "", "remedy": ""})
 

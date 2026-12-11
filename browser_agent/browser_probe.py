@@ -1,7 +1,10 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-清单外浏览器受控探测（attach --probe 与 /attach/discover）— 由 browser_attach 组合使用并再导出。
+清单外浏览器受控探测（attach --probe 与 /attach/discover）。
+
+依赖 browser_attach 的浏览器发现与目录校验（browser_attach 不反过来依赖本模块：依赖是
+单向的，先导入谁都不会循环）。由 client（attach --probe）与 routes（/attach/discover）调用。
 """
 from __future__ import annotations
 
@@ -14,6 +17,7 @@ from .browser_attach import (
     REMEDY_STEPS,
     _describe_browser_dir,
     _expand_safe,
+    _realpath_or_self,
     default_roots,
     discover_browsers,
     is_browser_data_dir,
@@ -66,13 +70,6 @@ def _strictly_inside(path: str, root: str) -> bool:
     """统一路径包含谓词的模块内别名（实现在 utils.strictly_inside）。"""
     from .utils import strictly_inside
     return strictly_inside(path, root)
-
-
-def _realpath_or_self(p: str) -> str:
-    try:
-        return os.path.realpath(p)
-    except OSError:
-        return p
 
 
 def _resolve_probe_targets(value: str) -> tuple:
