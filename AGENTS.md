@@ -107,7 +107,7 @@ Python ≥ 3.10；Windows / macOS / Linux 三平台同一套代码，
 ## 回归验证
 
 ```bash
-pytest tests/ -q                            # 840 单测（macOS 上 836 通过，4 支 Windows 专属用例跳过）。
+pytest tests/ -q                            # 841 单测（macOS 上 837 通过，4 支 Windows 专属用例跳过）。
                                            #  台架：fake_browser（假浏览器栈）+ browser_harness / server_harness /
                                            #  session_harness（各自领域共用的运行态与替身）；用例按关注点分文件：
                                            #  会话模型/锁语义/dispatch 命名空间/路由 ContextVar/标签页键归属/
@@ -144,7 +144,8 @@ pytest tests/ -q                            # 840 单测（macOS 上 836 通过�
                                            #  项目指令文件（CLAUDE.md 保持为指针 + 硬规则，点名的细节都在本文件里）/
                                            #  文档与代码不漂移（每条命令都进了命令参考、README 的命令数、相对链接、本文件的用例数、
                                            #   examples/ 的示例命令批）（test_project_docs）；
-                                           #  结构守卫——文件 ≤ 800 行、函数 ≤ 50 行，测试里两条分步走查的 E2E 写明豁免理由
+                                           #  结构守卫——文件 ≤ 800 行、函数 ≤ 50 行，测试里两条分步走查的 E2E 写明豁免理由、
+                                           #  源码指纹盖住服务进程的每个模块
                                            #  （test_structure）；实例记录的生命周期（test_instance_records）；
                                            #  服务启动——端口占用 / 前任残留 / 记录写入 / 首次后台拉起 / 启动钩子与心跳
                                            #  （test_server_startup）；关闭与退出——拉起失败收尾 / 关闭浏览器 / 退出收尾 /
@@ -157,12 +158,12 @@ RUN_E2E=1 pytest tests/test_e2e_managed.py -v        # E2E 标的：managed 全�
                                                    #        + clip_screenshot 缺省落报告目录 + profile 默认加载路径的导航
                                                    #        + 惰性建页（启动不开标签页 / 第一条页面命令只开一页 / new_tab 排头不另开）
                                                    #        + 网络记录（接口调用实时可读 / default context 关闭时 HAR 落盘）
-                                                   #        + attach 下同一个用户标签页同名再次收养，接口调用不叠加
                                                    #        + 命令报失败后的 if_error_then 降级链
 RUN_E2E=1 pytest tests/test_e2e_absorbed.py -v       # E2E：click_xy 真命中/scroll 方向/实例身份/maintenance 排水/页级回收
 RUN_E2E=1 pytest tests/test_e2e_attach.py -v         # E2E：attach 真机（CDP 附着 + 守卫 + 断开不杀浏览器 + 错误路径四分类 +
                                                    #        CLI attach 成功路径 + 挂死端点连接超时 + 连接不开标签页 +
                                                    #        按关键词 / 序号 / active 收养已打开的页、多个匹配不猜且不另开页、
+                                                   #        配置网络记录后同名再次收养同一个标签页，接口调用不叠加、
                                                    #        收养只管这一批——下一个批不指认就另开自己的一页）
 RUN_E2E=1 pytest tests/test_e2e_absorbed_attach.py -v  # E2E：调试端口防护真拦截 + 运行中 pin 拒切 + probe 真机
 RUN_E2E=1 pytest tests/test_e2e_lifecycle.py -v      # E2E 生命周期：CLI 从启动到关停（启动 + 关停日志链 + /status 字段）/
@@ -264,6 +265,7 @@ Chrome 实例（`--remote-debugging-port=0` 自管端口），不碰用户日常
   时整段原样搬，改了结构的函数单独说明。是不是纯搬家用 `scripts/ast_equivalence.py` 核对
   （把基准版本 `git archive` 到临时目录再与工作区比，分「原样 / 搬家 / 改动 / 缺失 / 新增」，
   忽略文档字符串与注释；「改动」的函数逐个对着原文读，抽出来的函数要过一遍名字检查）。
+  源码指纹的清单同样守着：新增一个模块就得进 `instance.running_revision` 的清单。
   测试里只有「一条真实链路的
   分步走查」这类必须连着读的 E2E 可以豁免，豁免连同理由写在 `LONG_TEST_SCENARIOS` 里，
   用例拆短、改名或删掉之后豁免要跟着撤。

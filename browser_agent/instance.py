@@ -36,7 +36,7 @@ def running_revision() -> str:
                  "local_search.py", "user_data.py", "config.py", "http_guard.py",
                  "records.py", "proc_tree.py", "session_pages.py", "app_state.py",
                  "executor.py", "batch_macros.py", "reports.py", "run_check.py", "routes.py",
-                 "server.py", "client.py", "cli.py", "logs.py", "utils.py"):
+                 "shutdown.py", "server.py", "client.py", "cli.py", "logs.py", "utils.py"):
         try:
             with open(os.path.join(pkg, name), "rb") as f:
                 h.update(f.read())

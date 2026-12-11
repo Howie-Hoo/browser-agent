@@ -1,4 +1,4 @@
-"""结构守卫 — 文件不超过 800 行、函数不超过 50 行。
+"""结构守卫 — 文件不超过 800 行、函数不超过 50 行；源码指纹盖住服务进程的每个模块。
 
 源码（browser_agent/）没有豁免。测试文件（tests/）同样受文件行数约束；测试函数里只有
 「一条真实链路的分步走查」这类必须连着读的 E2E 场景可以豁免，每一项豁免连同理由写在
@@ -6,11 +6,18 @@ LONG_TEST_SCENARIOS 里——用例拆短、改名或删掉之后豁免要跟着
 运行：pytest tests/test_structure.py -q
 """
 import ast
+import inspect
+import re
 from pathlib import Path
+
+from browser_agent import instance  # noqa: E402  核心源码指纹
 
 ROOT = Path(__file__).resolve().parent.parent
 MAX_FILE_LINES = 800
 MAX_FUNC_LINES = 50
+
+# 不进源码指纹的模块：instance 自己算指纹；cleanup 是独立的命令行工具，不在服务进程里跑
+OUTSIDE_SOURCE_FINGERPRINT = {"__init__", "instance", "cleanup"}
 
 LONG_TEST_SCENARIOS = {
     "test_cli_attach_success_full_chain":
@@ -54,3 +61,13 @@ def test_every_exemption_matches_a_scenario_that_is_still_long():
     """豁免只留给确实还需要它的用例：拆短、改名或删掉之后，这一支会红，提醒把豁免撤掉。"""
     still_long = {name for path in (ROOT / "tests").glob("*.py") for name, _ in _long_functions(path)}
     assert sorted(LONG_TEST_SCENARIOS) == sorted(still_long)
+
+
+def test_source_fingerprint_lists_every_module_of_the_running_service():
+    """核心源码指纹（instance.running_revision）盖住服务进程会加载的每一个模块：新增模块
+    忘了登记、或改清单时手滑删掉一个，运行中的旧服务与新代码不一致时 /status 的 revision
+    就认不出来。"""
+    listed = {name[:-3] for name in re.findall(r'"([a-z_]+\.py)"', inspect.getsource(instance.running_revision))}
+    on_disk = {path.stem for path in (ROOT / "browser_agent").glob("*.py")}
+    assert on_disk - listed == OUTSIDE_SOURCE_FINGERPRINT
+    assert listed <= on_disk                      # 清单里没有已经不存在的模块
