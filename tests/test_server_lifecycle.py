@@ -940,6 +940,37 @@ def test_closing_the_browser_logs_one_line_and_attach_says_disconnected(monkeypa
     assert "已断开浏览器连接（用户浏览器保持运行）" in out and "浏览器已关闭" not in out
 
 
+class _FakeBrowser:
+    """playwright Browser 的最小替身：记下事件处理器，close() 时触发 disconnected。"""
+
+    def __init__(self):
+        self.handlers: dict = {}
+
+    def on(self, event: str, handler) -> None:
+        self.handlers[event] = handler
+
+    async def close(self) -> None:
+        self.handlers["disconnected"](self)
+
+
+def test_an_unexpected_disconnect_is_flagged_but_our_own_stop_is_not(monkeypatch, capsys) -> None:
+    """浏览器意外断开（用户关了浏览器、崩溃）→ 告警；stop() 主动关闭时 disconnected 是
+    预期内的 → 不告警，只留 stop() 自己记的那一行结果。"""
+    proxy = BrowserProxy(mode="managed")
+    proxy._browser = _FakeBrowser()
+    proxy._watch_disconnect()
+    proxy._browser.handlers["disconnected"](proxy._browser)        # 意外断开
+    assert capsys.readouterr().out.count("浏览器连接断开") == 1
+
+    async def _close_all():                   # 真实的 close() 同样会触发 disconnected
+        await proxy._browser.close()
+
+    monkeypatch.setattr(proxy, "_close_all", _close_all)
+    assert asyncio.run(proxy.stop()) is True
+    out = capsys.readouterr().out
+    assert "浏览器连接断开" not in out and out.count("浏览器已关闭") == 1
+
+
 def test_shutdown_reaches_sigterm_even_if_the_cleanup_itself_blows_up(monkeypatch, fresh_state):
     """收尾途中抛出任何异常也必须走到 SIGTERM（finally）：否则进程僵死在维护态，而且
     收尾的幂等闩已经落下，信号路径再进来也不会重做。"""

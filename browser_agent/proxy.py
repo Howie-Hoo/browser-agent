@@ -71,6 +71,9 @@ class BrowserProxy(BrowserProxyAI, BrowserProxyTabs, BrowserProxyAuth,
     - attach：经 CDP 附着用户日常浏览器（登录态免费，最小侵入契约见 browser_attach.py）
     """
 
+    # 主动关闭期间 browser 的 disconnected 事件是预期内的：不告警（结果由 stop() 记）
+    _closing = False
+
     def __init__(
         self,
         base_url: str = "http://localhost:3000",
@@ -317,6 +320,7 @@ class BrowserProxy(BrowserProxyAI, BrowserProxyTabs, BrowserProxyAuth,
 
     async def start(self) -> None:
         from playwright.async_api import async_playwright
+        self._closing = False          # 新的一次连接：断连告警重新生效
         self._playwright = await async_playwright().start()
         if self.mode == "attach":
             await self._start_attached()
@@ -324,7 +328,7 @@ class BrowserProxy(BrowserProxyAI, BrowserProxyTabs, BrowserProxyAuth,
             await self._start_managed()
 
         context = self._contexts["default"]
-        self._browser.on("disconnected", lambda browser: log("⚠️ 浏览器连接断开！"))
+        self._watch_disconnect()
         await self._register_page(context, "default", label="default")
         if self.mode == "attach":
             # 完整启动成功（默认页注册完毕）才落 pin：半启动失败不留幽灵 pin，
@@ -336,6 +340,12 @@ class BrowserProxy(BrowserProxyAI, BrowserProxyTabs, BrowserProxyAuth,
         else:
             log(f"浏览器已启动 [{'无头' if self.headless else '有头'}] "
                 f"{self.viewport['width']}x{self.viewport['height']}")
+
+    def _watch_disconnect(self) -> None:
+        """意外断连才告警（用户关了浏览器、浏览器崩溃）；stop() 主动关闭时
+        disconnected 是预期内的，结果由 stop() 记，这里不出声。"""
+        self._browser.on("disconnected", lambda _browser: None if self._closing
+                         else log("⚠️ 浏览器连接断开！"))
 
     def _managed_launch_args(self) -> dict:
         """Chromium 启动参数。沙箱默认开启：本服务就是用来访问任意网站的，
@@ -441,6 +451,7 @@ class BrowserProxy(BrowserProxyAI, BrowserProxyTabs, BrowserProxyAuth,
         被受理，服务却卡在关浏览器这一步，永久停在维护态、拒绝一切请求。所以限时
         等待；放弃之后残留的进程由服务端按记录在案的进程树回收（records 模块）。
         """
+        self._closing = True           # 主动关闭：disconnected 事件不再告警
         try:
             await asyncio.wait_for(self._close_all(), timeout=BROWSER_STOP_SEC)
             # 关没关只有这里知道：日志记在这一层、只记一次（调用方不再重复）。
