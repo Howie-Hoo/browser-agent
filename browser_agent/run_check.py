@@ -4,8 +4,8 @@
 浏览器快捷检验 (Browser Quick Check)
 通过浏览器代理服务执行预设检验套件。
 
-用法：
-  python -m browser_agent.run_check [类型] [--url=http://...] [--port=7788] [--headless]
+入口：`browser-agent-client check <类型>` 或 `POST /check`（由 executor.execute_check
+调用；本模块没有命令行入口）。
 
 类型：
   full      全页截图（默认）
@@ -13,7 +13,8 @@
   dom       DOM 结构报告
   perf      性能报告
   a11y      可访问性检查
-  interact  基础交互检验
+  interact  基础交互检验：点击首个可见的输入框并滚动页面——会改动页面状态
+            （可能是提交按钮 / 复选框），其余类型只读
   all       全量检验
 """
 import sys
@@ -31,7 +32,7 @@ def _ts() -> str:
 
 
 # ─────────────────────────────────────────────────────────
-# 检验函数（由 server.py 调用）
+# 检验函数（由 executor.execute_check 调用）
 # ─────────────────────────────────────────────────────────
 
 async def check_full_screenshot(proxy: BrowserProxy, out_dir: str) -> str:

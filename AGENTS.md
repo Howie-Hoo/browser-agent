@@ -59,8 +59,8 @@ Python ≥ 3.10；Windows / macOS / Linux 三平台同一套代码，
   多实例下只动目标实例 + `--orphans-only` 兜底模式；绝不按进程名全局查杀）→
   `browser_agent/cleanup.py`（命令行入口 `browser-agent-cleanup`）
 - 预设检验套件（`check full|panels|dom|perf|a11y|interact|all`：经运行态与 BrowserProxy
-  做截图 / DOM / 性能 / 可访问性 / 交互的只读检验；`CHECK_TYPES` 同时约束 `/check` 的
-  入参）→ `browser_agent/run_check.py`
+  做截图 / DOM / 性能 / 可访问性 / 交互检验，`interact` 会点击首个可见输入框并滚动
+  页面；`CHECK_TYPES` 同时约束 `/check` 的入参）→ `browser_agent/run_check.py`
 
 依赖方向是单向的：`instance` ← `app_state` ← `executor` ← `routes` ← `shutdown` ← `server`；
 `records` / `proc_tree` / `config` / `http_guard` / `logs` / `utils` 各自只被下游引用。
@@ -133,7 +133,8 @@ HOME，并对该端口上的服务先关停、再以 attach 模式重启——�
 
 - **新式授权链路**（chrome://inspect 开关，弹框只能人点）：`browser-agent-client
   attach <日常浏览器目录> --port=18870` → 浏览器弹授权框 → 点「允许」→ CLI 退出码 0 +
-  “浏览器已附着 ✓”；**不点** → 2s 授权提示 + 20s 窗口超时 → 退出码 2 且服务
+  “浏览器已附着 ✓”；**不点** → 触发连接的请求返回或超时后（约 5s）出现授权提示，
+  窗口 `BROWSER_AGENT_ATTACH_READY_SEC`（默认 20s）超时 → 退出码 2 且服务
   存活（`browser_active: false`）；重跑 attach → 再弹框 → 点允许 → 0。全程只操作
   自建标签页（空白自建页会被自动导航到 base_url，注意传 `--url` 或知悉此行为）。
 - **授权点得慢**：CLI 在 20s 窗口放弃后（退出码 2），服务端仍会等到连接超时
@@ -165,15 +166,15 @@ Chrome 实例（`--remote-debugging-port=0` 自管端口），不碰用户日常
   `list_processes` / `terminate_tree` 直接判失败。要验证回收链本身的用例标
   `real_reaper` 才拿回真函数，且只动测试自己起的进程。
 - **单测不起真的 Playwright driver / 浏览器**（conftest 全局禁止 `async_playwright()`）：
-  不打桩的用例会走到真实 `ensure_proxy`，在桌面上弹出有头浏览器窗口。
-  需要它的用例自己打桩替身（盖在闸上）。
+  不走替身的用例在这道闸上直接判失败——没有这道闸，它会真的拉起浏览器，
+  在桌面上弹出有头浏览器窗口。需要它的用例自己打桩替身（盖在闸上）。
 - E2E 里实例记录的路径要按**用例自己的临时 HOME** 拼：`records.path_for` 解析的是
   pytest 进程的 `BROWSER_AGENT_HOME`（没设就是用户的真实目录）。
 - E2E 起的服务一律显式清理；用例中途失败留下的监听要按实例身份（临时 HOME + 测试
   端口段）优雅关掉，不按名查杀。
 - **手工探针 / 临时验证脚本与用例同一纪律**：pytest 之外起的服务同样要隔离——临时
   `BROWSER_AGENT_HOME` + 显式的非默认端口 + **无头** + 用完即关。会自动拉起服务的子命令
-  （`run` / `check` / `reset` …）同样要带 `--headless`：漏了它，自动拉起的服务会在桌面
+  （`start` / `run` / `check` …）同样要带 `--headless`：漏了它，自动拉起的服务会在桌面
   上开一个有头浏览器窗口。不要在 `python -c` 里进程内调用入口函数：
   `server.main` 的空参数就是「按默认值启动」，会占住 7788 并拉起有头浏览器；
   `cleanup.main` 的空参数是对配置端口上的实例做一次完整清理。把排查 / 评审委派给
@@ -305,7 +306,7 @@ scripts/release.sh          # 预检 → 版本一致性 → 单测 → tag → 
   主动清缓存，进程外的手改靠目录 mtime 键兜底。
 - **关停不断链**（谁拉起谁清理，落在服务内部的三处）：
   - `BrowserProxy.stop()` **限时**并返回布尔：driver 挂死时 Playwright 的 close 永不
-    返回，关停会卡在关浏览器这一步、永久停在维护态。等待上限
+    返回——不限时的话，关停会卡在关浏览器这一步、永久停在维护态。等待上限
     `utils.BROWSER_STOP_SEC`；放弃后返回 False，不抛。
   - SIGTERM 在 `do_shutdown` 的 `finally` 里：收尾途中抛出任何异常也必须走到它——
     否则进程僵死在维护态，而收尾的幂等闩已经落下，信号路径再进来也不会重做。

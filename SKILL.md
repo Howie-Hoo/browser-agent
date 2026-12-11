@@ -200,8 +200,9 @@ Chromium 单实例常驻数百 MB 内存；低配机器余量不足时强行启�
 
 **连接授权与空闲回收**：Chrome 新式开关（chrome://inspect 勾选）下，**每条新调试连接
 都要用户在浏览器里点一次允许**——因此服务采用长驻单连接：附着时点一次，之后所有操作
-复用；client 的 `start`/`attach` 在 attach 模式会等浏览器真正连上（2s 未连上即打印
-授权提示，窗口 `BROWSER_AGENT_ATTACH_READY_SEC` 默认 20s；超时**不杀服务**，CLI 退出码
+复用；client 的 `start`/`attach` 在 attach 模式会等浏览器真正连上（未连上即打印授权
+提示——提示出现在触发连接的请求返回或超时之后，约 5s；窗口
+`BROWSER_AGENT_ATTACH_READY_SEC` 默认 20s；超时**不杀服务**，CLI 退出码
 2 告知需要用户动作，处理完下一个请求自动重试）。attach 目标不可用（开关没开 / 端点
 死）时会直接带原因返回，原因同时在 `/status` 的 `browser_error` 里。空闲回收
 （`BROWSER_AGENT_IDLE_SHUTDOWN_SEC`，默认 900s，0=禁用）在 attach 模式

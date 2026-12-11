@@ -38,7 +38,8 @@ def log_path(port: int) -> str:
 def activate(port: int) -> str:
     """服务进程专属：为本实例（按端口）初始化滚动文件日志（幂等），返回日志文件路径。
 
-    级别由 BROWSER_AGENT_LOG_LEVEL 控制（默认 INFO，DEBUG 可看全部细节）。
+    级别由 BROWSER_AGENT_LOG_LEVEL 控制（DEBUG / INFO / WARNING / ERROR / CRITICAL；
+    默认 INFO，坏值回 INFO）。
     失败不致命：目录不可写时退化为仅 stderr，服务照常运行。
     """
     global _LOGGER

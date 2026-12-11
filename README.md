@@ -174,7 +174,7 @@ pip install git+https://github.com/Howie-Hoo/browser-agent && playwright install
 | `BROWSER_AGENT_IDLE_SHUTDOWN_SEC` | 900 | 全会话空闲多久回收（秒，0 = 禁用，改动即时生效）：managed 关浏览器；attach 只关自建标签页、**连接保持**（断连需用户重新授权） |
 | `BROWSER_AGENT_TAB_IDLE_SEC` | 1800 | 自建标签页空闲多久自动关闭（秒，0 = 禁用）；收养页、各会话 active 页、在途批会话名下的页除外；批完成后事件驱动扫描 + 心跳兜底 |
 | `BROWSER_AGENT_REPORT_DIR` | 仓库 temp/（安装后为当前目录 temp/） | 执行报告 / 截图 / 元素截图的输出目录（一律返回绝对路径） |
-| `BROWSER_AGENT_LOG_LEVEL` | INFO | 服务全生命周期日志级别（DEBUG 看全部细节；日志在 `~/.browser-agent/logs/server-<端口>.log`，每个实例一份） |
+| `BROWSER_AGENT_LOG_LEVEL` | INFO | 服务全生命周期日志级别（DEBUG / INFO / WARNING / ERROR / CRITICAL；日志在 `~/.browser-agent/logs/server-<端口>.log`，每个实例一份） |
 | `BROWSER_AGENT_CONFIG` | — | 配置文件路径覆盖 |
 | `BROWSER_AGENT_HOME` | `~/.browser-agent` | 用户数据根目录（profiles / 站点经验 / 状态 / 下载） |
 | `BROWSER_AGENT_MODE` | — | `attach` / `managed`；不设时：配置了（或上次 attach 记住了）附着目标就是 attach |
