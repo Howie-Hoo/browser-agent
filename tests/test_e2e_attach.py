@@ -84,6 +84,18 @@ def _open_user_tab(chrome: dict, pages: str, name: str) -> str:
     raise AssertionError(f"标签页 {url} 未在 20s 内带上标题")
 
 
+def _wait_for_title(s: Service, title: str, timeout: float = 30.0) -> None:
+    """等服务这边读得到这个标题再往下走。按标题指认靠的是服务去读标题（每个页各限 3 秒），
+    机器忙的时候会读成空串——DevTools 那边早有标题了也一样。list_user_tabs 不开页。"""
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        listed = ok_step(s.run([{"action": "list_user_tabs"}], sid="title-probe"), 0)
+        if any(t.get("title") == title for t in listed["tabs"]):
+            return
+        time.sleep(0.3)
+    raise AssertionError(f"服务在 {timeout:.0f}s 内读不到标题 {title!r}")
+
+
 # ── 连接与状态 ────────────────────────────────────────────
 
 def test_connecting_leaves_the_users_tabs_untouched(svc, chrome):
@@ -234,6 +246,7 @@ def test_adopting_an_existing_tab_opens_nothing_and_navigates_nowhere(svc, chrom
     也不替它导航。收养只管这一批：批一结束那一页就与会话脱钩，同一会话下一个批没有
     再指认时另开自己的一页（不落在用户的那一页上），再指认一次才回到它上面。"""
     second = _open_user_tab(chrome, pages, "adopt-me")
+    _wait_for_title(svc, "adopt-me")
     before = len(_browser_tabs(chrome))
     commands = [{"action": "adopt_tab", "title": "adopt-me"}, {"action": "get_url"}, {"action": "get_title"}]
     r = svc.run(commands, sid="adopt-keyword")
@@ -319,6 +332,7 @@ def test_re_adopting_a_user_tab_does_not_stack_network_listeners(pages):
     try:
         s.start()
         _open_user_tab(chrome, pages, "net-probe")
+        _wait_for_title(s, "net-probe")
         counts = []
         for n in range(2):
             r = s.run([{"action": "adopt_tab", "title": "net-probe", "name": "probe"},
