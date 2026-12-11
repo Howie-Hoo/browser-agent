@@ -8,6 +8,7 @@
 """
 import dataclasses
 import os
+import re
 import sys
 from pathlib import Path
 
@@ -136,6 +137,27 @@ def test_broken_config_fails_fast_with_a_pointing_message(isolated, isolated_hom
     with pytest.raises(cfg.ConfigError) as e:
         cfg.resolve_config()
     assert fragment in str(e.value) and str(path) in str(e.value)
+
+
+def test_config_errors_never_echo_a_password(isolated, isolated_home) -> None:
+    """校验报错会进 stderr 和日志文件：口令类型的配置项写错了，只说哪一项不对、不回显取值；
+    YAML 语法错只说问题与行列，不带出错那一行的内容（那一行可能就是口令）。"""
+    _user_yaml(isolated_home, 'proxy: {server: "http://proxy:8080", password: 123456}')
+    with pytest.raises(cfg.ConfigError) as e:
+        cfg.resolve_config()
+    assert "proxy.password 应为字符串" in str(e.value) and "123456" not in str(e.value)
+    assert "<已隐藏>" in str(e.value)
+
+    _user_yaml(isolated_home, 'server: {port: 7001}\nproxy:\n  password: "S3cret-Passw0rd\n')   # 引号没闭合
+    with pytest.raises(cfg.ConfigError) as e:
+        cfg.resolve_config()
+    assert "不是合法 YAML" in str(e.value) and re.search(r"第 \d+ 行第 \d+ 列", str(e.value))
+    assert "S3cret" not in str(e.value)
+    # 不涉及口令的取值照旧回显——那是定位问题最直接的信息
+    _user_yaml(isolated_home, "server: {port: 7001}\nbrowser: {slow_mo: fast}\n")
+    with pytest.raises(cfg.ConfigError) as e:
+        cfg.resolve_config()
+    assert "'fast'" in str(e.value)
 
 
 def test_empty_config_file_means_defaults(isolated, isolated_home) -> None:

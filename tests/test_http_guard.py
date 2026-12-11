@@ -124,9 +124,27 @@ def test_range_and_choice_fields_say_what_is_wrong_too() -> None:
     bad_url = body_rejection("POST", "/session/start",
                              {"session_id": "s", "base_url": "localhost:3000"})[1]
     assert "要以 http://" in bad_url and "localhost" not in bad_url      # 提示怎么改，不回显取值
-    # 类型本身就不对的仍是通用报文
-    for body in ({"session_id": "s", "viewport_w": "wide"}, {"session_id": "s", "headless": "false"}):
-        assert body_rejection("POST", "/session/start", body)[1].endswith("，收到「字符串」")
+    # 类型本身就不对的仍是通用报文（枚举收到非字符串也一样）
+    for route, body, received in (
+            (("POST", "/session/start"), {"session_id": "s", "viewport_w": "wide"}, "字符串"),
+            (("POST", "/session/start"), {"session_id": "s", "headless": "false"}, "字符串"),
+            (("POST", "/check"), {"type": 5}, "整数")):
+        assert body_rejection(*route, body)[1].endswith(f"，收到「{received}」"), body
+
+
+def test_bad_base_url_hint_matches_what_is_actually_wrong() -> None:
+    """地址的提示要对症：已经带了协议头的，不能再被告知「要以 http:// 开头」。"""
+    def hint(url: str) -> str:
+        return body_rejection("POST", "/session/start", {"session_id": "s", "base_url": url})[1]
+
+    assert "要以 http://" in hint("localhost:3000")
+    assert "前后不能留空白" in hint(" http://a.example ")
+    for url in ("http://", "https://", "http:///path", "http://[::1"):
+        assert "主机名" in hint(url), url
+    for url in ("file:", "data:"):
+        assert "冒号后面要有内容" in hint(url), url
+    assert body_rejection("POST", "/session/start",
+                          {"session_id": "s", "base_url": "http://a.example"}) is None
 
 
 def test_unknown_field_is_rejected_with_the_allowed_list() -> None:

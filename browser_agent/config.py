@@ -87,9 +87,24 @@ def _is_absolute_url(value: Any) -> bool:
     return bool(value.split(":", 1)[1])
 
 
-_URL = _Spec("完整的绝对地址（http:// https:// file: data:）", _is_absolute_url,
-             detail=lambda v: "地址要以 http:// 、https:// 、file: 或 data: 开头，前后不留空白"
-             if isinstance(v, str) else "")
+_URL_SCHEMES = ("http", "https", "file", "data")
+
+
+def _url_problem(value: Any) -> str:
+    """地址不合格的原因（只说哪里不对，不回显取值）。"""
+    if not isinstance(value, str):
+        return ""
+    if value != value.strip():
+        return "地址前后不能留空白"
+    scheme = value.split(":", 1)[0].lower()
+    if scheme not in _URL_SCHEMES:
+        return "地址要以 http:// 、https:// 、file: 或 data: 开头"
+    if scheme in ("http", "https"):
+        return "协议头后面要有主机名（如 http://example.com；IPv6 地址要写在方括号里）"
+    return "冒号后面要有内容（如 file:///path/to/file、data:text/html,<h1>hi</h1>）"
+
+
+_URL = _Spec("完整的绝对地址（http:// https:// file: data:）", _is_absolute_url, detail=_url_problem)
 
 FIELDS: dict = {
     "port": _int_range(1, 65535),
@@ -199,8 +214,14 @@ def config_file_path() -> str:
     return ""
 
 
+# 名字像口令 / 令牌的配置项：校验报错不回显取值——报错会进 stderr 和日志文件
+_SECRET_KEY_PARTS = ("password", "secret", "token")
+
+
 def _reject(where: str, path: str, value: Any, spec: _Spec) -> None:
-    raise ConfigError(f"{where}：{path} 应为{spec.typ}，收到 {value!r}")
+    key = path.rsplit(".", 1)[-1].lower()
+    shown = "<已隐藏>" if any(part in key for part in _SECRET_KEY_PARTS) else repr(value)
+    raise ConfigError(f"{where}：{path} 应为{spec.typ}，收到 {shown}")
 
 
 def _walk_table(table: Any, keys: Mapping, where: str, path: str, out: dict) -> None:
@@ -225,6 +246,16 @@ def _type_name(value: Any) -> str:
     return "数组" if isinstance(value, list) else type(value).__name__
 
 
+def _yaml_error_summary(error: yaml.YAMLError) -> str:
+    """YAML 语法错的一句话原因：只说问题与行列，不带出错那一行的内容——配置文件里
+    可能有代理口令，报错会进 stderr 和日志文件。"""
+    problem = getattr(error, "problem", None)
+    mark = getattr(error, "problem_mark", None)
+    if problem and mark is not None:
+        return f"{problem}（第 {mark.line + 1} 行第 {mark.column + 1} 列）"
+    return str(error)
+
+
 def load_config_file(path: str) -> dict:
     """读配置文件 → {字段: 值}。YAML 语法错、未知键、类型不对都抛 ConfigError。"""
     if not path:
@@ -237,7 +268,7 @@ def load_config_file(path: str) -> dict:
     try:
         table = yaml.safe_load(raw)
     except yaml.YAMLError as e:
-        raise ConfigError(f"配置文件 {path} 不是合法 YAML：{e}") from None
+        raise ConfigError(f"配置文件 {path} 不是合法 YAML：{_yaml_error_summary(e)}") from None
     if table is None:
         return {}
     out: dict = {}

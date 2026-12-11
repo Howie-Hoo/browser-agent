@@ -68,25 +68,47 @@ _RUN_INPUT_SHAPE = ('run 的入参是命令数组（[{"action": …}, …]）或
                     '每条命令都要有非空字符串的 action')
 
 
+# 像文件路径（或一个裸单词）的文本才在报错里回显：写坏的命令数组必然带着这些结构字符，
+# 它的内容里可能有口令
+_PATH_LIKE_FORBIDDEN = set('{}[]",')
+_MAX_ECHOED_PATH = 260
+
+
+def _looks_like_path(text: str) -> bool:
+    return len(text) <= _MAX_ECHOED_PATH and not any(ch in _PATH_LIKE_FORBIDDEN for ch in text)
+
+
+def _read_batch_file(path: str) -> Any:
+    """读命令批文件：带 BOM 的也认——记事本写出的 UTF-8 带 BOM，PowerShell 5.1 的重定向
+    写的是 UTF-16。按 BOM 判断编码，其余按 UTF-8。"""
+    with open(path, "rb") as f:
+        raw = f.read()
+    encoding = "utf-16" if raw[:2] in (b"\xff\xfe", b"\xfe\xff") else "utf-8-sig"
+    return json.loads(raw.decode(encoding))
+
+
 def _load_commands(text: str) -> Any:
     """`run` 的文本入参 → 解析出的 JSON：以 { 或 [ 开头的按内联 JSON，其余按文件路径。
 
     分两种写法是为了把话说清楚：打错的路径当成 JSON 去解析，报出来是一句
     「Expecting value: line 1 column 1」，看不出其实是文件不存在。反过来，顶层是标量的
     JSON（true / 5 / null）原样返回，由调用方按类型报——说成「文件不存在」是误导。
+    报错只回显像路径的文本：像是写坏的命令数组（丢了开头的括号…）的那种，内容里
+    可能有口令，只说 JSON 错在哪一行哪一列。
     """
+    text = text.strip("\ufeff").strip()          # 复制粘贴来的内联 JSON 前面可能带 BOM
     if not text:
         raise CommandInputError(f"run 的入参为空。{_RUN_INPUT_SHAPE}")
     if not text.startswith(("{", "[")) or os.path.isfile(text):
         if not os.path.isfile(text):
             try:
                 return json.loads(text)
-            except ValueError:
-                raise CommandInputError(f"命令批文件不存在：{text}。{_RUN_INPUT_SHAPE}") from None
+            except ValueError as e:
+                if _looks_like_path(text):
+                    raise CommandInputError(f"命令批文件不存在：{text}。{_RUN_INPUT_SHAPE}") from None
+                raise CommandInputError(f"命令批不是合法 JSON（{e}）。{_RUN_INPUT_SHAPE}") from None
         try:
-            # utf-8-sig：带 BOM 的文件也认（Windows 的记事本 / PowerShell 写出的 JSON 常带）
-            with open(text, "r", encoding="utf-8-sig") as f:
-                return json.load(f)
+            return _read_batch_file(text)
         except OSError as e:
             raise CommandInputError(f"命令批文件读不了：{text}（{e}）") from None
         except ValueError as e:

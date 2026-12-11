@@ -495,7 +495,9 @@ def _untouching_client(monkeypatch: pytest.MonkeyPatch) -> "ba_client.BrowserAge
     ([{"action": 3}], "第 1 条的 action 不是非空字符串"),
     ([], "命令数组为空"),
     ("{bad json", "不是合法 JSON"),
+    ('"action": "fill", "value": "S3cret-Passw0rd"}', "不是合法 JSON"),   # 丢了开头的括号：按 JSON 报
     ("/no/such/batch.json", "命令批文件不存在"),
+    ("my batch.json", "命令批文件不存在：my batch.json"),   # 带空格的路径：照旧回显它
     ("get_title", "命令批文件不存在"),          # 裸单词：既不是文件也不是 JSON
     ("true", "顶层必须是 JSON 数组或对象"),      # 合法 JSON、顶层是标量：不能说成「文件不存在」
     ("   ", "入参为空"),
@@ -509,11 +511,23 @@ def test_run_rejects_a_bad_batch_before_touching_the_service(
     assert isinstance(raised.value, ValueError)      # 一直是「入参解析失败抛 ValueError」，老调用方照旧
 
 
+def test_a_broken_inline_batch_is_never_echoed_in_the_error(monkeypatch, isolated_home) -> None:
+    """没以 { 或 [ 开头的写坏的命令数组（丢了开头的括号、或前面带了不可见的字符）：内容里
+    可能有口令，报错只说 JSON 错在哪一行哪一列，不回显它——像路径的文本才回显。"""
+    c = _untouching_client(monkeypatch)
+    for broken in ('"action": "fill", "value": "S3cret-Passw0rd"}',
+                   chr(0x200B) + '{"action": "fill", "value": "S3cret-Passw0rd"}'):
+        with pytest.raises(ba_client.CommandInputError) as raised:
+            c.run(broken)
+        assert "S3cret" not in str(raised.value) and "不是合法 JSON" in str(raised.value)
+
+
 @pytest.mark.parametrize("commands, expected", [
     ([{"action": "get_title"}, {"action": "get_url"}], [{"action": "get_title"}, {"action": "get_url"}]),
     ({"action": "get_title"}, [{"action": "get_title"}]),
     ('[{"action":"get_title"}]', [{"action": "get_title"}]),
     ('  {"action":"get_title"}  ', [{"action": "get_title"}]),
+    (chr(0xFEFF) + '[{"action":"get_title"}]', [{"action": "get_title"}]),   # 复制粘贴来的，前面带 BOM
 ])
 def test_run_accepts_an_array_a_single_command_or_inline_json(monkeypatch, isolated_home,
                                                               commands, expected) -> None:
@@ -537,12 +551,15 @@ def test_run_accepts_a_json_file_and_names_a_broken_one(monkeypatch, isolated_ho
     single = tmp_path / "one.json"
     single.write_text('{"action": "get_url"}', encoding="utf-8")
     with_bom = tmp_path / "bom.json"
-    with_bom.write_text('[{"action": "get_title"}]', encoding="utf-8-sig")   # 记事本 / PowerShell 写出的
+    with_bom.write_text('[{"action": "get_title"}]', encoding="utf-8-sig")   # 记事本写出的
+    utf16 = tmp_path / "ps.json"
+    utf16.write_bytes('[{"action": "get_url"}]'.encode("utf-16"))            # PowerShell 5.1 的重定向写出的
     broken = tmp_path / "broken.json"
     broken.write_text("{not json", encoding="utf-8")
     assert c._parse_commands(str(batch)) == [{"action": "get_title"}]
     assert c._parse_commands(str(single)) == [{"action": "get_url"}]
     assert c._parse_commands(str(with_bom)) == [{"action": "get_title"}]
+    assert c._parse_commands(str(utf16)) == [{"action": "get_url"}]
     with pytest.raises(ba_client.CommandInputError, match="不是合法 JSON"):
         c._parse_commands(str(broken))
 

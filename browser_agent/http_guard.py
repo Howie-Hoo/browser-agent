@@ -127,7 +127,7 @@ def Bool() -> Field:
 
 def Enum(*values: str) -> Field:
     return Field(" / ".join(values), lambda v: v in values,
-                 detail=lambda v: f"取值不在上面的可选项里（收到{utils.json_type_name(v)}）")
+                 detail=lambda v: "取值不在上面的可选项里" if isinstance(v, str) else "")
 
 
 def _is_commands(value: Any) -> bool:
