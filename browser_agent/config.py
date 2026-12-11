@@ -43,14 +43,23 @@ class ConfigError(ValueError):
 
 # ── 字段规格（类型与取值范围的唯一事实来源）──────────────────
 
+def _no_detail(value: Any) -> str:
+    """没有可补的：用通用的类型报文。"""
+    return ""
+
+
 @dataclass(frozen=True)
 class _Spec:
     typ: str                              # 展示给用户的类型说明
     check: Callable[[Any], bool]
+    # 类型对、取值不对时补的一句（HTTP 400 的报文用；返回空串 = 用通用的类型报文）。
+    # 只说取值哪里不对，不回显取值——配置文件里的口令、请求体里的登录命令都可能经过这里
+    detail: Callable[[Any], str] = _no_detail
 
 
 def _int_range(lo: int, hi: int) -> _Spec:
-    return _Spec(f"{lo}–{hi} 的整数", lambda v: type(v) is int and lo <= v <= hi)
+    return _Spec(f"{lo}–{hi} 的整数", lambda v: type(v) is int and lo <= v <= hi,
+                 detail=lambda v: "收到的整数不在该范围内" if type(v) is int else "")
 
 
 _BOOL = _Spec("布尔值（true / false）", lambda v: isinstance(v, bool))
@@ -78,7 +87,9 @@ def _is_absolute_url(value: Any) -> bool:
     return bool(value.split(":", 1)[1])
 
 
-_URL = _Spec("完整的绝对地址（http:// https:// file: data:）", _is_absolute_url)
+_URL = _Spec("完整的绝对地址（http:// https:// file: data:）", _is_absolute_url,
+             detail=lambda v: "地址要以 http:// 、https:// 、file: 或 data: 开头，前后不留空白"
+             if isinstance(v, str) else "")
 
 FIELDS: dict = {
     "port": _int_range(1, 65535),

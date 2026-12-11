@@ -234,7 +234,7 @@ def json_type_name(value: Any) -> str:
 
 
 def looks_wrapped(item: Any) -> bool:
-    """命令批的一条长得像「把整个请求体当成了命令」：没有 action、只有 commands。"""
+    """命令批的一条长得像「把整个请求体当成了命令」：没有 action，却有 commands。"""
     return isinstance(item, dict) and "action" not in item and "commands" in item
 
 
@@ -247,7 +247,7 @@ def command_shape_problem(item: Any, index: int) -> str:
         return f"第 {index} 条不是命令对象（是一个{json_type_name(item)}，命令必须是对象）"
     if "action" not in item:
         if looks_wrapped(item):
-            return f"第 {index} 条不是命令对象（没有 action，只有 commands）——{WRAPPED_COMMANDS_HINT}"
+            return f"第 {index} 条不是命令对象（缺 action，带着 commands 键）——{WRAPPED_COMMANDS_HINT}"
         return f"第 {index} 条不是命令对象（缺 action）"
     action = item["action"]
     if not isinstance(action, str) or not action:

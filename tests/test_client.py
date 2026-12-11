@@ -496,6 +496,8 @@ def _untouching_client(monkeypatch: pytest.MonkeyPatch) -> "ba_client.BrowserAge
     ([], "命令数组为空"),
     ("{bad json", "不是合法 JSON"),
     ("/no/such/batch.json", "命令批文件不存在"),
+    ("get_title", "命令批文件不存在"),          # 裸单词：既不是文件也不是 JSON
+    ("true", "顶层必须是 JSON 数组或对象"),      # 合法 JSON、顶层是标量：不能说成「文件不存在」
     ("   ", "入参为空"),
     (None, "顶层必须是 JSON 数组或对象"),
 ])
@@ -519,16 +521,28 @@ def test_run_accepts_an_array_a_single_command_or_inline_json(monkeypatch, isola
     assert c._parse_commands(commands) == expected
 
 
+def test_a_wrapped_command_inside_a_real_array_keeps_its_position(monkeypatch, isolated_home) -> None:
+    """包了一层的那一条出现在一个正经的命令数组里（第 2 条）：说的是「第 2 条」，不能整句
+    换成「入参多包了一层」——入参本来就是命令数组，调用方按那句话无从改起。"""
+    c = _untouching_client(monkeypatch)
+    with pytest.raises(ba_client.CommandInputError) as raised:
+        c.run([{"action": "get_title"}, {"commands": [{"action": "get_url"}]}])
+    assert "第 2 条不是命令对象" in str(raised.value) and "多包了一层" not in str(raised.value)
+
+
 def test_run_accepts_a_json_file_and_names_a_broken_one(monkeypatch, isolated_home, tmp_path) -> None:
     c, _ = _client(monkeypatch, [_ON])
     batch = tmp_path / "batch.json"
     batch.write_text('[{"action": "get_title"}]', encoding="utf-8")
     single = tmp_path / "one.json"
     single.write_text('{"action": "get_url"}', encoding="utf-8")
+    with_bom = tmp_path / "bom.json"
+    with_bom.write_text('[{"action": "get_title"}]', encoding="utf-8-sig")   # 记事本 / PowerShell 写出的
     broken = tmp_path / "broken.json"
     broken.write_text("{not json", encoding="utf-8")
     assert c._parse_commands(str(batch)) == [{"action": "get_title"}]
     assert c._parse_commands(str(single)) == [{"action": "get_url"}]
+    assert c._parse_commands(str(with_bom)) == [{"action": "get_title"}]
     with pytest.raises(ba_client.CommandInputError, match="不是合法 JSON"):
         c._parse_commands(str(broken))
 

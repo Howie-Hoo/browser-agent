@@ -115,6 +115,20 @@ def test_every_commands_field_gets_the_same_diagnosis() -> None:
     assert body_rejection("POST", "/macro/save", {"name": "m", "commands": []}) is None
 
 
+def test_range_and_choice_fields_say_what_is_wrong_too() -> None:
+    """/check 的类型、/session/start 的配置项：类型对、取值不对时也要把话说完整——
+    「应为「1–10000 的整数」，收到「整数」」和命令数组当年那句一样，等于什么都没说。"""
+    assert "取值不在上面的可选项里" in body_rejection("POST", "/check", {"type": "nope"})[1]
+    out_of_range = body_rejection("POST", "/session/start", {"session_id": "s", "viewport_w": 0})[1]
+    assert out_of_range.endswith("：收到的整数不在该范围内")
+    bad_url = body_rejection("POST", "/session/start",
+                             {"session_id": "s", "base_url": "localhost:3000"})[1]
+    assert "要以 http://" in bad_url and "localhost" not in bad_url      # 提示怎么改，不回显取值
+    # 类型本身就不对的仍是通用报文
+    for body in ({"session_id": "s", "viewport_w": "wide"}, {"session_id": "s", "headless": "false"}):
+        assert body_rejection("POST", "/session/start", body)[1].endswith("，收到「字符串」")
+
+
 def test_unknown_field_is_rejected_with_the_allowed_list() -> None:
     """拼错的字段名不该被当成没传：报错里列出该路由的全部可用字段。"""
     status, error, reason = body_rejection(*_RUN, {"commands": [{"action": "get_title"}], "slowmo": 1})

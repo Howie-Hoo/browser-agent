@@ -72,15 +72,20 @@ def _load_commands(text: str) -> Any:
     """`run` 的文本入参 → 解析出的 JSON：以 { 或 [ 开头的按内联 JSON，其余按文件路径。
 
     分两种写法是为了把话说清楚：打错的路径当成 JSON 去解析，报出来是一句
-    「Expecting value: line 1 column 1」，看不出其实是文件不存在。
+    「Expecting value: line 1 column 1」，看不出其实是文件不存在。反过来，顶层是标量的
+    JSON（true / 5 / null）原样返回，由调用方按类型报——说成「文件不存在」是误导。
     """
     if not text:
         raise CommandInputError(f"run 的入参为空。{_RUN_INPUT_SHAPE}")
     if not text.startswith(("{", "[")) or os.path.isfile(text):
         if not os.path.isfile(text):
-            raise CommandInputError(f"命令批文件不存在：{text}（也可以直接给命令数组的 JSON）")
+            try:
+                return json.loads(text)
+            except ValueError:
+                raise CommandInputError(f"命令批文件不存在：{text}。{_RUN_INPUT_SHAPE}") from None
         try:
-            with open(text, "r", encoding="utf-8") as f:
+            # utf-8-sig：带 BOM 的文件也认（Windows 的记事本 / PowerShell 写出的 JSON 常带）
+            with open(text, "r", encoding="utf-8-sig") as f:
                 return json.load(f)
         except OSError as e:
             raise CommandInputError(f"命令批文件读不了：{text}（{e}）") from None
@@ -92,10 +97,10 @@ def _load_commands(text: str) -> Any:
         raise CommandInputError(f"命令批不是合法 JSON（{e}）。{_RUN_INPUT_SHAPE}") from None
 
 
-def _input_error_message(item: Any, problem: str) -> str:
-    """`run` 入参里某一条不合格时的整句原因。最常见的一种多带一句针对性的提示：
-    把 HTTP 请求体的形状照搬过来了（整批命令被包成了一个命令对象）。"""
-    if utils.looks_wrapped(item):
+def _input_error_message(commands: list, problem: str) -> str:
+    """`run` 入参里有不合格的命令时的整句原因。整份入参就是这一个包了的字典时（最常见的
+    一种：把 HTTP 请求体的形状照搬了过来）直接点破；其余保留「第几条、哪里不对」。"""
+    if len(commands) == 1 and utils.looks_wrapped(commands[0]):
         return ('run 的入参多包了一层：直接给命令数组（[{"action": …}, …]）或单条命令对象'
                 '（{"action": …}），不要写成 {"commands": […]}')
     return f"{problem}。{_RUN_INPUT_SHAPE}"
@@ -713,7 +718,7 @@ class BrowserAgentClient:
         for index, item in enumerate(commands, 1):
             problem = utils.command_shape_problem(item, index)
             if problem:
-                raise CommandInputError(_input_error_message(item, problem))
+                raise CommandInputError(_input_error_message(commands, problem))
         return commands
 
 

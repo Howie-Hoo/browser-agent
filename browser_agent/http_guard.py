@@ -25,8 +25,9 @@
    也让调用方拿到一页无意义的 traceback 而不是一句原因。
 5. **字段按路由 schema 校验**（ROUTE_SCHEMAS）：不认识的字段、类型不对、缺
    必填字段一律 400，并写明是哪个字段、应为哪种类型；类型对、内容不对的（命令
-   数组里某一条不是命令对象）再说明是第几条、哪里不对。入口校验完，处理函数
-   拿到的就是可信形状，不必在每个端点里各写一遍防御。
+   数组里某一条不是命令对象、枚举取值不在可选项里、配置项超出范围、地址不带
+   协议头）再说明具体是哪里不对。入口校验完，处理函数拿到的就是可信形状，不必
+   在每个端点里各写一遍防御。
 
 协议级拒绝不走「恒返 200」业务契约（用 400/403/415），便于运维侧一眼区分
 「请求根本不该进来」与「业务执行失败」。
@@ -106,8 +107,9 @@ class Field:
     """请求体字段规格：类型说明（报错时展示）、判定、是否必填。
 
     detail 可选：判定不过时把「具体哪里不对」说完整，返回空串则退回通用的
-    「收到「某类型」」——留给「类型对、内容不对」的字段（命令数组里某一条不合格时，
-    只说「收到「数组」」等于什么都没说）。detail 只说位置与形状，不回显请求体内容。
+    「收到「某类型」」——留给「类型对、内容不对」的字段：命令数组里某一条不合格时，
+    只说「收到「数组」」等于什么都没说；枚举、取值范围、地址格式同理。detail 只说
+    位置与形状，不回显请求体内容。
     """
     typ: str
     check: Callable[[Any], bool]
@@ -124,7 +126,8 @@ def Bool() -> Field:
 
 
 def Enum(*values: str) -> Field:
-    return Field(" / ".join(values), lambda v: v in values)
+    return Field(" / ".join(values), lambda v: v in values,
+                 detail=lambda v: f"取值不在上面的可选项里（收到{utils.json_type_name(v)}）")
 
 
 def _is_commands(value: Any) -> bool:
@@ -155,9 +158,10 @@ def StrOrStrList() -> Field:
 
 
 def Configured(field: str) -> Field:
-    """与配置项同规则的字段（类型与取值范围取自 config.FIELDS——同一份规格，
-    配置文件与请求体不会一边放宽一边收紧）。"""
-    return Field(config.FIELDS[field].typ, config.FIELDS[field].check)
+    """与配置项同规则的字段（类型、取值范围与「取值不对时补的那句」都取自
+    config.FIELDS——同一份规格，配置文件与请求体不会一边放宽一边收紧）。"""
+    spec = config.FIELDS[field]
+    return Field(spec.typ, spec.check, detail=spec.detail)
 
 
 _SESSION = {"session_id": Str(), "owner": Str(), "context": Enum("isolated", "user")}
