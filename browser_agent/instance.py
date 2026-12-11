@@ -25,15 +25,16 @@ STARTED_AT = datetime.now().isoformat(timespec="seconds")
 def running_revision() -> str:
     """核心源码指纹（sha256 前 12 位）；读不到的文件以文件名占位。
 
-    参与指纹的是决定服务运行期行为的模块：其中任何一个变了，在跑的旧服务就与新代码
+    参与指纹的是决定服务运行期行为的全部模块：其中任何一个变了，在跑的旧服务就与新代码
     不一致——/status 的 revision 据此可被识别（升级需重启服务才生效）。"""
     h = hashlib.sha256()
     pkg = os.path.dirname(os.path.abspath(__file__))
-    for name in ("proxy.py", "proxy_ai.py", "proxy_tabs.py", "proxy_auth.py",
-                 "site_patterns.py", "browser_attach.py", "local_search.py",
-                 "user_data.py", "config.py", "http_guard.py", "records.py",
-                 "proc_tree.py", "app_state.py", "executor.py", "routes.py",
-                 "shutdown.py", "server.py", "client.py", "cli.py"):
+    for name in ("proxy.py", "proxy_ai.py", "proxy_tabs.py", "proxy_input.py",
+                 "proxy_auth.py", "site_patterns.py", "browser_attach.py",
+                 "local_search.py", "user_data.py", "config.py", "http_guard.py",
+                 "records.py", "proc_tree.py", "session_pages.py", "app_state.py",
+                 "executor.py", "run_check.py", "routes.py", "shutdown.py",
+                 "server.py", "client.py", "cli.py", "logs.py", "utils.py"):
         try:
             with open(os.path.join(pkg, name), "rb") as f:
                 h.update(f.read())
