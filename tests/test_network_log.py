@@ -12,7 +12,8 @@ import sys
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
 from browser_agent import proxy_network  # noqa: E402  网络记录所在的模块
-from browser_harness import actions, run_batch, wired  # noqa: E402  台架（与惰性建页的用例共用）
+from browser_agent import routes  # noqa: E402  HTTP 处理函数
+from browser_harness import actions, post, run_batch, wired  # noqa: E402  台架（与惰性建页的用例共用）
 import fake_browser  # noqa: E402
 from fake_browser import Browser, patch_playwright  # noqa: E402
 
@@ -110,7 +111,8 @@ def test_a_page_takes_its_record_with_it_when_it_closes(monkeypatch):
     _respond(page, "https://x.example/api/one", res_body="{}")
     assert len(proxy._network["s::work"]) == 1
     assert run_batch([{"action": "close_tab", "name": "work"}])["ok"]
-    assert "s::work" not in proxy._network
+    assert "s::work" not in proxy._network and page.listeners("response") == []
+    assert "s::work" not in proxy._network_listeners
     _respond(page, "https://x.example/api/two", res_body="{}")     # 页关掉之后才到的响应
     assert proxy._network == {}
 
@@ -219,3 +221,42 @@ def test_without_a_current_page_the_har_file_is_read_if_it_exists(monkeypatch, t
     assert _analyze() == {"ok": True, "source": "har", "total_apis": 1,
                           "api_calls": [{"url": "https://x.example/api/a", "method": "GET", "status": 200,
                                          "req_body": "q=1", "res_body": '{"ok":1}'}]}
+
+
+# ── 页注销时撤掉监听器：不残留、不叠加 ─────────────────────────────
+
+def test_re_adopting_the_same_user_tab_does_not_stack_listeners(monkeypatch):
+    """attach：收养只管一批，批结束就摘掉挂在用户标签页上的监听。同一个标签页被再次收养
+    （哪怕键同名）时页上只有一个监听——Playwright 的事件监听是追加的，不摘会越挂越多，
+    一次响应记多份。"""
+    state, proxy = _recording(monkeypatch, mode="attach")
+    inbox = proxy._contexts["default"].add_page("https://mail.example/inbox")
+
+    async def _adopt_then_read():
+        await state.ensure_session("s")
+        async with state.session_batch("s"):
+            await proxy._dispatch({"action": "adopt_tab", "url": "mail.example", "name": "inbox"})
+            inbox.respond("https://mail.example/api/unread", res_body="{}")
+            for _ in range(3):
+                await asyncio.sleep(0)
+            return await proxy.analyze_network(), len(inbox.listeners("response"))
+
+    out, listeners = asyncio.run(_adopt_then_read())
+    assert out["total_apis"] == 1 and listeners == 1
+    assert inbox.listeners("response") == []                   # 批结束：监听摘掉了
+    out, listeners = asyncio.run(_adopt_then_read())          # 同名再收养一次
+    assert out["total_apis"] == 1 and listeners == 1
+    assert inbox.listeners("response") == []
+
+
+def test_reregistering_a_key_on_a_new_page_removes_the_old_listener(monkeypatch):
+    """/session/reset 把会话的页键换成新的一页：旧页上的监听撤掉，新页上只有一个。"""
+    state, proxy = _recording(monkeypatch)
+    assert run_batch([{"action": "get_url"}])["ok"]
+    old = proxy._pages["s"]
+    assert len(old.listeners("response")) == 1
+    out = post(routes.handle_session_reset, {"session_id": "s"})
+    assert out["ok"] and old.listeners("response") == []
+    assert proxy._pages["s"] is not old and len(proxy._pages["s"].listeners("response")) == 1
+    _respond(proxy._pages["s"], "https://x.example/api/one", res_body="{}")
+    assert _analyze()["total_apis"] == 1

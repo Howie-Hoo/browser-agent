@@ -136,6 +136,7 @@ class BrowserProxy(BrowserProxyDOM, BrowserProxyWait, BrowserProxyExtract, Brows
         self._element_caches: dict = {}              # tab_key -> {url, time, data}
         self._active_profiles: dict = {}             # tab_key -> profile 名
         self._network: dict = {}                     # tab_key -> 记到的接口调用（配置了 record_har_path 才有）
+        self._network_listeners: dict = {}           # tab_key -> (页, 挂在它上面的 response 监听器)
         # default context 是否与他人共享（attach 模式的用户 profile context）：
         # 共享则绝不 close 该 context、不抢焦点、不清 storage
         self._shared_default_context = False
@@ -216,7 +217,7 @@ class BrowserProxy(BrowserProxyDOM, BrowserProxyWait, BrowserProxyExtract, Brows
         self._element_caches.pop(key, None)
         self._active_profiles.pop(key, None)
         self._tab_last_used.pop(key, None)
-        self._network.pop(key, None)
+        self._forget_network(key)    # 撤掉页上的监听器，不只是丢掉记录
 
     def _cache_invalidate(self) -> None:
         """清除当前标签页的元素缓存（改变页面状态的操作后调用）。"""

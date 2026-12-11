@@ -76,12 +76,19 @@ class Page:
         return self.closed
 
     def on(self, event, handler):
-        self.handlers[event] = handler
+        """与真实 Playwright 一致：同一事件的监听器是追加的，不是覆盖。"""
+        self.handlers.setdefault(event, []).append(handler)
+
+    def remove_listener(self, event, handler):
+        if handler in self.listeners(event):
+            self.handlers[event].remove(handler)
+
+    def listeners(self, event) -> list:
+        return self.handlers.get(event, [])
 
     def respond(self, url, **kwargs):
-        """页上来了一个响应：触发登记过的 response 监听器（网络记录用）。"""
-        handler = self.handlers.get("response")
-        if handler is not None:
+        """页上来了一个响应：触发登记过的全部 response 监听器（网络记录用）。"""
+        for handler in list(self.listeners("response")):
             handler(Response(url, **kwargs))
 
     def set_default_timeout(self, ms):

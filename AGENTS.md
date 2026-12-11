@@ -107,7 +107,7 @@ Python ≥ 3.10；Windows / macOS / Linux 三平台同一套代码，
 ## 回归验证
 
 ```bash
-pytest tests/ -q                            # 838 单测（macOS 上 834 通过，4 支 Windows 专属用例跳过）。
+pytest tests/ -q                            # 840 单测（macOS 上 836 通过，4 支 Windows 专属用例跳过）。
                                            #  台架：fake_browser（假浏览器栈）+ browser_harness / server_harness /
                                            #  session_harness（各自领域共用的运行态与替身）；用例按关注点分文件：
                                            #  会话模型/锁语义/dispatch 命名空间/路由 ContextVar/标签页键归属/
@@ -127,7 +127,8 @@ pytest tests/ -q                            # 838 单测（macOS 上 834 通过�
                                            #  stop_on_error、降级链记账、空白页自动导航；test_step_failures：步骤
                                            #  超时后的自愈与记账）；登录确保的开工前否决（test_auth_ensure）；
                                            #  命令名单对着分发器的命令表核对（test_command_lists）；等锁期间会话被关
-                                           #  与没有页时的存储清除（test_session_storage）；网络记录（test_network_log）；
+                                           #  与没有页时的存储清除（test_session_storage）；网络记录（test_network_log：
+                                           #  没配置不监听、页面开着就能读到、监听器随页注销撤掉、同名再次收养不叠加）；
                                            #  站点经验（含自由文本匹配）/本地资源检索/attach 解析+pin+四分类+受控探测/
                                            #  click_xy/scroll direction/端口防护/HTTP 来源校验+请求体字段 schema/
                                            #  配置解析（定位/严格校验/优先级/模式推导/命令行/示例即默认值）/
@@ -151,11 +152,12 @@ pytest tests/ -q                            # 838 单测（macOS 上 834 通过�
                                            #  不该拉浏览器的端点 / 当前生效配置 / 崩溃日志 / 断连标志 / 日志出口
                                            #  （test_server_lifecycle）；进程树辨认与回收（身份形状校验 / 启动时间 /
                                            #  纯函数 + 真进程链路）；精确清理决策 / 崩溃日志
-                                           #  （另有 86 个 E2E 用例默认跳过）
+                                           #  （另有 87 个 E2E 用例默认跳过）
 RUN_E2E=1 pytest tests/test_e2e_managed.py -v        # E2E 标的：managed 全命令面 + 并行证明（真并行/同会话保序/跨会话隔离）
                                                    #        + clip_screenshot 缺省落报告目录 + profile 默认加载路径的导航
                                                    #        + 惰性建页（启动不开标签页 / 第一条页面命令只开一页 / new_tab 排头不另开）
                                                    #        + 网络记录（接口调用实时可读 / default context 关闭时 HAR 落盘）
+                                                   #        + attach 下同一个用户标签页同名再次收养，接口调用不叠加
                                                    #        + 命令报失败后的 if_error_then 降级链
 RUN_E2E=1 pytest tests/test_e2e_absorbed.py -v       # E2E：click_xy 真命中/scroll 方向/实例身份/maintenance 排水/页级回收
 RUN_E2E=1 pytest tests/test_e2e_attach.py -v         # E2E：attach 真机（CDP 附着 + 守卫 + 断开不杀浏览器 + 错误路径四分类 +
@@ -374,7 +376,10 @@ scripts/release.sh          # 预检 → 版本一致性 → 单测 → tag → 
   缓存/active profile/网络记录）必须以 `_tab()` 为键存取。新增共享可变状态时先问：它按页隔离了吗？
 - **网络记录**（`proxy_network`）：只有配置了 `record_har_path` 才在页注册的咽喉
   （`_register_existing_page` → `_watch_network`）挂监听，不配置零开销；记下的接口调用按页键
-  隔离、页注销即清（`_purge_tab_state`）。`analyze_network` 读当前操作目标页的实时记录，
+  隔离、页注销即清。监听器记在 `_network_listeners`（页键 → 页与监听器），页注销时
+  （`_purge_tab_state` → `_forget_network`）从页上撤掉，同一个页键再登记之前先撤上一次的
+  ——Playwright 的事件监听是追加的：不撤的话用户的标签页每收养一批就多一个摘不掉的
+  监听，同名再次收养时同一个响应记多份。假浏览器的事件表也是追加式的（单测才拦得住这类问题）。`analyze_network` 读当前操作目标页的实时记录，
   没有操作目标页才退回读 HAR 文件。HAR 文件只由服务自己建的 default context 用 Playwright
   原生录制（`_har_context_args`）：Playwright 的原生录制只在 `context.close()` 时落盘
   （`browser.close()` 不会替我们保存），所以关浏览器前先显式关掉服务自己建的 default context

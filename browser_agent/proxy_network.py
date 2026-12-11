@@ -55,20 +55,28 @@ def _har_api_calls(path: str) -> list:
 class BrowserProxyNetwork:
     """接口调用的实时记录与 analyze_network。
 
-    运行态由 BrowserProxy 提供：record_har_path（配置的 HAR 文件路径，空串 = 不记录）与
-    _network（页键 → 这个页记到的接口调用）。
+    运行态由 BrowserProxy 提供：record_har_path（配置的 HAR 文件路径，空串 = 不记录）、
+    _network（页键 → 这个页记到的接口调用）与 _network_listeners（页键 → 挂在哪个页上的
+    哪个监听器）。
     """
 
     def _watch_network(self, page, key: str) -> None:
-        """页注册时调用。没配置 record_har_path 就不监听：不记录时零开销。"""
+        """页注册时调用。没配置 record_har_path 就不监听：不记录时零开销。
+
+        同一个页键再登记（重置会话页、再次收养同一个用户的标签页）之前先撤掉上一次的
+        监听：Playwright 的事件监听是追加的，不撤的话同一个页上会越挂越多，一次响应
+        记多份——用户的标签页每收养一批就多一个摘不掉的监听。"""
         if not self.record_har_path:
             return
+        self._forget_network(key)
         self._network[key] = deque(maxlen=NETWORK_LOG_SIZE)
-        page.on("response", lambda response: self._note_response(key, response))
 
-    def _note_response(self, key: str, response) -> None:
-        # 事件回调是同步的，读响应体却要 await：挪到后台任务里
-        asyncio.ensure_future(self._record_response(key, response))
+        def on_response(response) -> None:
+            # 事件回调是同步的，读响应体却要 await：挪到后台任务里
+            asyncio.ensure_future(self._record_response(key, response))
+
+        self._network_listeners[key] = (page, on_response)
+        page.on("response", on_response)
 
     async def _record_response(self, key: str, response) -> None:
         """把一次像接口调用的响应记到页的名下。记不上不算错：不能影响页面上的操作。"""
@@ -90,7 +98,15 @@ class BrowserProxyNetwork:
             pass
 
     def _forget_network(self, key: str) -> None:
+        """页注销时调用：撤掉挂在页上的监听，丢掉记下的调用。页已经关了时撤不掉也不
+        碍事——监听随页一起没了。"""
         self._network.pop(key, None)
+        page, handler = self._network_listeners.pop(key, (None, None))
+        if page is not None:
+            try:
+                page.remove_listener("response", handler)
+            except Exception:
+                pass
 
     async def analyze_network(self) -> dict:
         """当前操作目标页记到的接口调用（实时，页面开着就能读）。

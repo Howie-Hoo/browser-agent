@@ -299,6 +299,42 @@ def test_the_tab_in_front_is_adopted_with_active(pages):
         stop_chrome(chrome)
 
 
+HAR_ATTACH_PORT = 18742
+
+
+def test_re_adopting_a_user_tab_does_not_stack_network_listeners(pages):
+    """attach + 配置了网络记录：同一个用户标签页以同一个名字被收养两批，每批记到的接口
+    调用不叠加——监听器随批注销。不注销的话第二批挂着两个监听，往同一个页键上记，
+    同一个响应记两份。"""
+    if not find_chrome():
+        pytest.skip("本机无可用 Chromium 系浏览器")
+    chrome = spawn_chrome("ba-attach-net-")
+    home = fresh_home("ba-attach-net-home-")
+    har = os.path.join(home, "rec", "net.har")
+    os.makedirs(os.path.dirname(har), exist_ok=True)
+    with open(os.path.join(home, "browser_agent.yaml"), "w", encoding="utf-8") as f:
+        f.write("browser:\n  record_har_path: " + json.dumps(har) + "\n")
+    s = Service(HAR_ATTACH_PORT, home,
+                extra_args=["--attach", f"--attach-dir={chrome['dir']}", f"--url={pages}"])
+    try:
+        s.start()
+        _open_user_tab(chrome, pages, "net-probe")
+        counts = []
+        for n in range(2):
+            r = s.run([{"action": "adopt_tab", "title": "net-probe", "name": "probe"},
+                       {"action": "eval_js", "script": f"fetch('/api/ping?n={n}').then(r => r.status)"},
+                       {"action": "wait_ms", "ms": 300},
+                       {"action": "analyze_network"}], sid="net")
+            assert r["ok"], [x.get("error") for x in r["steps"] if not x["ok"]]
+            calls = ok_step(r, 3)["api_calls"]
+            counts.append(sum(1 for c in calls if "/api/ping" in c["url"]))
+        assert counts == [1, 1], counts
+    finally:
+        s.shutdown()
+        cleanup_home(home)
+        stop_chrome(chrome)
+
+
 # ── 断开连接不杀用户浏览器 + 自动重连 ─────────────────────
 
 def test_disconnect_keeps_browser_and_reconnects(svc, chrome, pages):
