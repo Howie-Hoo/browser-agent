@@ -43,7 +43,7 @@ def never_touch_real_service(monkeypatch):
     """测试纪律的代码保障：进程内任何发往真实服务端口的请求直接报错。
 
     替身没盖住某条网络路径时，请求会真的打到用户的服务上（client 的就绪等待
-    曾因此踩到）。不靠每个用例自觉：httpx 与 urllib 两个出口都在这里拦。
+    就是这样一条路径）。不靠每个用例自觉：httpx 与 urllib 两个出口都在这里拦。
     E2E 用的是 18xxx 测试端口，不受影响。
     """
     real_send = httpx.Client.send
@@ -107,7 +107,7 @@ def no_real_browser(request, monkeypatch):
     入口，在单测里直接判失败（需要它的用例自己打桩替身，盖在它之上即可）。
 
     不设这道闸时，走到真实 `ensure_proxy` 而没打桩的用例会在用户桌面上弹出一个有头
-    浏览器窗口（本机实测发生过一次）。E2E 的服务都经真实子进程启动，不受进程内替身影响。"""
+    浏览器窗口。E2E 的服务都经真实子进程启动，不受进程内替身影响。"""
     if os.getenv("RUN_E2E") or request.node.get_closest_marker("real_browser"):
         return
     import playwright.async_api

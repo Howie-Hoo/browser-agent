@@ -1,6 +1,6 @@
 """HTTP 来源校验与关停实例门 — 纯判定函数 + build_app 真实中间件链集成测试。
 
-覆盖两类本机攻击面（实测可命中后才加的防线，回归防退化）：
+覆盖两类真实可命中的本机攻击面（回归防退化）：
 - 跨站简单请求（CSRF）：text/plain POST + Origin
 - DNS rebinding：伪造 Host
 以及 /shutdown 的 instance_id 门。
@@ -77,8 +77,8 @@ def test_run_requires_non_empty_command_object_list() -> None:
 
 
 def test_bad_command_batch_says_which_command_and_what_is_wrong() -> None:
-    """类型对、内容不对的命令数组：报文要说清是第几条、哪里不对——此前只说
-    「应为「命令对象数组」，收到「数组」」，字面自相矛盾，调用方只能瞎试。"""
+    """类型对、内容不对的命令数组：报文要说清是第几条、哪里不对——只说
+    「应为「命令对象数组」，收到「数组」」字面自相矛盾，调用方只能瞎试。"""
     def error(body: dict) -> str:
         status, message, reason = body_rejection(*_RUN, body)
         assert (status, reason) == (400, "bad-field")
@@ -115,16 +115,16 @@ def test_every_commands_field_gets_the_same_diagnosis() -> None:
     assert body_rejection("POST", "/macro/save", {"name": "m", "commands": []}) is None
 
 
-def test_auth_ensure_no_longer_accepts_the_into_field() -> None:
-    """`into` 从来不起作用（登录命令固定在 profile 自己的隔离 context 里跑）：收着不用
-    等于让调用方以为生效了。现在按不认识的字段拒，报文列出可用字段。"""
+def test_auth_ensure_rejects_the_into_field() -> None:
+    """`into` 不起作用（登录命令固定在 profile 自己的隔离 context 里跑）：收着不用
+    等于让调用方以为生效了。按不认识的字段拒，报文列出可用字段。"""
     _, error, kind = body_rejection("POST", "/auth/ensure", {"profile": "p", "into": "current"})
     assert kind == "unknown-field" and "into" in error and "login_commands" in error
 
 
 def test_range_and_choice_fields_say_what_is_wrong_too() -> None:
     """/check 的类型、/session/start 的配置项：类型对、取值不对时也要把话说完整——
-    「应为「1–10000 的整数」，收到「整数」」和命令数组当年那句一样，等于什么都没说。"""
+    「应为「1–10000 的整数」，收到「整数」」等于什么都没说。"""
     assert "取值不在上面的可选项里" in body_rejection("POST", "/check", {"type": "nope"})[1]
     out_of_range = body_rejection("POST", "/session/start", {"session_id": "s", "viewport_w": 0})[1]
     assert out_of_range.endswith("：收到的整数不在该范围内")
@@ -159,7 +159,7 @@ def test_unknown_field_is_rejected_with_the_allowed_list() -> None:
     status, error, reason = body_rejection(*_RUN, {"commands": [{"action": "get_title"}], "slowmo": 1})
     assert (status, reason) == (400, "unknown-field")
     assert "slowmo" in error and "compact" in error and "session_id" in error
-    # 已下线的旧别名同样不再被接受
+    # 未写进文档的旧别名同样不被接受
     assert body_rejection(*_RUN, {"steps": [{"action": "get_title"}]})[2] == "unknown-field"
 
 
@@ -198,8 +198,8 @@ def test_field_errors_do_not_echo_payload() -> None:
 
 
 def test_every_post_route_has_a_schema(app) -> None:
-    """新增 POST 端点必须同时登记字段 schema——入口校验靠它，漏登记等于回到
-    「坏请求体砸穿处理函数」的旧路。"""
+    """新增 POST 端点必须同时登记字段 schema——入口校验靠它，漏登记等于放任
+    「坏请求体砸穿处理函数」。"""
     posted = {(r.method, r.resource.canonical)
               for r in app.router.routes() if r.method == "POST"}
     assert posted == set(ROUTE_SCHEMAS), (posted ^ set(ROUTE_SCHEMAS))
@@ -375,7 +375,7 @@ def test_route_matrix_all_post_routes_guarded(app, monkeypatch):
         assert s_ct == 415, f"{path} text/plain 未拦"
         assert s_or == 403, f"{path} Origin 未拦"
         assert s_host == 403, f"{path} 伪 Host 未拦"
-        # 非对象 / 非法 JSON 请求体：每个端点都是干净的 400（此前会砸穿处理函数变 500）
+        # 非对象 / 非法 JSON 请求体：每个端点都是干净的 400（不校验会砸穿处理函数变 500）
         assert (s_list, rs_list) == (400, "json-not-object"), f"{path} 数组请求体: {s_list}"
         assert (s_bad, rs_bad) == (400, "json-invalid"), f"{path} 非法 JSON: {s_bad}"
         # 不认识的字段：每个端点一致拒绝，且报错里列出该端点的可用字段
@@ -393,7 +393,7 @@ def test_body_guard_reads_body_once_and_handler_still_gets_it(app, isolated_home
 
 
 def test_bad_fields_never_reach_the_handler(app, monkeypatch):
-    """字段不合规的请求体在入口就被拒：处理函数一次都不该被调用（以前会砸穿成 500）。"""
+    """字段不合规的请求体在入口就被拒：处理函数一次都不该被调用（放进去会砸穿成 500）。"""
     calls = []
     real_run = routes.handle_run
 

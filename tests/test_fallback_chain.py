@@ -68,7 +68,7 @@ def test_multi_page_batch_counts_failed_navigations_as_failures(monkeypatch):
 
 def test_a_failed_macro_is_a_failed_step_and_can_stop_the_batch(monkeypatch):
     """宏指令的子命令 / 某个 URL 失败：这一步就是失败的一步——批的 ok 跟着变 false，
-    stop_on_error 照常生效（此前步骤标着失败，批却报 ok）。"""
+    stop_on_error 照常生效（步骤标着失败，批不能照样报 ok）。"""
     state, proxy = _wired(monkeypatch)
     _run([{"action": "navigate", "url": "http://target.example/"}])
     proxy._page.unreachable = ("http://down.example/",)
@@ -195,7 +195,7 @@ def test_non_navigating_fallback_commands_still_get_the_blank_page_navigated(mon
 def test_a_failed_auto_navigation_to_base_url_does_not_fail_the_batch(monkeypatch):
     """空白页先导航到 base_url 是服务自己插的一步：base_url 打不开（默认的 localhost:3000
     多半没有东西在听）时页面停在空白页，这一步不计入批的 errors——批的 ok 只看调用方的
-    命令。启动导航失败从来只记一行日志，这里不该反过来把调用方的命令判失败。"""
+    命令。启动导航失败只记一行日志，这里不该反过来把调用方的命令判失败。"""
     state, proxy = _wired(monkeypatch)
     _unreachable(monkeypatch, BASE)
     report = _run([{"action": "get_title"}, {"action": "get_url"}])

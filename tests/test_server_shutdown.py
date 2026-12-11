@@ -114,8 +114,8 @@ def test_auto_save_failure_does_not_block_the_browser_close(monkeypatch, fresh_s
 
 
 def test_browser_stop_gives_up_on_a_frozen_driver(monkeypatch):
-    """实测回归：driver 冻结后 Playwright 的 close 永不返回——POST /shutdown 被受理，服务却
-    卡在关浏览器这一步，永久停在维护态。stop() 限时放弃并如实返回 False。"""
+    """driver 冻结后 Playwright 的 close 永不返回——不限时的话，POST /shutdown 被受理，服务
+    就卡在关浏览器这一步，永久停在维护态。stop() 限时放弃并如实返回 False。"""
     from browser_agent import proxy_lifecycle
     from browser_agent.proxy import BrowserProxy
     monkeypatch.setattr(proxy_lifecycle, "BROWSER_STOP_SEC", 0.01)
@@ -325,8 +325,8 @@ def test_reusing_a_stale_page_after_the_browser_was_recycled_reports_cleanly(mon
 
 
 def test_closing_the_browser_logs_one_line_and_attach_says_disconnected(monkeypatch, fresh_state, capsys) -> None:
-    """关浏览器只记一行，由真正关浏览器的 BrowserProxy.stop() 来记（运行态那一层不再
-    重复——此前日志里连着两行「浏览器已关闭」）：managed「浏览器已关闭」；attach「已断开
+    """关浏览器只记一行，由真正关浏览器的 BrowserProxy.stop() 来记（运行态那一层不
+    重复记——两层都记的话日志里连着两行「浏览器已关闭」）：managed「浏览器已关闭」；attach「已断开
     浏览器连接（用户浏览器保持运行）」——按模式说，不看连接时有没有现成的 context
     （attach 永不关用户的浏览器）。"""
     async def _close_nothing():
@@ -367,7 +367,7 @@ def test_shutdown_reaches_sigterm_even_if_the_cleanup_itself_blows_up(monkeypatc
 def test_shutdown_does_not_wait_for_a_creator_stuck_on_a_dead_driver(
         monkeypatch, fresh_state, capsys, lock_name):
     """建会话 / 拉起浏览器卡在一个不再应答的 driver 上时，它会一直占着锁。关停不能
-    无限等它（实测：driver 在启动导航途中被冻结，整个进程陪它一起卡死）——排水阶段
+    无限等它（driver 可以在启动导航途中被冻结，不限时的话整个进程陪它一起卡死）——排水阶段
     已经等过；这里拿不到锁就照样往下关，并把卡住的那一半按进程表补登记再回收。"""
     monkeypatch.setattr(app_state, "SHUTDOWN_LOCK_WAIT_SEC", 0.05)
     monkeypatch.setattr(app_state, "BROWSER_STOP_SEC", 0.05)

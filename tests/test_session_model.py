@@ -44,7 +44,7 @@ def test_user_and_default_sessions_open_their_page_in_the_shared_context():
     assert run(state.ensure_page(sess)) == "shared-1"
     assert state.proxy._pages["shared-1"].context is state.proxy._contexts["default"]
     assert "shared-1" not in state.proxy._contexts            # user 会话不建自己的 context
-    # default 会话自己的那一页沿用历史键 "default"，同样落在 default context
+    # default 会话自己的那一页的键是 "default"，同样落在 default context
     fresh = AppState()
     fresh.proxy = FakeProxy()
     fresh.proxy._contexts["default"] = FakeContext("default")
@@ -56,7 +56,7 @@ def test_user_and_default_sessions_open_their_page_in_the_shared_context():
 
 def test_a_session_whose_pages_are_all_closed_gets_a_fresh_one_on_next_use():
     """页被用户关掉 / 批里 close_tab 之后，下一条用到页面的命令重新开一页——
-    不再是「无可用页面」死在那里。"""
+    而不是停在「无可用页面」。"""
     state = _make_state()
     sess, _, _ = run(state.ensure_session("task-a"))
     run(state.ensure_page(sess))

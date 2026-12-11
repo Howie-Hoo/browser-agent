@@ -151,7 +151,7 @@ def _title_on(port: int) -> str:
 
 
 def test_cli_start_honors_base_url_from_config_file():
-    """不传 --url：服务端配置里的 browser.base_url 生效。此前 client 总把自己的默认
+    """不传 --url：服务端配置里的 browser.base_url 生效。client 若总把自己的默认
     地址当 --url 下发，而命令行参数优先——配置里的地址经 client 启动永远不生效。
     显式传 --url 时仍然命令行优先。"""
     import httpx
@@ -185,7 +185,8 @@ def test_cli_start_honors_base_url_from_config_file():
 
 
 def test_cli_reads_the_port_from_the_config_file():
-    """client 没显式给端口时按配置文件解析——此前配置里的 server.port 经 client 启动不生效。"""
+    """client 没显式给端口时按配置文件解析——client 若下发自己的端口默认值，配置里的
+    server.port 经 client 启动就不生效。"""
     import subprocess
     home = fresh_home("ba-cli-port-")
     os.makedirs(home, exist_ok=True)
@@ -454,7 +455,7 @@ def test_cleanup_reaps_leftovers_after_hard_kill(pages: str) -> None:
     """服务被硬杀、driver 被冻结（不会自己退出）：清理工具按 pid 文件里记录在案的
     进程树回收残留——driver、浏览器及其子进程一个不漏，也只认这一棵。
 
-    实测：服务被硬杀后 driver 与浏览器通常会自己退出（stdin / 调试管道关闭），
+    服务被硬杀后 driver 与浏览器通常会自己退出（stdin / 调试管道关闭），
     所以这里先把 driver 冻住再造孤儿，否则用例验证不到回收本身。
     三平台同一套用例：挂起 / 进程探测的平台差异在 e2e_helpers。"""
     from browser_agent import proc_tree
@@ -489,8 +490,8 @@ def test_cleanup_reaps_leftovers_after_hard_kill(pages: str) -> None:
 
 
 def test_shutdown_stays_unbroken_when_the_driver_is_frozen(pages: str) -> None:
-    """driver 挂死时的 /shutdown：以前被受理后服务卡在「关浏览器」这一步，永久停在维护态、
-    拒绝一切请求（实测复现）。现在关浏览器限时放弃 → 按登记回收残留 → 删记录 → 退出，
+    """driver 挂死时的 /shutdown：关浏览器若不限时，请求被受理后服务就卡在这一步，永久停在
+    维护态、拒绝一切请求。这里关浏览器限时放弃 → 按登记回收残留 → 删记录 → 退出，
     全程自己走完，不必等外部清理工具来强杀。"""
     home = fresh_home("ba-life-frozen-")
     s = Service(FROZEN_PORT, home, extra_args=[f"--url={pages}"])
@@ -546,8 +547,8 @@ def _kill_tree_quietly(s: Service, tree: dict) -> None:
 
 
 def test_second_instance_on_a_busy_port_never_touches_the_running_one(pages: str) -> None:
-    """端口是实例的身份：被占用就不启动。以前这个失败了的实例会盖掉在跑实例的 pid 记录、
-    退出时又把它删掉——那台服务从此对清理工具「隐身」。"""
+    """端口是实例的身份：被占用就不启动。没拿到端口的实例若也写实例记录，会盖掉在跑实例的
+    pid 记录、退出时又把它删掉——那台服务从此对清理工具「隐身」。"""
     home = fresh_home("ba-life-busy-")
     s = Service(BUSY_PORT, home, extra_args=[f"--url={pages}"])
     try:
@@ -572,7 +573,7 @@ def test_second_instance_on_a_busy_port_never_touches_the_running_one(pages: str
 
 
 def test_cli_start_on_an_occupied_port_fails_fast_with_the_reason(pages: str) -> None:
-    """端口被别的程序占着（不响应 HTTP）：client 不再空等 30s 报一句「启动超时」，
+    """端口被别的程序占着（不响应 HTTP）：client 不空等 30s 报一句「启动超时」，
     服务进程一退出就带出退出码与日志末尾的原因。"""
     import socket
     home = fresh_home("ba-life-cli-busy-")
@@ -702,8 +703,8 @@ def test_two_sessions_cold_starting_at_once_end_up_sharing_one_service(pages: st
 
 
 def test_restart_right_after_shutdown_waits_for_the_draining_instance(pages: str) -> None:
-    """别的会话刚发了 shutdown、旧实例还在排水时就重启：等它真正退出再起新的。以前这种
-    情况直接报「正在关停」失败，shutdown 之后紧跟的重启就落空了。"""
+    """别的会话刚发了 shutdown、旧实例还在排水时就重启：等它真正退出再起新的。直接报
+    「正在关停」失败的话，shutdown 之后紧跟的重启就落空了。"""
     from browser_agent import client as ba_client
     home = fresh_home("ba-life-drain-")
     code, out = run_cli(home, "start", "--headless", f"--url={pages}", port=DRAIN_PORT, timeout=120)

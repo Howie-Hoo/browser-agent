@@ -1,4 +1,4 @@
-"""E2E 实战（managed 模式）— 本次能力升级的全链路真浏览器验证。
+"""E2E 实战（managed 模式）— 下面这些能力的全链路真浏览器验证。
 
 覆盖：click_xy 坐标命中/未命中、scroll direction、/status 实例身份、
 maintenance 排水拒新批（确定性：用长批占住排水窗口）、页级空闲回收、

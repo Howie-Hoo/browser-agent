@@ -260,7 +260,7 @@ def test_no_status_response_falls_back_to_cmdline():
     ("python -m browser_agent.server --port=7810", False),        # 是别的端口上的实例：PID 已被复用
 ])
 def test_cmdline_check_is_the_same_path_on_every_platform(monkeypatch, cmdline, ours):
-    """Windows 不再退化为「pid 活着就杀」：与 POSIX 同一条命令行核对路径。"""
+    """Windows 不退化为「pid 活着就杀」：与 POSIX 同一条命令行核对路径。"""
     _no_http(monkeypatch)
     scripts = []
     monkeypatch.setattr(proc_tree, "command_line", lambda pid: scripts.append(pid) or cmdline)

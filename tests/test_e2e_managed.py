@@ -169,7 +169,7 @@ def test_screenshots(svc, pages, tmp_path):
 
 def test_clip_screenshot_default_path_is_report_dir(svc, pages):
     """clip_screenshot 不传 path：落报告目录（与执行报告同目录）并返回绝对路径——
-    不再写服务进程启动目录下的相对 temp/。"""
+    不写服务进程启动目录下的相对 temp/。"""
     svc.run([{"action": "navigate", "url": pages}])
     r = svc.run([{"action": "clip_screenshot", "selector": "#signup"}])
     clip = ok_step(r, 0)["path"]
@@ -253,8 +253,8 @@ def test_profile_roundtrip(svc, pages):
     assert ok_step(r, 6)["count"] == 0
     svc.post("/session/stop", {"session_id": "prof-e2e"})
 
-    # 默认路径（into="new" + navigate）要真的导航到 profile 的 origin：以前这一步用了一个
-    # 不存在的名字，NameError 被吞进日志——默认路径从没导航过，响应却报成功
+    # 默认路径（into="new" + navigate）要真的导航到 profile 的 origin：这一步若用了一个
+    # 不存在的名字，NameError 被吞进日志——默认路径没导航，响应却报成功
     prof_dir = os.path.join(svc.home, "profiles")
     os.makedirs(prof_dir, exist_ok=True)
     with open(os.path.join(prof_dir, "e2e-nav.json"), "w", encoding="utf-8") as f:
@@ -473,7 +473,7 @@ def test_eval_js_and_dom_hidden_content(svc, pages):
     assert ok_step(r, 2)["value"].lower() == "span"
 
 
-# ── 并发专项：旧全局锁/全局 active_tab 模型的致命场景 ──────
+# ── 并发专项：全局单锁 / 全局 active_tab 模型下会出事的场景 ──────
 
 def test_concurrent_watch_survives_churn(svc, pages):
     """杀手场景：会话 A 点击后 watch 页面变化，期间会话 B 高频导航/切页——

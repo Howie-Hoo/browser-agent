@@ -57,7 +57,7 @@ class FakeProxy:
         self._pages = {}
         self._active_tab = None
         self.stopped = False
-        # 与真实 BrowserProxy 对齐的属性（server 直连访问，不再 getattr 兜底）
+        # 与真实 BrowserProxy 对齐的属性（server 直连访问，不 getattr 兜底）
         self.mode = "managed"
         self._shared_default_context = False
         self._adopted_tabs = set()

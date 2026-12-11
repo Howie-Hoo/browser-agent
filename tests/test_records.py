@@ -46,7 +46,7 @@ def test_write_read_round_trip(isolated_home):
 
 
 def test_two_instances_never_overwrite_each_other(isolated_home):
-    """同机多实例：各写各的文件——后启动的实例不再盖掉先启动的记录。"""
+    """同机多实例：各写各的文件——共用一份记录的话，后启动的实例会盖掉先启动的记录。"""
     records.write(7788, 1, "A", TREE)
     records.write(7810, 2, "B", None)
     assert records.read(7788)["instance_id"] == "A" and records.read(7810)["instance_id"] == "B"

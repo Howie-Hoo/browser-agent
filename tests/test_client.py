@@ -76,7 +76,7 @@ def _client(monkeypatch, statuses, **kwargs):
 
 # ── 实例级配置只在显式给出时才下发给服务端 ─────────────────
 # client 的默认值不是用户的意图：默认下发会把服务端配置文件整个盖掉
-# （配置里的 browser.base_url 曾因此经 client 永远不生效）
+# （默认下发的话，配置里的 browser.base_url 会经 client 永远不生效）
 
 def test_session_start_sends_only_explicit_instance_config(monkeypatch: pytest.MonkeyPatch) -> None:
     sent = []
@@ -139,7 +139,7 @@ def test_attach_hard_failure_surfaces_the_reason(monkeypatch, capsys) -> None:
 
 
 def test_managed_launch_failure_is_reported_at_start(monkeypatch, capsys) -> None:
-    """managed 下 Chromium 起不来：start 就失败并给出原因——此前服务一应答就返回成功，
+    """managed 下 Chromium 起不来：start 就失败并给出原因——服务一应答就返回成功的话，
     问题要等到下一条命令才暴露。"""
     c, http = _client(monkeypatch, [_MANAGED_FAILED])
     assert c._await_browser_ready() is False
@@ -193,7 +193,8 @@ def test_launch_passes_explicit_instance_config(monkeypatch, isolated_home) -> N
 
 
 def test_launch_takes_port_from_config_file(monkeypatch, isolated_home) -> None:
-    """没显式给端口：按配置文件解析（此前配置里的 server.port 经 client 启动不生效）。"""
+    """没显式给端口：按配置文件解析（client 下发自己的端口默认值的话，配置里的 server.port
+    经 client 启动就不生效）。"""
     isolated_home.mkdir(parents=True)
     (isolated_home / "browser_agent.yaml").write_text("server: {port: 7100}", encoding="utf-8")
     c, cmd = _captured_launch(monkeypatch)
@@ -203,7 +204,7 @@ def test_launch_takes_port_from_config_file(monkeypatch, isolated_home) -> None:
 
 def test_launch_log_reports_the_resolved_address_and_mode(monkeypatch, isolated_home, capsys) -> None:
     """启动日志报的是解析后的地址与模式（配置成 attach + data 地址也一样）——
-    以前报的是 client 自己的参数：日志写着「有头」，服务却按 attach 起了。"""
+    报 client 自己的参数会自相矛盾：日志写着「有头」，服务却按 attach 起了。"""
     isolated_home.mkdir(parents=True)
     (isolated_home / "browser_agent.yaml").write_text(
         'browser: {mode: managed, headless: true, base_url: "data:text/html,<title>x</title>"}', encoding="utf-8")
@@ -214,7 +215,7 @@ def test_launch_log_reports_the_resolved_address_and_mode(monkeypatch, isolated_
 
 def test_launch_with_saved_attach_preference_skips_precheck_and_passes_no_attach_flags(
         monkeypatch, isolated_home) -> None:
-    """上次 attach 记住过目标：client 按 attach 处理（不做资源预检），但不再自己拼
+    """上次 attach 记住过目标：client 按 attach 处理（不做资源预检），但不自己拼
     附着参数——模式与目标由服务端用同一套配置规则解析。"""
     isolated_home.mkdir(parents=True)
     (isolated_home / "attach.env").write_text("BROWSER_AGENT_ATTACH_DIR=/saved/dir\n", encoding="utf-8")
@@ -368,7 +369,7 @@ def test_restart_fails_honestly_when_the_old_instance_never_exits(monkeypatch, i
 
 def test_restart_waits_for_an_instance_that_is_already_draining(monkeypatch, isolated_home) -> None:
     """别的会话刚发了 shutdown、旧实例还在排水：不必再发一次关停，但要等它真正退出
-    再起新的——以前这种情况直接报「正在关停」失败，shutdown 之后紧跟的 attach 就会落空。"""
+    再起新的——直接报「正在关停」失败的话，shutdown 之后紧跟的 attach 就会落空。"""
     monkeypatch.setattr(ba_client, "check_system_resources", lambda: (True, ""))
     launched = []
     monkeypatch.setattr(ba_client.subprocess, "Popen", lambda cmd, **k: launched.append(cmd) or _FakeProc())
@@ -463,7 +464,7 @@ def test_started_by_me_set_only_after_popen(monkeypatch, isolated_home) -> None:
 
 
 # ── run 的入参先校验：形状不对时既不连接也不启动任何服务 ─────────────
-# 此前入参不对会先自动拉起服务和浏览器，再由服务端回一句「应为「命令对象数组」，
+# 入参不先校验的话，会先自动拉起服务和浏览器，再由服务端回一句「应为「命令对象数组」，
 # 收到「数组」」——字面自相矛盾；JSON 写错了则是一页 traceback。
 
 class _NoRequestsHttp:
@@ -510,7 +511,7 @@ def test_run_rejects_a_bad_batch_before_touching_the_service(
     c = _untouching_client(monkeypatch)
     with pytest.raises(ba_client.CommandInputError, match=re.escape(expected)) as raised:
         c.run(commands)
-    assert isinstance(raised.value, ValueError)      # 一直是「入参解析失败抛 ValueError」，老调用方照旧
+    assert isinstance(raised.value, ValueError)      # 「入参解析失败抛 ValueError」，老调用方照旧
 
 
 def test_a_broken_inline_batch_is_never_echoed_in_the_error(monkeypatch, isolated_home) -> None:

@@ -169,7 +169,7 @@ def test_config_file_is_decoded_by_its_bom(isolated, isolated_home, encoding) ->
 
 
 def test_undecodable_config_file_is_a_config_error_not_a_traceback(isolated, isolated_home) -> None:
-    """latin-1 之类的编码：以前抛 UnicodeDecodeError（CLI 给一页 traceback），现在是 ConfigError——
+    """latin-1 之类的编码：直接读会抛 UnicodeDecodeError（CLI 给一页 traceback），这里是 ConfigError——
     指明文件、出错的字节位置并提示另存为 UTF-8，退出码 2；不回显内容。"""
     isolated_home.mkdir(parents=True, exist_ok=True)
     (isolated_home / "browser_agent.yaml").write_bytes(b"# caf\xe9\nserver: {port: 7011}\n")
@@ -196,7 +196,7 @@ def test_file_overrides_defaults_and_cli_overrides_file(isolated, isolated_home)
 
 
 def test_env_beats_file_for_attach_target(isolated, isolated_home, monkeypatch, tmp_path) -> None:
-    """附着目标：环境变量 > 配置文件。以前配置文件里的 attach_dir 会赢过环境变量
+    """附着目标：环境变量 > 配置文件。配置文件里的 attach_dir 若赢过环境变量
     （直接起 server 时），而经 client 启动时又是环境变量赢——同一份配置两种启动
     方式结果不同。"""
     from browser_agent import browser_attach as ba
@@ -355,7 +355,7 @@ def _schema_keys() -> set:
 
 
 def test_every_key_in_the_documented_example_is_really_read() -> None:
-    """配置示例里不许有「文档写了、代码从不读」的键——曾经有 6 个。"""
+    """配置示例里不许有「文档写了、代码从不读」的键。"""
     assert _example_keys() == _schema_keys()
 
 

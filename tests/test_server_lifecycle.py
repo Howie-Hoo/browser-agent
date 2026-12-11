@@ -28,7 +28,7 @@ from server_harness import (  # noqa: E402
 # ── 不该拉浏览器的端点 / 当前生效配置 ──────────────────────
 
 def test_auth_profiles_lists_files_without_launching_a_browser(monkeypatch, fresh_state, isolated_home):
-    """以前 GET /auth/profiles 先 ensure_proxy()：attach 模式下为了列个清单就凭空弹一次授权请求。"""
+    """GET /auth/profiles 不先 ensure_proxy()：先拉浏览器的话，attach 模式下为了列个清单就凭空弹一次授权请求。"""
     profiles = isolated_home / "profiles"
     profiles.mkdir(parents=True)
     (profiles / "demo.json").write_text(

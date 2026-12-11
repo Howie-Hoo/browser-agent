@@ -100,7 +100,7 @@ def test_help_anywhere_prints_usage_once_and_touches_nothing(
 @pytest.mark.parametrize("module_name", sorted(_REAL_ENTRIES))
 def test_real_entry_help_exits_0(tmp_path: Path, module_name: str) -> None:
     """真实子进程：`python -m <入口> --help` 退出 0、stdout 只有用法、没有 traceback——
-    当初报上来的就是这条命令（服务端把它当成不认识的参数，退出码 2）。
+    不先判帮助的话，服务端会把它当成不认识的参数，退出码 2。
     带上 --headless 是双保险：万一帮助判断与严格解析同时回归，服务端在测试端口上
     起的也是无头服务，不会在谁的桌面上开窗口（client / cleanup 不认这个参数，届时照旧
     在解析阶段报错退出）。"""
@@ -115,7 +115,7 @@ def test_real_entry_help_exits_0(tmp_path: Path, module_name: str) -> None:
 
 def test_server_usage_lists_every_route_and_flag() -> None:
     """`--help` 打印的就是模块说明，而它是正式的用法来源：路由与参数以代码为准，
-    加路由 / 加参数不更新说明会直接红（此前只列了 20 个端点里的 11 个、11 个参数里的 7 个）。"""
+    加路由 / 加参数不更新说明会直接红。"""
     doc = server.__doc__
     registered = {route.resource.canonical for route in server.build_app().router.routes()} - {"/"}
     assert not _undocumented(doc, (rf"^\s+(GET|POST)\s+{re.escape(path)}(?![A-Za-z0-9_/-])"

@@ -60,7 +60,7 @@ def test_bind_listener_reports_ports_it_cannot_bind():
 
 def test_busy_port_is_refused_before_anything_starts(monkeypatch, fresh_state, capsys):
     """端口被占就不启动。在写实例记录、回收前任残留、清旧版记录之前就退出——那些都只
-    属于拿到端口的实例；以前这个失败了的实例会盖掉在跑实例的记录、退出时又把它删掉。"""
+    属于拿到端口的实例；没拿到端口的实例若也写记录，会盖掉在跑实例的记录、退出时又把它删掉。"""
     port = _free_port()
     squatter, _ = utils.bind_listener(port)
     try:
@@ -106,7 +106,7 @@ def test_startup_passes_its_bound_socket_to_aiohttp(monkeypatch, fresh_state):
     monkeypatch.setattr(server.web, "run_app", lambda app, **kw: seen.append(kw))
     monkeypatch.setattr(server, "build_app", lambda: SimpleNamespace(on_startup=[], on_cleanup=[]))
     assert server.main([f"--port={_free_port()}"]) == 0
-    assert list(seen[0]) == ["sock", "print"] and seen[0]["sock"] is held[0][0]   # 不再另传 host / port
+    assert list(seen[0]) == ["sock", "print"] and seen[0]["sock"] is held[0][0]   # 不另传 host / port
     assert held[0][0].fileno() == -1
 
 

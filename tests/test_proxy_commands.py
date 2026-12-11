@@ -518,7 +518,7 @@ def _clip(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, **kwargs) -> tuple:
 def test_clip_screenshot_defaults_to_report_dir(tmp_path: Path,
                                                monkeypatch: pytest.MonkeyPatch) -> None:
     """不传 path：落报告目录（认 BROWSER_AGENT_REPORT_DIR，返回绝对路径）——
-    旧版写相对路径 temp/，落点随服务进程启动目录漂移，也不认环境变量覆盖。"""
+    写相对路径 temp/ 的话，落点随服务进程启动目录漂移，也不认环境变量覆盖。"""
     monkeypatch.setenv("BROWSER_AGENT_REPORT_DIR", "rel-reports")
     res, page = _clip(tmp_path, monkeypatch)
     assert res["ok"] is True and res["path"] == page.clip_paths[0]
@@ -526,7 +526,7 @@ def test_clip_screenshot_defaults_to_report_dir(tmp_path: Path,
     assert os.path.isfile(res["path"])
     assert os.path.basename(res["path"]).startswith("clip_")
     assert base64.b64decode(res["screenshot_base64"]) == b"clip-bytes"
-    assert not (tmp_path / "temp").exists()  # 不再在 cwd 下凭空造 temp/
+    assert not (tmp_path / "temp").exists()  # 不在 cwd 下凭空造 temp/
 
 
 def test_clip_screenshot_explicit_path_wins(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -595,7 +595,7 @@ def _async_value(value):
 
 
 def test_sandbox_is_on_by_default() -> None:
-    """此前启动参数里恒带 --no-sandbox 且从未写进文档：访问任意网站的服务关掉沙箱，
+    """启动参数里恒带 --no-sandbox 且不写进文档的话：访问任意网站的服务关掉沙箱，
     等于把用户权限交给一个被攻破的渲染进程。"""
     args = BrowserProxy()._managed_launch_args()
     assert "--no-sandbox" not in args["args"] and "--disable-dev-shm-usage" in args["args"]
@@ -693,7 +693,7 @@ def test_download_names_are_sanitised(suggested: str, expected: str) -> None:
 
 
 def test_download_always_lands_inside_the_downloads_dir(isolated_home, tmp_path) -> None:
-    """此前直接拼接网页给的文件名：一个页面就能借下载往下载目录之外的任意位置写文件。"""
+    """直接拼接网页给的文件名的话：一个页面就能借下载往下载目录之外的任意位置写文件。"""
     outside = tmp_path / "outside.txt"
     outside.write_text("original", encoding="utf-8")
     p = BrowserProxy()

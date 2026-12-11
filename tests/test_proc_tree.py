@@ -178,7 +178,7 @@ def test_leftovers_match_the_recorded_tree_including_browser_children() -> None:
 
 def test_leftovers_never_touch_other_projects_or_unrecorded_processes(monkeypatch) -> None:
     """另一个项目的 Playwright（200 / 201）与无关进程（300）不在本服务的记录里——
-    哪怕命令行一模一样也不碰。以前的全机扫描会把它们一并扫到。"""
+    哪怕命令行一模一样也不碰。全机启发式扫描会把它们一并扫到。"""
     tree = pt.select_tree(100, TABLE)
     others = {p.pid for p in pt.tree_leftovers(tree, TABLE)} & {200, 201, 300}
     assert others == set()

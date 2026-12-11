@@ -92,7 +92,7 @@ def test_maintenance_open_routes_still_served(monkeypatch):
     ("POST /check", "handle_check", "检验崩溃"),
 ])
 def test_crash_is_logged_in_full_and_reported_concisely(monkeypatch, path, handler, crash):
-    """以前只把 traceback 的倒数第二行回给调用方、服务日志里什么都没有——
+    """只把 traceback 的倒数第二行回给调用方、服务日志里什么都没有的话——
     出错了却查不到在哪错的。"""
     logged = []
     monkeypatch.setattr(logs, "log", lambda msg, level="info": logged.append((level, msg)))
@@ -146,7 +146,7 @@ def test_session_start_ignores_instance_config_while_browser_is_running(monkeypa
 
 
 def test_session_start_without_instance_config_raises_no_warning(monkeypatch):
-    """什么都没传的普通新会话：不再收到「实例级配置未生效」的警告。"""
+    """什么都没传的普通新会话：不会收到「实例级配置未生效」的警告。"""
     state = _make_state()
     monkeypatch.setattr(app_state, "STATE", state)
     out = json.loads(_post_session_start({"session_id": "plain"}).text)
@@ -163,7 +163,7 @@ def test_session_start_same_values_are_not_reported_as_ignored(monkeypatch):
 
 def test_session_start_passes_instance_config_only_to_the_cold_start(monkeypatch):
     """浏览器未运行（冷启动）：请求带入的实例级配置交给这次拉起——且只交给它。
-    服务级配置分毫不动（以前是写进全局配置：浏览器空闲回收后，下一个会话的冷启动
+    服务级配置分毫不动（写进全局配置的话：浏览器空闲回收后，下一个会话的冷启动
     就沿用了别人请求里的地址）。"""
     state = AppState()
     monkeypatch.setattr(app_state, "STATE", state)
@@ -257,7 +257,7 @@ def test_browser_error_is_cleared_after_a_successful_launch(monkeypatch):
 
 def test_attach_launch_records_only_the_driver_and_survives_an_empty_snapshot(monkeypatch):
     """attach 模式连的是用户日常浏览器：只有 driver 是本服务拉起的，登记里不该出现浏览器。
-    这一步以前在浏览器连上之后对空记录取键抛 KeyError：浏览器已连上，请求却报失败——
+    这一步若在浏览器连上之后对空记录取键，抛的是 KeyError：浏览器已连上，请求却报失败——
     认不出进程树时登记为空树即可，绝不能把一次成功的启动变成失败。"""
     state = _launch_with(monkeypatch, _AttachedProxy, {})      # 完全认不出：空 dict
     assert state.proxy is not None and state.browser_error is None

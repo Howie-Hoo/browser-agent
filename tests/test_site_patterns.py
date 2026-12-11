@@ -205,7 +205,7 @@ def test_free_text_domain_match_requires_boundary(store):
 
 
 def test_write_delete_invalidate_cache_within_mtime_window(store, monkeypatch):
-    """缓存失效不依赖 mtime：tmpfs 时钟粒度窗口内写+删 mtime 可不变（实测 >95%），
+    """缓存失效不依赖 mtime：tmpfs 时钟粒度窗口内写+删 mtime 可不变，
     write/delete 后必须立即可见——目录 stat 冻结为固定 mtime 模拟该窗口。"""
     real_stat = os.stat
 

@@ -68,7 +68,7 @@ def test_instance_config_defaults_to_unspecified() -> None:
 
 
 def test_headless_does_not_touch_slow_mo_whatever_the_order() -> None:
-    """`--headless` 只管无头。以前它会把 slow_mo 置 0，结果跟参数顺序有关：
+    """`--headless` 只管无头。它若把 slow_mo 置 0，结果就跟参数顺序有关：
     `--slow-mo 300 --headless` 是 0，反过来是 300——同一个命令行两种语义。"""
     assert cli.parse_args(["start", "--slow-mo", "300", "--headless"])[2]["slow_mo"] == 300
     assert cli.parse_args(["start", "--headless", "--slow-mo", "300"])[2]["slow_mo"] == 300
@@ -82,13 +82,13 @@ def test_headless_does_not_touch_slow_mo_whatever_the_order() -> None:
 ])
 def test_free_text_positionals_that_look_like_urls_stay_positional(argv, word) -> None:
     """`sites <URL>` 是读该站点的经验、attach 的目标可以是 http 端点、find-url 的关键词
-    可以是地址——它们不能被当成 --url 吞掉（`sites <URL>` 曾因此变成「列出全部」）。"""
+    可以是地址——它们不能被当成 --url 吞掉（当成 --url 吞掉的话，`sites <URL>` 会变成「列出全部」）。"""
     sub, pos, opts = cli.parse_args(argv)
     assert pos == [word] and opts["url"] is None and sub == argv[0]
 
 
 @pytest.mark.parametrize("argv,fragment", [
-    (["status", "--prot", "8000"], "不认识的参数 --prot"),      # 拼错的参数不再被悄悄忽略
+    (["status", "--prot", "8000"], "不认识的参数 --prot"),      # 拼错的参数不会被悄悄忽略
     (["start", "--headles"], "不认识的参数 --headles"),
     (["start", "-x"], "不认识的参数 -x"),
     (["status", "--port=abc"], "参数 --port 应为整数，收到 'abc'"),
@@ -196,7 +196,7 @@ def test_cli_wires_explicit_options_to_the_client(monkeypatch, isolated_home) ->
 
 
 def test_status_reports_the_port_it_actually_probed(monkeypatch, isolated_home, capsys) -> None:
-    """端口按配置解析后是什么就报什么（以前固定打印字面量 None）。"""
+    """端口按配置解析后是什么就报什么（不固定打印字面量 None）。"""
     isolated_home.mkdir(parents=True)
     (isolated_home / "browser_agent.yaml").write_text("server: {port: 7100}", encoding="utf-8")
 
@@ -271,7 +271,7 @@ class _NoRequestsHttp:
 def test_run_with_a_bad_batch_exits_1_with_the_reason_and_no_traceback(
         monkeypatch, isolated_home, capsys) -> None:
     """走真实的 client.run：入参不对 → 退出码 1 + 一句原因（stderr），不是一页 traceback；
-    期间不连接、不启动服务（下面的替身碰到就判失败）。以前 `run '{"commands":[…]}'`
+    期间不连接、不启动服务（下面的替身碰到就判失败）。入参不先校验的话，`run '{"commands":[…]}'`
     会先拉起服务和浏览器，再回一句自相矛盾的 400；JSON 写错则是一页 traceback。"""
     real_cls = cli.BrowserAgentClient
     made = []
@@ -305,8 +305,8 @@ TEST_PORT = "18899"
 
 def _real_cli(home: Path, *args: str, module: str = "browser_agent.client") -> tuple[int, str]:
     """真实 CLI 子进程（args 为模块名之后的参数；不起服务；端口恒为测试端口）。
-    严格按 UTF-8 解码：CLI 的 stdout / stderr 都必须是合法 UTF-8——Windows 上 stderr
-    曾是系统代码页，非 UTF-8 字节会让捕获端整段丢失或得到乱码。"""
+    严格按 UTF-8 解码：CLI 的 stdout / stderr 都必须是合法 UTF-8——stderr 若按 Windows
+    默认的系统代码页输出，非 UTF-8 字节会让捕获端整段丢失或得到乱码。"""
     r = subprocess.run(
         [sys.executable, "-m", module, *args, f"--port={TEST_PORT}"],
         capture_output=True, encoding="utf-8", timeout=120, check=False,
@@ -370,7 +370,7 @@ def test_cli_streams_are_utf8(tmp_path: Path) -> None:
 
 
 def test_both_module_entry_points_reach_the_cli(tmp_path: Path) -> None:
-    """`python -m browser_agent.client`（历史入口）与 `browser_agent.cli`（控制台脚本
+    """`python -m browser_agent.client`（Python API 所在的模块）与 `browser_agent.cli`（控制台脚本
     指向的入口）进的是同一个界面；测试端口上没有服务，只读探测后如实退出 1。"""
     for module in ("browser_agent.client", "browser_agent.cli"):
         code, out = _real_cli(tmp_path, "status", module=module)
@@ -470,7 +470,7 @@ def test_find_url_and_check_pass_their_options_through(monkeypatch, isolated_hom
 ])
 def test_real_run_with_unparsable_input_fails_cleanly(tmp_path: Path, batch: str, expected: str) -> None:
     """真实子进程：run 的入参解析不了 → 退出码 1、原因在输出里、没有 traceback
-    （以前是一页 JSONDecodeError，打错的路径也报成 JSON 语法错）。解析先于一切服务
-    交互，所以这两个入参在任何情况下都不会启动服务。"""
+    （不先校验、直接当 JSON 解析是一页 JSONDecodeError，打错的路径也报成 JSON 语法错）。
+    解析先于一切服务交互，所以这两个入参在任何情况下都不会启动服务。"""
     code, out = _real_cli(tmp_path / "home", "run", batch, "--headless")
     assert code == 1 and expected in out and "Traceback" not in out, (code, out)

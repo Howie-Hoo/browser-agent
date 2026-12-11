@@ -485,7 +485,8 @@ def test_discover_enabled_only_when_port_really_listens(tmp_path):
 
 
 def test_read_devtools_info_non_ascii_is_invalid(tmp_path):
-    """撕裂写残留的非 ASCII 字节 → invalid 分类，不裸抛（旧码只捕 OSError）。"""
+    """撕裂写残留的非 ASCII 字节 → invalid 分类，不裸抛（只捕 OSError 拦不住：
+    UnicodeDecodeError 是 ValueError）。"""
     d = _fake_browser(tmp_path, "chrome")
     (d / "DevToolsActivePort").write_bytes(b"\xff\xfe\x80bad\n")
     info = ba.read_devtools_info(str(d))
@@ -500,6 +501,6 @@ def test_discover_stale_port_reports_offline_reason(tmp_path):
 
 
 def test_error_response_requires_klass():
-    """klass 是必填关键字：漏传是 TypeError（编译期失败），不再是静默误分类。"""
+    """klass 是必填关键字：漏传是 TypeError（编译期失败），不会静默误分类。"""
     with pytest.raises(TypeError):
         ba.error_response("x", ["c"])
