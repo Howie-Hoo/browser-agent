@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-from __future__ import annotations
-
 """
 BrowserProxyDOM — 页面结构文本化读取与会话状态快照 Mixin
-由 BrowserProxyAI（及 BrowserProxy）通过多继承组合使用，不独立实例化。
+由 BrowserProxy 通过继承组合使用，不独立实例化。
 """
+
+from __future__ import annotations
+
 import os
 import time
 

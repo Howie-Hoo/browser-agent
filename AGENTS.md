@@ -43,11 +43,26 @@ Python ≥ 3.10；Windows / macOS / Linux 三平台同一套代码，
     `browser_agent/reports.py`
   - 关停流程（实例门 → 排水 → 收尾 → SIGTERM；`exit_cleanup` 幂等）→ `browser_agent/shutdown.py`
   - 入口校验（来源校验 + 按路由的请求体字段 schema；判定都是纯函数）→ `browser_agent/http_guard.py`
-- 浏览器操作核心（两种模式的 start/stop、命令分发 `_dispatch`、Chromium 沙箱与降级；
-  `start()` 只备好浏览器与 default context，不建页；没有页面时名单外的命令由 `_dispatch`
-  回「无可用页面」）→ `browser_agent/proxy.py`
+- 浏览器操作内核（构造参数、标签页路由——并发模型：操作目标页由任务级 router 决定、
+  基础的页面命令：导航 / 等待 / DOM 读取 / 求值；其余命令族都是 mixin，经多继承组合）
+  → `browser_agent/proxy.py`
+- 浏览器生命周期（mixin：两种模式的 start/stop、Chromium 沙箱与降级、页注册的咽喉
+  `_register_existing_page`、attach 调试端口防护；`start()` 只备好浏览器与 default
+  context，不建页）→ `browser_agent/proxy_lifecycle.py`
+- 命令分发（mixin：`_dispatch`——一切执行路径的咽喉点。标签页键按会话命名空间化、
+  未知命令与「无可用页面」的兜底、结果补 success 且命令内部的异常不外抛、改变页面状态
+  的操作后清元素缓存；命令表按命令族分成几张小表）→ `browser_agent/proxy_dispatch.py`
+- 页面结构的文本化读取（mixin：标注 DOM / a11y 树 / 可交互元素 / 页面摘要 / DOM 快照与
+  差异 / 页面健康）→ `browser_agent/proxy_dom.py`
+- 等待与观察（mixin：wait_for_stable / smart_wait / watch_for_change / scroll_until_found）
+  → `browser_agent/proxy_wait.py`
+- 抽取与识别（mixin：extract / form_analyze / fill_form / detect_captcha）
+  → `browser_agent/proxy_extract.py`
+- 语义动作（mixin：find_and_act / hover_submenu / drag_drop / click_by_id）
+  → `browser_agent/proxy_act.py`
+- 截图（mixin：screenshot / clip_screenshot；落盘路径一律绝对路径）
+  → `browser_agent/proxy_capture.py`
 - 点击/输入/表单/滚动命令族（mixin）→ `browser_agent/proxy_input.py`
-- AI 高级感知（a11y 树 / find_and_act / form_analyze / watch_for_change…）→ `browser_agent/proxy_ai.py`（mixin）
 - 多标签页（含收养用户标签页 `list_user_tabs` / `adopt_tab`、空闲回收 `close_idle_tabs`）/
   iframe / 持久化 / 断言 / 下载落点 → `browser_agent/proxy_tabs.py`（mixin）
 - 网络记录（配了 `record_har_path` 之后，服务登记过的页的接口调用实时记录 + `analyze_network`；
@@ -56,8 +71,10 @@ Python ≥ 3.10；Windows / macOS / Linux 三平台同一套代码，
 - 站点经验（读写/匹配，纯文件操作 + 命令 mixin；解析缓存）→ `browser_agent/site_patterns.py`
 - 本地浏览器资源检索（书签/历史，纯文件操作 + 命令 mixin）→ `browser_agent/local_search.py`
 - attach 模式（浏览器发现 / DevToolsActivePort 四分类 / 偏好 / 端点解析 /
-  进程级 pin / 清单外浏览器受控探测 / 分类 remedy 与代开命令提示）→
-  `browser_agent/browser_attach.py`
+  进程级 pin / 分类 remedy 与代开命令提示）→ `browser_agent/browser_attach.py`
+- 清单外浏览器的受控探测（`attach --probe` 与 `/attach/discover`；探测范围严格限定在
+  应用数据根目录内）→ `browser_agent/browser_probe.py`（依赖 browser_attach 的发现与
+  目录校验；browser_attach 不反过来依赖它）
 - 全生命周期日志（滚动文件，单写者=服务进程，每个实例一份 `server-<端口>.log`；`service` 一行日志、`tail` 读末尾）→ `browser_agent/logs.py`
 - 用户数据目录（~/.browser-agent/，一次性迁移）→ `browser_agent/user_data.py`
 - 基础工具（系统资源预检：三平台原生取可用内存 / 报告产物目录 `report_dir` /
@@ -79,7 +96,8 @@ Python ≥ 3.10；Windows / macOS / Linux 三平台同一套代码，
 
 依赖方向是单向的：`instance` / `session_pages` ← `app_state` ← `executor` ← `routes` ←
 `shutdown` ← `server`；`records` / `proc_tree` / `config` / `http_guard` / `logs` / `utils`
-/ `reports` / `proxy_network` 各自只被下游引用。
+/ `reports` / `proxy_network` 各自只被下游引用；`browser_probe` → `browser_attach`、各个
+`proxy_*` mixin → `proxy` 是单向的，先导入谁都不该循环。
 跨模块共用的名字不带下划线（`app_state.STATE`、`executor.execute_commands`、
 `shutdown.exit_cleanup`、`routes.json_response` / `read_body`），下划线留给模块内部。
 

@@ -16,6 +16,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
 from browser_agent.proxy import BrowserProxy  # noqa: E402
 from browser_agent import proxy  # noqa: E402
+from browser_agent import proxy_lifecycle  # noqa: E402  浏览器生命周期（沙箱判定在这里）
 from fakes import make_fake_browser  # noqa: E402
 
 
@@ -605,7 +606,7 @@ def test_sandbox_can_be_disabled_explicitly_or_by_root(monkeypatch) -> None:
     p = BrowserProxy(no_sandbox=True)
     assert "--no-sandbox" in p._managed_launch_args()["args"]
     assert p.sandbox_info()["state"] == "off"
-    monkeypatch.setattr(proxy, "_running_as_root", lambda: True)
+    monkeypatch.setattr(proxy_lifecycle, "_running_as_root", lambda: True)
     p = BrowserProxy()
     assert "--no-sandbox" in p._managed_launch_args()["args"]
     assert "root" in p.sandbox_info()["reason"]
@@ -625,7 +626,7 @@ def test_proxy_authentication_is_passed_to_the_browser() -> None:
     "socket failed: Operation not permitted  (sandbox)",
 ])
 def test_sandbox_failures_are_recognised(message: str) -> None:
-    assert proxy.is_sandbox_failure(RuntimeError(message)) is True
+    assert proxy_lifecycle.is_sandbox_failure(RuntimeError(message)) is True
 
 
 @pytest.mark.parametrize("message", [
@@ -634,7 +635,7 @@ def test_sandbox_failures_are_recognised(message: str) -> None:
     "net::ERR_CONNECTION_REFUSED at sandbox.example.com",   # 只是网址里带 sandbox
 ])
 def test_other_launch_failures_are_not_mistaken_for_sandbox(message: str) -> None:
-    assert proxy.is_sandbox_failure(RuntimeError(message)) is False
+    assert proxy_lifecycle.is_sandbox_failure(RuntimeError(message)) is False
 
 
 def test_sandbox_failure_degrades_with_a_record_and_other_errors_propagate(monkeypatch, isolated_home) -> None:

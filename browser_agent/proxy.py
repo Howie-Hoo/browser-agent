@@ -1,18 +1,20 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-BrowserProxy — Playwright 浏览器操作核心类
-由 server.py 托管，通过 client.py 使用。
+BrowserProxy — Playwright 浏览器操作核心类，由服务端持久托管，client 经 HTTP 调用。
 
-核心方法在本文件中，AI 高级方法在 proxy_ai.py，
-标签页/持久化方法在 proxy_tabs.py，通过 mixin 继承组合。
+本文件是内核：构造参数、标签页路由（并发模型：操作目标页由任务级 router 决定）与基础的
+页面命令（导航 / 等待 / DOM 读取 / 求值）。其余按关注点拆成 mixin，经多继承组合：
+- proxy_lifecycle：两种模式的连接 / 启动 / 关闭，页注册的咽喉，调试端口防护
+- proxy_dispatch：命令分发 _dispatch（一切执行路径的咽喉点）
+- proxy_dom / proxy_wait / proxy_extract / proxy_act / proxy_capture / proxy_input：命令族
+- proxy_tabs / proxy_auth / proxy_network：标签页与收养、登录态、网络记录
+- site_patterns / local_search：站点经验、本地检索
 """
 from __future__ import annotations
 
 import asyncio
-import base64
 import contextvars
-import os
 import sys
 import time
 from typing import Optional
@@ -22,50 +24,26 @@ if hasattr(sys.stdout, "reconfigure"):
 if hasattr(sys.stderr, "reconfigure"):
     sys.stderr.reconfigure(encoding="utf-8")
 
-from .utils import BROWSER_STOP_SEC, command_needs_page, log, emit, no_page_result
-from .proxy_ai import BrowserProxyAI
+from .proxy_dom import BrowserProxyDOM
+from .proxy_wait import BrowserProxyWait
+from .proxy_extract import BrowserProxyExtract
+from .proxy_act import BrowserProxyAct
+from .proxy_capture import BrowserProxyCapture
 from .proxy_input import BrowserProxyInput
 from .proxy_tabs import BrowserProxyTabs
 from .proxy_auth import BrowserProxyAuth
 from .proxy_network import BrowserProxyNetwork
+from .proxy_lifecycle import BrowserProxyLifecycle
+from .proxy_dispatch import BrowserProxyDispatch
 from .site_patterns import BrowserProxySites
 from .local_search import BrowserProxyLocalSearch
-from . import user_data
+from .utils import log, emit
 
 
-# Chromium 沙箱初始化失败的报错特征（Playwright 透传的浏览器 stderr 摘要）
-_SANDBOX_MARKERS = (
-    "running as root without --no-sandbox",
-    "no usable sandbox",
-    "failed to move to new namespace",
-)
-_PERMISSION_MARKERS = ("operation not permitted", "permission denied", "operation not allowed")
-
-
-def is_sandbox_failure(error: BaseException) -> bool:
-    """启动异常是否是「Chromium 沙箱起不来」。纯函数，任意平台可测。
-
-    只有明确的沙箱特征才降级：其余启动失败（没装浏览器 / 端口占用 / 参数错）
-    必须原样抛出，降级只会把真正的原因藏起来。
-    """
-    text = str(error).lower()
-    if any(m in text for m in _SANDBOX_MARKERS):
-        return True
-    return "sandbox" in text and any(m in text for m in _PERMISSION_MARKERS)
-
-
-def _running_as_root() -> bool:
-    geteuid = getattr(os, "geteuid", None)   # Windows 没有这个接口
-    return bool(geteuid and geteuid() == 0)
-
-
-def _first_line(error: BaseException) -> str:
-    return " ".join(str(error).split())[:300]
-
-
-class BrowserProxy(BrowserProxyAI, BrowserProxyTabs, BrowserProxyAuth,
+class BrowserProxy(BrowserProxyDOM, BrowserProxyWait, BrowserProxyExtract, BrowserProxyAct,
+                   BrowserProxyCapture, BrowserProxyTabs, BrowserProxyAuth,
                    BrowserProxySites, BrowserProxyLocalSearch, BrowserProxyInput,
-                   BrowserProxyNetwork):
+                   BrowserProxyNetwork, BrowserProxyLifecycle, BrowserProxyDispatch):
     """Playwright 浏览器操作封装，由服务端持久托管。
 
     两种模式：
@@ -119,6 +97,13 @@ class BrowserProxy(BrowserProxyAI, BrowserProxyTabs, BrowserProxyAuth,
         self.cdp_endpoint = cdp_endpoint
         # attach 模式禁用 stealth：真实用户浏览器即指纹，注入反而画蛇添足
         self.stealth_enabled = stealth_enabled and mode != "attach"
+        self._init_runtime_state(storage_guard, context_resolver)
+
+    def _init_runtime_state(self, storage_guard=None, context_resolver=None) -> None:
+        """浏览器句柄、标签页路由与按页隔离的运行态（并发批不串扰）。
+
+        storage_guard / context_resolver 由运行态在构造时注入（见各自的注释）。
+        """
         self._playwright = None
         self._browser = None
         self._contexts = {}
@@ -262,312 +247,12 @@ class BrowserProxy(BrowserProxyAI, BrowserProxyTabs, BrowserProxyAuth,
             and getattr(p, "context", None) is self._contexts.get("default")
         )
 
-    async def _apply_stealth(self, page) -> None:
-        """按配置注入 stealth（attach 模式自动跳过）。"""
-        if not self.stealth_enabled:
-            return
-        from playwright_stealth import Stealth
-        await Stealth().apply_stealth_async(page)
-
-    def _debug_port_patterns(self) -> list:
-        """端口防护的拦截模式（无端口 → 空表）。只拦 http 探测；WebSocket
-        握手不经 page.route，不在拦截范围（文档已注明）。"""
-        port = self._attached_port
-        return [f"http://127.0.0.1:{port}/**", f"http://localhost:{port}/**"] if port else []
-
-    async def _guard_debug_port(self, target) -> None:
-        """attach 端口防护：拦截页面脚本对本机 CDP 调试端口的探测（反风控）。
-
-        页面可用 fetch 127.0.0.1:{调试端口} 探测浏览器是否开着自动化接口，
-        这是常见的自动化检测面。只拦本连接的端口，不影响其他本地服务；
-        挂载失败不阻断建页（防护尽力而为）。managed 模式无端口暴露，不调用。
-        target 为 Page 或自建 Context——context 级挂载可覆盖弹窗与其后续页。
-        """
-        if not self._attached_port:
-            return
-
-        async def _abort(route) -> None:
-            try:
-                await route.abort()
-            except Exception:
-                pass
-
-        for pattern in self._debug_port_patterns():
-            try:
-                await target.route(pattern, _abort)
-            except Exception as e:
-                log(f"⚠️ 调试端口防护未挂载（{pattern}）: {e}")
-
-    async def _unguard_debug_port(self, page) -> None:
-        """撤销页面上的端口防护路由（收养结束时调用——最小侵入不留残余拦截）。
-
-        unroute(模式) 移除该模式全部 handler；页面从未挂过时静默。
-        """
-        if not self._attached_port:
-            return
-        for pattern in self._debug_port_patterns():
-            try:
-                await page.unroute(pattern)
-            except Exception:
-                pass
-
-    async def _register_page(self, context, key: str, label: str = ""):
-        """在指定 context 建页并注册：stealth / 超时 / 崩溃与下载监听统一在此。
-
-        新页成为当前任务上下文的操作目标（contextvar），并初始化其按页隔离的运行态。
-        """
-        page = await context.new_page()
-        await self._apply_stealth(page)
-        page.set_default_timeout(self.default_timeout)
-        page.on("crash", lambda p: log(f"⚠️ 页面 '{label or key}' 崩溃！状态已失效"))
-        page.on("download", self._on_download)
-        await self._register_existing_page(key, page, health_listeners=True)
-        return page
-
-    async def _register_existing_page(self, key: str, page,
-                                      health_listeners: bool = False) -> None:
-        """把已存在的页纳入服务管理——建页与 adopt_tab 收养的**唯一注册咽喉**：
-        注册、切换操作目标（顺带刷新活动时间）、健康监听、网络记录、端口防护。
-
-        端口防护挂页级，但所在 context 已整体挂过（自建 context）则跳过——
-        同一套模式重复注册只是死代码加一次 CDP 往返。
-        """
-        self._pages[key] = page
-        if health_listeners:
-            self._setup_health_listeners(page, key)
-        self._watch_network(page, key)
-        self._set_current_tab(key)  # 切页即刷新 _tab_last_used（无需再显式 touch）
-        if self._attached_port and \
-                getattr(page, "context", None) not in self._guarded_contexts:
-            await self._guard_debug_port(page)
-
-    def _har_context_args(self) -> dict:
-        """服务自己建 default context 时的 HAR 录制参数。
-
-        HAR 文件只由 default context 用 Playwright 原生录制（这个 context 关闭时落盘）：
-        多个 context 写同一个文件会互相覆盖，别的 context 里的接口调用走实时记录
-        （proxy_network）。
-        """
-        if not self.record_har_path:
-            return {}
-        os.makedirs(os.path.dirname(os.path.abspath(self.record_har_path)) or ".", exist_ok=True)
-        return {"record_har_path": self.record_har_path}
-
-    async def start(self) -> None:
-        from playwright.async_api import async_playwright
-        self._closing = False          # 新的一次连接：断连告警重新生效
-        self._playwright = await async_playwright().start()
-        if self.mode == "attach":
-            await self._start_attached()
-        else:
-            await self._start_managed()
-
-        # 这里不建页：连接 / 启动只把浏览器与 default context 备好，标签页等第一条
-        # 用到页面的命令再在会话自己的 context 里开（AppState.ensure_page）
-        self._watch_disconnect()
-        if self.mode == "attach":
-            # 连接与 default context 都就绪才落 pin：半启动失败不留幽灵 pin，
-            # 否则会把用户重试时换到正确浏览器的第一次连接也挡掉
-            from .browser_attach import attach_identity, set_pinned_dir
-            set_pinned_dir(attach_identity(self._attach_info))
-            log(f"已附着用户浏览器 [{'无头' if self.headless else '有头'}] "
-                f"{self._attach_info.get('browser_dir') or self._attach_info.get('endpoint')}")
-        else:
-            log(f"浏览器已启动 [{'无头' if self.headless else '有头'}] "
-                f"{self.viewport['width']}x{self.viewport['height']}")
-
-    def _watch_disconnect(self) -> None:
-        """意外断连才告警（用户关了浏览器、浏览器崩溃）；stop() 主动关闭时
-        disconnected 是预期内的，结果由 stop() 记，这里不出声。"""
-        self._browser.on("disconnected", lambda _browser: None if self._closing
-                         else log("⚠️ 浏览器连接断开！"))
-
-    def _managed_launch_args(self) -> dict:
-        """Chromium 启动参数。沙箱默认开启：本服务就是用来访问任意网站的，
-        关掉沙箱等于把用户权限直接交给一个被攻破的渲染进程。"""
-        args = ["--disable-dev-shm-usage"]
-        if self.no_sandbox:
-            self._sandbox = {"state": "off", "reason": "配置了 no_sandbox"}
-            args.append("--no-sandbox")
-        elif _running_as_root():
-            # root 下 Chromium 拒绝带沙箱启动；root 容器里没有别的选择
-            self._sandbox = {"state": "off", "reason": "以 root 运行，Chromium 不支持带沙箱"}
-            args.append("--no-sandbox")
-        launch_args = {"headless": self.headless, "slow_mo": self.slow_mo, "args": args}
-        if self.proxy_server:
-            proxy = {"server": self.proxy_server}
-            if self.proxy_username or self.proxy_password:
-                proxy["username"] = self.proxy_username
-                proxy["password"] = self.proxy_password
-            launch_args["proxy"] = proxy
-        return launch_args
-
-    def sandbox_info(self) -> dict:
-        """沙箱状态（attach 模式是用户自己的浏览器，不适用 → None）。"""
-        return dict(self._sandbox) if self.mode != "attach" else None
-
-    async def _start_managed(self) -> None:
-        launch_args = self._managed_launch_args()
-        try:
-            self._browser = await self._playwright.chromium.launch(**launch_args)
-        except Exception as e:
-            if not is_sandbox_failure(e):
-                raise
-            # 环境不支持 Chromium 沙箱（容器的 seccomp / AppArmor 策略、内核未放开
-            # user namespaces…）：降级为无沙箱继续启动并如实记录——启动失败会让
-            # 服务整体不可用，静默降级则让人以为有沙箱
-            reason = _first_line(e)
-            self._sandbox = {"state": "degraded", "reason": reason}
-            log(f"⚠️ Chromium 沙箱无法启动，已降级为无沙箱运行（安全性下降）: {reason}")
-            launch_args["args"] = sorted(set(launch_args["args"]) | {"--no-sandbox"})
-            self._browser = await self._playwright.chromium.launch(**launch_args)
-
-        context_args = {"viewport": self.viewport}
-        if self.ignore_https_errors:
-            context_args["ignore_https_errors"] = True
-        if self.record_video_dir:
-            os.makedirs(self.record_video_dir, exist_ok=True)
-            context_args["record_video_dir"] = self.record_video_dir
-        context_args.update(self._har_context_args())
-
-        state_path = user_data.state_file()
-        if os.path.isfile(state_path) and not self.no_storage:
-            context_args["storage_state"] = state_path
-            log(f"自动复用持久化会话凭证: {state_path}")
-        elif self.no_storage:
-            log("沙箱模式已开启: 本次会话不加载任何持久化状态")
-
-        self._contexts["default"] = await self._browser.new_context(**context_args)
-
-    async def _start_attached(self) -> None:
-        """CDP 附着用户日常浏览器（硬错不降级，契约见 browser_attach 模块头）。"""
-        from .browser_attach import (resolve_endpoint, format_attach_error,
-                                     attach_identity, pin_mismatch_error,
-                                     endpoint_port)
-        # 解析含同步文件 IO + TCP 探测（失败路径还会全盘重扫发现根，最坏秒级）：
-        # 下线程执行，不阻塞事件循环上其他会话的批与 /status 轮询
-        info = await asyncio.to_thread(resolve_endpoint,
-                                       self.attach_dir, self.cdp_endpoint)
-        if not info.get("ok"):
-            raise RuntimeError(format_attach_error(info))
-        # 进程级身份 pin：本进程已附着过别的浏览器/端点 → 硬错（不静默换目标）。
-        # 身份令牌含端点直连（目录与端点两种身份不互通）
-        identity = attach_identity(info)
-        pin_err = pin_mismatch_error(identity)
-        if pin_err:
-            raise RuntimeError(pin_err)
-        # 连接超时给足用户在浏览器里点「允许」的时间（Chrome 新式开关每条新连接
-        # 都要授权一次；Playwright 默认 30s 太短，用户来不及点「允许」）。
-        # BROWSER_AGENT_CONNECT_TIMEOUT_MS 可调。
-        try:
-            connect_timeout_ms = int(os.getenv("BROWSER_AGENT_CONNECT_TIMEOUT_MS", "120000"))
-        except ValueError:
-            connect_timeout_ms = 120000
-        self._browser = await self._playwright.chromium.connect_over_cdp(
-            info["endpoint"], timeout=connect_timeout_ms)
-        contexts = self._browser.contexts
-        # 有既有 context = 用户真实 profile（登录态即来自它）→ 共享，只加页不关它
-        self._shared_default_context = bool(contexts)
-        if contexts:
-            self._contexts["default"] = contexts[0]     # 用户自己的 context：没法再给它加原生 HAR 录制
-        else:
-            self._contexts["default"] = await self._browser.new_context(**self._har_context_args())
-        self._attached_port = endpoint_port(info["endpoint"])
-        self._attach_info = {
-            "endpoint": info["endpoint"],
-            "browser_dir": info.get("browser_dir"),
-            "browser_version": self._browser.version,
-            "source": info.get("source"),
-            "debug_port": self._attached_port,
-        }
-
-    async def stop(self) -> bool:
-        """关闭浏览器与 driver。返回 True = 干净关闭；False = 超时放弃（不抛异常）。
-
-        driver 挂死时 Playwright 的 close 永不返回——实测冻结 driver 后 POST /shutdown
-        被受理，服务却卡在关浏览器这一步，永久停在维护态、拒绝一切请求。所以限时
-        等待；放弃之后残留的进程由服务端按记录在案的进程树回收（records 模块）。
-        """
-        self._closing = True           # 主动关闭：disconnected 事件不再告警
-        try:
-            await asyncio.wait_for(self._close_all(), timeout=BROWSER_STOP_SEC)
-            # 关没关只有这里知道：日志记在这一层、只记一次（调用方不再重复）。
-            # attach 只断开连接、用户浏览器原样保留——按模式说，不看连接时有没有现成的 context
-            log("已断开浏览器连接（用户浏览器保持运行）" if self.mode == "attach" else "浏览器已关闭")
-            return True
-        except asyncio.TimeoutError:
-            log(f"⚠️ 浏览器在 {BROWSER_STOP_SEC}s 内未关闭（driver 无响应），放弃等待")
-        except Exception as e:
-            log(f"⚠️ 关闭浏览器时出错（残留进程由进程树回收兜底）: {e}")
-        return False
-
-    async def _close_all(self) -> None:
-        if self._browser:
-            if self._shared_default_context:
-                # attach：只关自建标签页（adopt_tab 收养的用户页除外），
-                # close() 对连接型浏览器仅断开连接——用户浏览器与其余标签页原样保留
-                for key, page in list(self._pages.items()):
-                    if key in self._adopted_tabs:
-                        continue
-                    try:
-                        await page.close()
-                    except Exception:
-                        pass
-                self._pages.clear()
-                self._adopted_tabs.clear()
-                self._adopted_users.clear()
-            else:
-                # default context 是服务自己建的：显式关掉它。Playwright 只在 context.close()
-                # 时才把 HAR 落盘；连接型浏览器（attach）断开时也不会替我们关自建的 context
-                context = self._contexts.get("default")
-                if context is not None:
-                    try:
-                        await context.close()
-                    except Exception:
-                        pass
-            await self._browser.close()
-        if self._playwright:
-            await self._playwright.stop()
-
-    @property
-    def current_url(self) -> str:
-        return self._page.url if self._page else ""
-
-    def is_browser_open(self) -> bool:
-        return self._browser is not None and self._browser.is_connected()
-
     def _resolve_url(self, url: Optional[str]) -> str:
         if not url:
             return self.base_url
         if url.startswith(("http://", "https://", "data:", "file:")):
             return url
         return self.base_url + ("/" if not url.startswith("/") else "") + url
-
-    def _setup_health_listeners(self, page, tab_key: Optional[str] = None) -> None:
-        """为页面绑定运行时健康监控事件（缓冲按标签页键隔离，并发批不串扰）。"""
-        key = tab_key or self._tab()
-
-        def on_console(msg):
-            if msg.type in ("error", "warning"):
-                buf = self._console_errors.setdefault(key, [])
-                buf.append({
-                    "type": msg.type, "text": msg.text[:300],
-                    "url": (msg.location or {}).get("url", "")
-                })
-                if len(buf) > 50:
-                    buf.pop(0)
-
-        def on_request_failed(req):
-            buf = self._failed_requests.setdefault(key, [])
-            buf.append({
-                "url": req.url[:200],
-                "reason": req.failure or "unknown"
-            })
-            if len(buf) > 50:
-                buf.pop(0)
-
-        page.on("console", on_console)
-        page.on("requestfailed", on_request_failed)
 
     # ── 导航 ──────────────────────────────────────────────
 
@@ -578,78 +263,6 @@ class BrowserProxy(BrowserProxyAI, BrowserProxyTabs, BrowserProxyAuth,
         title = await self._page.title()
         emit({"type": "navigate", "url": target, "title": title})
         return {"url": target, "title": title}
-
-    # ── 截图 ──────────────────────────────────────────────
-
-    async def screenshot(
-        self,
-        path: Optional[str] = None,
-        full_page: bool = True,
-        selector: Optional[str] = None,
-        clip: Optional[dict] = None,
-        return_base64: bool = False,
-        image_type: Optional[str] = None,
-        quality: int = 80,
-        scale: Optional[str] = None,
-    ) -> dict:
-        """截图。省 token 优先级：clip/selector（元素）> viewport > full_page；
-        内容型页面 image_type="jpeg"（quality 默认 80）通常比 PNG 小 3~5 倍；
-        scale="css" 按页面 CSS 像素出图（devicePixelRatio>1 的机器上更小）。
-
-        image_type 缺省时按 path 后缀推断（.jpg/.jpeg → jpeg，其余 png）；
-        显式指定且与后缀不符时改写后缀以匹配实际格式（返回的 path 是最终路径）。
-        """
-        if image_type not in (None, "png", "jpeg"):
-            return {"ok": False, "error": "image_type 仅支持 png | jpeg"}
-        if path:
-            # 相对路径按服务进程 cwd 写入；返回绝对路径（落盘产物路径一律绝对路径）
-            path = os.path.abspath(path)
-        if image_type is None:
-            ext = os.path.splitext(path or "")[1].lower()
-            image_type = "jpeg" if ext in (".jpg", ".jpeg") else "png"
-        if path:
-            os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
-            if not path.lower().endswith(f".{image_type}"):
-                path = f"{path.rsplit('.', 1)[0] if '.' in os.path.basename(path) else path}.{image_type}"
-
-        # type/quality 规则单点构造（元素与页面两条分支共用）
-        kwargs = {"type": image_type}
-        if image_type == "jpeg":
-            kwargs["quality"] = quality
-
-        if selector:
-            el = await self._page.wait_for_selector(selector)
-            if path:
-                await el.screenshot(path=path, **kwargs)
-                emit({"type": "screenshot", "path": path, "selector": selector})
-                return {"path": path}
-            data = await el.screenshot(**kwargs)
-            b64 = base64.b64encode(data).decode()
-            emit({"type": "screenshot", "base64": b64, "selector": selector})
-            return {"base64": b64}
-
-        if clip:
-            kwargs["clip"] = clip
-        else:
-            kwargs["full_page"] = full_page
-        if scale in ("css", "device"):
-            kwargs["scale"] = scale
-        if path:
-            await self._page.screenshot(path=path, **kwargs)
-            log(f"截图: {path}")
-            if return_base64:
-                with open(path, "rb") as f:
-                    b64 = base64.b64encode(f.read()).decode()
-                emit({"type": "screenshot", "path": path, "base64": b64})
-                return {"path": path, "base64": b64}
-            emit({"type": "screenshot", "path": path})
-            return {"path": path}
-
-        data = await self._page.screenshot(**kwargs)
-        b64 = base64.b64encode(data).decode()
-        emit({"type": "screenshot", "base64": b64})
-        return {"base64": b64}
-
 
     # ── 等待 ──────────────────────────────────────────────
 
@@ -849,161 +462,3 @@ class BrowserProxy(BrowserProxyAI, BrowserProxyTabs, BrowserProxyAuth,
         if went:
             return {"ok": True, "went_back": True, "url": page.url}
         return {"ok": True, "went_back": False, "note": "没有可后退的历史"}
-
-    # ── 命令分发 ──────────────────────────────────────────
-
-    # 注册/查找标签页的命令及其键参数——命名空间化的唯一事实来源（server 不再维护清单）
-    _TAB_KEY_ACTIONS = {"new_tab", "switch_tab", "close_tab",
-                        "new_isolated_session", "new_shared_session",
-                        "adopt_tab"}
-    # 注意：load_profile 不在此列——其 name 是 profile 文件名而非标签页名，
-    # 作用域化会破坏 profile 查找（profile::name 页键维持全局共享语义）
-
-    async def _dispatch(self, cmd: dict) -> dict:
-        action = cmd.get("action", "")
-        p = {k: v for k, v in cmd.items() if k not in ("action", "stop_on_error", "comment")}
-
-        # 标签页键按会话命名空间化（sid::name）：在 dispatch 咽喉点统一进行，
-        # /run 主循环、loop 子命令、if_error_then 降级链、ensure_auth 的
-        # login_commands——一切执行路径全部覆盖，多会话不撞键不误关。
-        sid = self._router_sid()
-        if sid and action in self._TAB_KEY_ACTIONS:
-            if action == "new_tab" and not p.get("name"):
-                p["name"] = f"tab_{len(self._pages)}"
-            if "name" in p:
-                p["name"] = self.tab_key(sid, p["name"])
-
-        handlers = {
-            "navigate":          lambda: self.navigate(p.get("url"), p.get("wait_until", "networkidle")),
-            "screenshot":        lambda: self.screenshot(p.get("path"), p.get("full_page", True),
-                                                         p.get("selector"), p.get("clip"), p.get("return_base64", False),
-                                                         p.get("image_type", "png"), p.get("quality", 80), p.get("scale")),
-            "click":             lambda: self.click(p["selector"], p.get("button", "left"),
-                                                    p.get("click_count", 1), p.get("delay", 0), p.get("position")),
-            "click_xy":          lambda: self.click_xy(p["x"], p["y"], p.get("button", "left"),
-                                                       p.get("click_count", 1), p.get("delay", 0)),
-            "click_text":        lambda: self.click_text(p["text"], p.get("exact", False)),
-            "click_nth":         lambda: self.click_nth(p["selector"], p.get("index", 0)),
-            "type":              lambda: self.type_text(p["selector"], p["text"], p.get("clear_first", True), p.get("delay", 0)),
-            "fill":              lambda: self.fill(p["selector"], p["value"]),
-            "clear":             lambda: self.clear(p["selector"]),
-            "press_key":         lambda: self.press_key(p["key"], p.get("selector")),
-            "select":            lambda: self.select_option(p["selector"], p.get("value"), p.get("label"), p.get("index")),
-            "check":             lambda: self.check(p["selector"], p.get("force", False)),
-            "uncheck":           lambda: self.uncheck(p["selector"]),
-            "upload_file":       lambda: self.upload_file(p["selector"], p.get("files") or p.get("file_path")),
-            "hover":             lambda: self.hover(p["selector"]),
-            "scroll":            lambda: self.scroll(p.get("selector"), p.get("x", 0), p.get("y", 500),
-                                                     p.get("direction")),
-            "scroll_to_element": lambda: self.scroll_to_element(p["selector"]),
-            "drag_and_drop":     lambda: self.drag_and_drop(p["source"], p["target"]),
-            "wait_for":          lambda: self.wait_for(p["selector"], p.get("state", "visible"), p.get("timeout")),
-            "wait_for_text":     lambda: self.wait_for_text(p["text"], p.get("timeout")),
-            "wait_ms":           lambda: self.wait_ms(p.get("ms", 1000)),
-            "get_text":          lambda: self.get_text(p["selector"]),
-            "get_all_text":      lambda: self.get_all_text(p["selector"]),
-            "get_attr":          lambda: self.get_attr(p["selector"], p["attr"]),
-            "get_count":         lambda: self.get_count(p["selector"]),
-            "get_html":          lambda: self.get_html(p.get("selector"), p.get("outer", False)),
-            "get_style":         lambda: self.get_style(p["selector"], p["prop"]),
-            "get_bounding_box":  lambda: self.get_bounding_box(p["selector"]),
-            "get_value":         lambda: self.get_value(p["selector"]),
-            "is_visible":        lambda: self.is_visible(p["selector"]),
-            "is_enabled":        lambda: self.is_enabled(p["selector"]),
-            "is_checked":        lambda: self.is_checked(p["selector"]),
-            "eval_js":           lambda: self.eval_js(p["script"], p.get("selector"), p.get("isolated", False)),
-            "get_title":         lambda: self.get_title(),
-            "get_url":           lambda: self.get_url(),
-            "reload":            lambda: self.reload(p.get("wait_until", "networkidle")),
-            "go_back":           lambda: self.go_back(p.get("wait_until", "load")),
-            # 标签页/持久化/断言（来自 BrowserProxyTabs mixin）
-            "new_tab":           lambda: self.new_tab(p.get("name", "tab_" + str(len(self._pages)))),
-            "new_isolated_session": lambda: self.new_isolated_session(p["name"], p.get("profile")),
-            "new_shared_session": lambda: self.new_shared_session(p["name"]),
-            "switch_tab":        lambda: self.switch_tab(p["name"]),
-            "close_tab":         lambda: self.close_tab(p["name"]),
-            "list_user_tabs":    lambda: self.list_user_tabs(),
-            "adopt_tab":         lambda: self.adopt_tab(p.get("index"), p.get("name", ""), p.get("activate", True),
-                                                      p.get("url", ""), p.get("title", ""), p.get("active", False)),
-            "mock_route":        lambda: self.mock_route(p["url_pattern"], p.get("response_data", {})),
-            "clear_routes":      lambda: self.clear_routes(),
-            "analyze_network":   lambda: self.analyze_network(),
-            "wait_for_download": lambda: self.wait_for_download(p["filename"]),
-            "save_cookies":      lambda: self.save_cookies(p.get("path", user_data.cookies_file())),
-            "load_cookies":      lambda: self.load_cookies(p.get("path", user_data.cookies_file())),
-            "save_storage":      lambda: self.save_storage(p.get("path", user_data.state_file())),
-            "clear_storage":     lambda: self.clear_storage(),
-            # 站点经验（来自 BrowserProxySites mixin；纯文件操作，无需浏览器）
-            "list_sites":        lambda: self.list_sites(),
-            "read_site":         lambda: self.read_site(p.get("domain") or p.get("url")),
-            "write_site":        lambda: self.write_site(p["domain"], p.get("aliases"), p.get("platform"), p.get("patterns"), p.get("pitfalls")),
-            "delete_site":       lambda: self.delete_site(p["domain"]),
-            # 本地浏览器资源检索（来自 BrowserProxyLocalSearch mixin；纯文件操作）
-            "search_local":      lambda: self.search_local(p.get("keywords", p.get("keyword")),
-                                                           p.get("only"), p.get("browser"),
-                                                           p.get("limit", 20), p.get("since"),
-                                                           p.get("sort", "recent")),
-            # 认证会话（来自 BrowserProxyAuth mixin）
-            "save_profile":      lambda: self.save_profile(p["name"], p.get("include_auth", True)),
-            "load_profile":      lambda: self.load_profile(p["name"], p.get("into", "new"), p.get("navigate", True)),
-            "has_profile":       lambda: self.has_profile(p["name"]),
-            "list_profiles":     lambda: self.list_profiles(),
-            "delete_profile":    lambda: self.delete_profile(p["name"]),
-            "check_auth":        lambda: self.check_auth(p.get("name")),
-            "ensure_auth":       lambda: self.ensure_auth(p.get("name"), p.get("login_commands")),
-            "assert_text":       lambda: self.assert_text(p["selector"], p["expected"]),
-            "assert_url":        lambda: self.assert_url(p["expected"]),
-            "assert_visible":    lambda: self.assert_visible(p["selector"]),
-            "assert_value":      lambda: self.assert_value(p["selector"], p["expected"]),
-            "get_annotated_dom": lambda: self.get_annotated_dom(),
-            # AI 高级方法（来自 BrowserProxyAI mixin）
-            "get_page_summary":  lambda: self.get_page_summary(),
-            "snapshot_dom":      lambda: self._snapshot_dom(),
-            "get_dom_diff":      lambda: self.get_dom_diff(p.get("snapshot")),
-            "fill_form":         lambda: self.fill_form(p["fields"]),
-            "wait_for_stable":   lambda: self.wait_for_stable(p.get("timeout", 10000)),
-            "click_by_id":       lambda: self.click_by_id(p["id"]),
-            "extract":           lambda: self.extract(p["schema"], p.get("wait_timeout", 3000)),
-            "get_session_context": lambda: self.get_session_context(),
-            "get_interactive_elements": lambda: self.get_interactive_elements(p.get("limit", 50), p.get("_use_cache", True)),
-            "get_a11y_tree":     lambda: self.get_a11y_tree(p.get("root_selector"), p.get("interesting_only", True)),
-            "switch_frame":      lambda: self.switch_frame(p.get("selector"), p.get("name"), p.get("url_contains")),
-            "switch_to_main_frame": lambda: self.switch_to_main_frame(),
-            "list_frames":       lambda: self.list_frames(),
-            "get_page_health":   lambda: self.get_page_health(),
-            "scroll_until_found": lambda: self.scroll_until_found(p["selector"], p.get("max_scrolls", 10), p.get("scroll_step", 800), p.get("timeout_per_scroll", 1000)),
-            "find_and_act":      lambda: self.find_and_act(p["description"], p.get("act", "click"), p.get("value")),
-            "detect_captcha":    lambda: self.detect_captcha(),
-            "form_analyze":      lambda: self.form_analyze(p.get("form_selector", "form")),
-            "watch_for_change":  lambda: self.watch_for_change(p["conditions"], p.get("timeout", 10000), p.get("poll_interval", 500)),
-            "hover_submenu":     lambda: self.hover_submenu(p["hover_selector"], p.get("click_selector"), p.get("wait_after_hover", 600)),
-            "smart_wait":        lambda: self.smart_wait(p["condition"], p.get("value"), p.get("timeout", 10000)),
-            "drag_drop":         lambda: self.drag_drop(p["source_selector"], p.get("target_selector"), p.get("target_x"), p.get("target_y"), p.get("steps", 15)),
-            "clip_screenshot":   lambda: self.clip_screenshot(p["selector"], p.get("path")),
-        }
-
-        if action not in handlers:
-            return {"success": False, "error": f"未知命令: '{action}'。支持: {sorted(handlers.keys())}"}
-        if self._page is None and command_needs_page(cmd):
-            return no_page_result()
-
-        try:
-            res = await handlers[action]()
-            if isinstance(res, dict):
-                # success 缺省回落 ok：拒绝/失败类结果（如 clear_storage 守卫拒绝）
-                # 只带 ok=false，若默认 success=True 会把失败步骤误判为成功
-                res["success"] = res.get("success", res.get("ok", True))
-            # O3: 缓存失效 — 改变页面状态的操作后清除元素缓存
-            _CACHE_INVALIDATING_ACTIONS = {
-                "navigate", "click", "click_xy", "click_text", "click_nth", "fill", "type",
-                "select", "check", "uncheck", "scroll", "scroll_to_element",
-                "reload", "switch_tab", "switch_frame", "switch_to_main_frame",
-                "new_tab", "drag_and_drop", "drag_drop", "hover", "load_profile",
-            }
-            if action in _CACHE_INVALIDATING_ACTIONS:
-                self._cache_invalidate()
-            return res
-        except Exception as e:
-            err_msg = str(e).split('\n')[0]
-            emit({"type": action, "success": False, "error": err_msg})
-            return {"success": False, "error": err_msg}

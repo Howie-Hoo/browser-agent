@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-from __future__ import annotations
-
 """
 BrowserProxyWait — 页面等待与变化观察 Mixin
-由 BrowserProxyAI（及 BrowserProxy）通过多继承组合使用，不独立实例化。
+由 BrowserProxy 通过继承组合使用，不独立实例化。
 """
+
+from __future__ import annotations
+
 import asyncio
 
 from .utils import emit

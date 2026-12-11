@@ -116,9 +116,9 @@ def test_auto_save_failure_does_not_block_the_browser_close(monkeypatch, fresh_s
 def test_browser_stop_gives_up_on_a_frozen_driver(monkeypatch):
     """实测回归：driver 冻结后 Playwright 的 close 永不返回——POST /shutdown 被受理，服务却
     卡在关浏览器这一步，永久停在维护态。stop() 限时放弃并如实返回 False。"""
-    from browser_agent import proxy as proxy_mod
+    from browser_agent import proxy_lifecycle
     from browser_agent.proxy import BrowserProxy
-    monkeypatch.setattr(proxy_mod, "BROWSER_STOP_SEC", 0.01)
+    monkeypatch.setattr(proxy_lifecycle, "BROWSER_STOP_SEC", 0.01)
     frozen = BrowserProxy.__new__(BrowserProxy)
     frozen._shared_default_context = False
 

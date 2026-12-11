@@ -1,20 +1,118 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
+"""截图（BrowserProxy 的 mixin）— 整页 / 元素截图与元素区域截图。
+
+落盘规则都在这里：落盘产物的路径一律是绝对路径；显式给的相对 path 按服务进程 cwd 写入；
+clip_screenshot 缺省落报告目录（认 BROWSER_AGENT_REPORT_DIR）。
+
+由 BrowserProxy 通过继承组合使用，不独立实例化。
+"""
 from __future__ import annotations
 
-"""
-BrowserProxyCapture — 元素截图捕获 Mixin
-由 BrowserProxyAI（及 BrowserProxy）通过多继承组合使用，不独立实例化。
-"""
 import base64
 import os
 import time
+from typing import Optional
 
-from .utils import emit, report_dir
+from .utils import emit, log, report_dir
+
+
+def _screenshot_kwargs(image_type: str, quality: int) -> dict:
+    """type/quality 规则单点构造（元素与页面两条分支共用）。"""
+    kwargs = {"type": image_type}
+    if image_type == "jpeg":
+        kwargs["quality"] = quality
+    return kwargs
+
+
+def _resolve_screenshot_target(path, image_type):
+    """校验 image_type，把 path 定成绝对路径并按实际格式改写后缀。
+
+    返回 (给调用方的失败结果或 None, 最终的 path, 最终的 image_type)。image_type 缺省时
+    按 path 后缀推断（.jpg/.jpeg → jpeg，其余 png）；显式指定且与后缀不符时改写后缀。
+    """
+    if image_type not in (None, "png", "jpeg"):
+        return {"ok": False, "error": "image_type 仅支持 png | jpeg"}, path, image_type
+    if path:
+        # 相对路径按服务进程 cwd 写入；返回绝对路径（落盘产物路径一律绝对路径）
+        path = os.path.abspath(path)
+    if image_type is None:
+        ext = os.path.splitext(path or "")[1].lower()
+        image_type = "jpeg" if ext in (".jpg", ".jpeg") else "png"
+    if path:
+        os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+        if not path.lower().endswith(f".{image_type}"):
+            path = f"{path.rsplit('.', 1)[0] if '.' in os.path.basename(path) else path}.{image_type}"
+    return None, path, image_type
 
 
 class BrowserProxyCapture:
-    """元素区域截图捕获方法。"""
+    """整页 / 元素截图（screenshot）与元素区域截图（clip_screenshot）。"""
+
+    async def screenshot(
+        self,
+        path: Optional[str] = None,
+        full_page: bool = True,
+        selector: Optional[str] = None,
+        clip: Optional[dict] = None,
+        return_base64: bool = False,
+        image_type: Optional[str] = None,
+        quality: int = 80,
+        scale: Optional[str] = None,
+    ) -> dict:
+        """截图。省 token 优先级：clip/selector（元素）> viewport > full_page；
+        内容型页面 image_type="jpeg"（quality 默认 80）通常比 PNG 小 3~5 倍；
+        scale="css" 按页面 CSS 像素出图（devicePixelRatio>1 的机器上更小）。
+
+        image_type 缺省时按 path 后缀推断（.jpg/.jpeg → jpeg，其余 png）；
+        显式指定且与后缀不符时改写后缀以匹配实际格式（返回的 path 是最终路径）。
+        """
+        problem, path, image_type = _resolve_screenshot_target(path, image_type)
+        if problem:
+            return problem
+        if selector:
+            return await self._screenshot_element(selector, path, image_type, quality)
+        return await self._screenshot_page(path, full_page, clip, scale, return_base64,
+                                           image_type, quality)
+
+    async def _screenshot_element(self, selector: str, path, image_type: str, quality: int) -> dict:
+        """只截一个元素。给了 path 落盘，否则返回 base64。"""
+        el = await self._page.wait_for_selector(selector)
+        kwargs = _screenshot_kwargs(image_type, quality)
+        if path:
+            await el.screenshot(path=path, **kwargs)
+            emit({"type": "screenshot", "path": path, "selector": selector})
+            return {"path": path}
+        data = await el.screenshot(**kwargs)
+        b64 = base64.b64encode(data).decode()
+        emit({"type": "screenshot", "base64": b64, "selector": selector})
+        return {"base64": b64}
+
+    async def _screenshot_page(self, path, full_page: bool, clip, scale, return_base64: bool,
+                               image_type: str, quality: int) -> dict:
+        """截当前页：给了 clip 就截那一块，否则整页或视口。"""
+        kwargs = _screenshot_kwargs(image_type, quality)
+        if clip:
+            kwargs["clip"] = clip
+        else:
+            kwargs["full_page"] = full_page
+        if scale in ("css", "device"):
+            kwargs["scale"] = scale
+        if path:
+            await self._page.screenshot(path=path, **kwargs)
+            log(f"截图: {path}")
+            if return_base64:
+                with open(path, "rb") as f:
+                    b64 = base64.b64encode(f.read()).decode()
+                emit({"type": "screenshot", "path": path, "base64": b64})
+                return {"path": path, "base64": b64}
+            emit({"type": "screenshot", "path": path})
+            return {"path": path}
+
+        data = await self._page.screenshot(**kwargs)
+        b64 = base64.b64encode(data).decode()
+        emit({"type": "screenshot", "base64": b64})
+        return {"base64": b64}
 
     async def clip_screenshot(self, selector: str, path: str = None) -> dict:
         """
