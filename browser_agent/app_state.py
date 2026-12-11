@@ -6,7 +6,7 @@
 翻译成对它的调用，执行层（executor）通过它操作浏览器，关停流程（shutdown）经由它收尾。
 
 几条贯穿始终的规矩：
-- 配置分层：服务级配置（AppState.config）启动后不再变；请求带入的实例级配置只作用于
+- 配置分层：服务级配置（AppState.config）启动后保持不变；请求带入的实例级配置只作用于
   它触发的那一次浏览器冷启动——browser_config 记下当前浏览器实际采用的那一套。
 - 谁拉起谁清理：浏览器一拉起（含半途失败）就把进程树登记进实例记录（records）；
   关闭没关干净、服务退出时都按登记回收——登记在案才回收，绝不按名全局查杀。
@@ -80,12 +80,12 @@ class AppState(SessionPages):
         # 如实报告「浏览器起不来」及其原因，而不是服务一应答就返回成功
         self.browser_error: Optional[str] = None
         # 当前浏览器实例实际采用的配置（拉起那一刻的 服务级配置 + 请求带入的实例级配置）；
-        # 没有浏览器时为 None。服务级配置 self.config 启动后不再变
+        # 没有浏览器时为 None。服务级配置 self.config 启动后保持不变
         self.browser_config: Optional[dict] = None
         self.macros = {}
         self.stream_clients = set()
         self._broker_lock = asyncio.Lock()
-        # O2（升级）：命令批按**会话**排队——不同会话的批真并行（contextvar 标签
+        # 命令批按**会话**排队——不同会话的批真并行（contextvar 标签
         # 上下文隔离操作目标页），同一会话内仍串行（页面状态有序变更）
         self._session_locks: dict = {}
         # 会话 → 它当前这一批最近停过的自建页（批入口那一页，或批里自己切过去的那一页）；
@@ -161,7 +161,7 @@ class AppState(SessionPages):
             if acquired is not None:
                 try:
                     if ran_batch:
-                        # 命令批结束（含中途出错）：这一批收养的用户标签页不再归会话。
+                        # 命令批结束（含中途出错）：这一批收养的用户标签页就此与该会话脱钩。
                         # 收尾有时限、出错不外抛——这里被取消或卡住，会话锁也必须照常放开
                         await asyncio.wait_for(self.release_adopted_tabs(sid),
                                                timeout=ADOPTED_RELEASE_TIMEOUT_SEC)
@@ -190,8 +190,8 @@ class AppState(SessionPages):
         浏览器已在运行 = False（调用方据此如实回「未生效」）。
 
         launch 是请求带入的实例级配置，只作用于它触发的这一次冷启动——服务级
-        配置启动后不再变。以前是把请求体写进全局配置：浏览器空闲回收之后，下一个
-        会话的冷启动就沿用了别人请求里的地址 / 无头设置。
+        配置启动后保持不变。把请求体写进全局配置的话，浏览器空闲回收之后，下一个
+        会话的冷启动会沿用别人请求里的地址 / 无头设置。
         """
         async with self._broker_lock:
             if self.proxy is not None and self.proxy.is_browser_open():
@@ -619,7 +619,7 @@ class AppState(SessionPages):
         与「拉起浏览器」「建会话」互斥（先登记锁、再浏览器锁，与建会话路径同一把、同
         一个顺序）：两边同时进行，会出现「这边把实例丢掉、那边还拿着它在建会话」的
         交错。但两把锁都只等很短的一会儿：拿不到，说明有建会话 / 拉起浏览器正卡在一个
-        不再应答的 driver 上（实测：driver 在启动导航途中被冻结）——排水阶段已经等过
+        不再应答的 driver 上（例如 driver 在启动导航途中被冻结）——排水阶段已经等过
         它，不能让整个进程陪它一起卡死。这时照样往下关，并把卡住的那一半也按进程表
         补登记后回收。返回之后调用方用 records.leftovers() 可以确认登记在案的进程树
         是否真的都已退出（可能为 None = 进程表拿不到，无从确认）。

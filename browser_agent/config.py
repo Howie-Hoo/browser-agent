@@ -5,9 +5,10 @@
 优先级（高 → 低）：命令行 / Python API 显式给出的值 > 环境变量 > 配置文件 >
 已保存的附着偏好（attach.env）> 默认值。
 
-为什么要有这个模块：此前默认值与解析逻辑散在 client、server、proxy、AppState
-四处，而且 client 根本不读配置文件——配置里的 server.port 经 client 启动不生效；
-配置成 attach 时 client 仍按 managed 处理，服务一应答就返回成功，不等浏览器连上。
+为什么要有这个模块：默认值与解析逻辑只在这一处。散在各处的话，同一个值会在不同
+入口被解析成不同的结果——client 不读配置文件时，配置里的 server.port 经 client 启动
+不生效；client 按 managed 处理一个配置成 attach 的服务时，服务一应答就返回成功，不等
+浏览器连上。
 
 分工边界：
 - **配置文件**描述「服务与浏览器怎么跑」（端口 / 地址 / 模式 / 无头 / 视口 / 代理 /
@@ -273,7 +274,7 @@ def load_config_file(path: str) -> dict:
         # 带 BOM 的 UTF-8 / UTF-16 也认（PowerShell 5.1 的 Out-File 写出的是后者）
         text = utils.decode_text_with_bom(raw)
     except UnicodeDecodeError as e:
-        # 以前这里抛的是 UnicodeDecodeError：CLI 给一页 traceback，而不是指明原因 + 退出码 2
+        # 原样抛 UnicodeDecodeError 的话，CLI 给一页 traceback，而不是指明原因 + 退出码 2
         raise ConfigError(f"配置文件 {path} 不是 UTF-8 文本（{e}）——请另存为 UTF-8") from None
     try:
         table = yaml.safe_load(text)

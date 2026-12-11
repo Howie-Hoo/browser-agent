@@ -60,8 +60,8 @@ async def handle_shutdown(request: web.Request) -> web.Response:
 async def do_shutdown():
     """优雅关停：排水（等在途命令批收尾）→ 收尾（关浏览器、回收残留、删记录）→ SIGTERM 退出。
 
-    不能在 handler task 里调 app.shutdown()/app.cleanup()（自等死锁，进程不退——
-    旧版即此 bug，一直靠进程名查杀兜底）；也不能直接 loop.stop()——新版 aiohttp 的
+    不能在 handler task 里调 app.shutdown()/app.cleanup()（自等死锁，进程不退，
+    最后只能靠按进程名查杀收场）；也不能直接 loop.stop()——aiohttp 的
     run_app 用 run_until_complete 包着 main_task，强停会抛 RuntimeError。SIGTERM 是
     run_app 注册的官方优雅退出通道。
     SIGTERM 在 finally 里：收尾途中抛出任何异常也必须走到它——否则进程僵死且

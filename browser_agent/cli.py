@@ -57,7 +57,7 @@ _VALUE_FLAGS = {
 # 开关（无值）
 _SWITCHES = {"--headless": "headless", "--discover": "discover", "--forget": "forget"}
 # 这几个子命令的位置参数是自由文本（关键词 / 域名 / 目录或端点），本身就可能是
-# http 地址——不能当成 --url 吞掉（`sites <URL>` 曾因此变成「列出全部」）
+# http 地址——不能当成 --url 吞掉（吞掉的话 `sites <URL>` 会变成「列出全部」）
 _FREE_TEXT_SUBS = ("find-url", "sites", "attach")
 
 USAGE = """用法: browser-agent-client <子命令> [参数]
@@ -86,8 +86,8 @@ def parse_args(args: list) -> tuple:
 
     `--flag=值` 与 `--flag 值` 两种写法都认；start 等子命令的裸 http(s) 地址视为 --url。
     url / port / slow_mo 缺省 None：不传就不指定——端口按配置解析，地址与延迟由
-    服务端配置决定。`--headless` 只管无头，不碰延迟（以前它会顺手把 slow_mo 置 0，
-    结果跟参数顺序有关：`--slow-mo 300 --headless` 是 0，反过来是 300）。
+    服务端配置决定。`--headless` 只管无头，不碰延迟（让它顺手把 slow_mo 置 0 的话，
+    结果会跟参数顺序有关：`--slow-mo 300 --headless` 是 0，反过来是 300）。
     """
     sub = args[0] if args else "status"
     pos, opts = [], {"port": None, "url": None, "headless": False, "slow_mo": None}

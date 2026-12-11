@@ -277,14 +277,14 @@ class BrowserProxyLifecycle:
     async def stop(self) -> bool:
         """关闭浏览器与 driver。返回 True = 干净关闭；False = 超时放弃（不抛异常）。
 
-        driver 挂死时 Playwright 的 close 永不返回——实测冻结 driver 后 POST /shutdown
-        被受理，服务却卡在关浏览器这一步，永久停在维护态、拒绝一切请求。所以限时
+        driver 挂死时 Playwright 的 close 永不返回——不限时的话，POST /shutdown
+        被受理后服务会卡在关浏览器这一步，永久停在维护态、拒绝一切请求。所以限时
         等待；放弃之后残留的进程由服务端按记录在案的进程树回收（records 模块）。
         """
-        self._closing = True           # 主动关闭：disconnected 事件不再告警
+        self._closing = True           # 主动关闭：disconnected 事件不告警（结果由下面记）
         try:
             await asyncio.wait_for(self._close_all(), timeout=BROWSER_STOP_SEC)
-            # 关没关只有这里知道：日志记在这一层、只记一次（调用方不再重复）。
+            # 关没关只有这里知道：日志记在这一层、只记一次（调用方不重复记）。
             # attach 只断开连接、用户浏览器原样保留——按模式说，不看连接时有没有现成的 context
             log("已断开浏览器连接（用户浏览器保持运行）" if self.mode == "attach" else "浏览器已关闭")
             return True

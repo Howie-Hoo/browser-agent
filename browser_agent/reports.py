@@ -20,7 +20,7 @@ MAX_REPORT_FILES = 200
 
 
 def _cleanup_reports(out_dir: str, max_files: int = MAX_REPORT_FILES):
-    """O4: 清理旧报告文件，保留最新的 max_files 个。"""
+    """清理旧报告文件，保留最新的 max_files 个。"""
     try:
         files = sorted(
             [f for f in os.listdir(out_dir) if f.endswith('.md')],

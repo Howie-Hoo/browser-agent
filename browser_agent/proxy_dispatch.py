@@ -16,7 +16,7 @@ from __future__ import annotations
 from . import user_data
 from .utils import command_needs_page, emit, no_page_result
 
-# O3: 缓存失效 — 改变页面状态的操作后清除元素缓存
+# 改变页面状态的操作之后清元素缓存
 _CACHE_INVALIDATING_ACTIONS = {
     "navigate", "click", "click_xy", "click_text", "click_nth", "fill", "type",
     "select", "check", "uncheck", "scroll", "scroll_to_element",

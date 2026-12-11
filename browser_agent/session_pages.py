@@ -187,7 +187,7 @@ class SessionPages:
 
     async def _open_home_page(self, sess: Session) -> Optional[str]:
         """在会话自己的 context 里开它那一页（home_tab），并切成本批的操作目标。
-        这个键上已经登记着一页时不再开，直接切过去——同一个键再登记会把原来那一页
+        这个键上已经登记着一页时不开，直接切过去——同一个键再登记会把原来那一页
         顶出登记表，从此没人关得了它（attach 模式下就留在用户的浏览器里）。"""
         proxy = self.proxy
         if proxy is None or not proxy.is_browser_open():
@@ -207,7 +207,7 @@ class SessionPages:
         return home
 
     async def release_adopted_tabs(self, sid: str) -> None:
-        """命令批结束：收养只管这一批——本会话这一批用过的用户标签页不再归它，
+        """命令批结束：收养只管这一批——本会话这一批用过的用户标签页就此与它脱钩，
         操作目标挪回这一批最近停过的自建页。
 
         还有别的会话的批在用的留着；没人用了就取消注册（浏览器里的页原样留着）。

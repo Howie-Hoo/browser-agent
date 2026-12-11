@@ -27,8 +27,8 @@ from .utils import AUTO_NAV_TIMEOUT_MS, BATCH_MACROS, command_needs_page, no_pag
 
 def crash_report(what: str) -> str:
     """命令批 / 检验意外崩溃的收尾：完整 traceback 以 ERROR 级落服务日志（排障要靠它），
-    给调用方一行可读的原因。以前只把 traceback 的倒数第二行回给调用方、
-    服务日志里什么都没有——出错了却查不到在哪错的。"""
+    给调用方一行可读的原因。只把 traceback 的倒数第二行回给调用方、服务日志里
+    什么都没有的话，出错了就查不到在哪错的。"""
     tb = traceback.format_exc()
     logs.log(f"{what}意外崩溃:\n{tb}", "error")
     lines = [ln for ln in tb.strip().splitlines() if ln.strip()]
@@ -162,7 +162,7 @@ class _PageGate:
 
     哪些命令需要页面见 utils.command_needs_page。只用得到文件、标签页登记的批全程
     不开页。开不了页不在这里报错：命令照常下发，由 BrowserProxy._dispatch 回一句
-    「无可用页面」；本批不再重试。
+    「无可用页面」；本批不重试。
 
     批里的 adopt_tab 没成功时（`adopt_failed`）：后面用到页面的命令一律不执行——这个批
     是冲着那一页来的，落到别的页上都不是用户要的；后来又有一次成功的收养才解除。
@@ -378,7 +378,7 @@ async def _after_failed_step(proxy, gate: "_PageGate", cmd: dict, step_no: int, 
 class _BatchRun:
     """一个命令批的执行现场：操作目标（proxy / 会话 / 惰性建页的闸）与三份记账。
 
-    执行器里每一步的函数都拿它当上下文，不再逐个传 steps / errors / screenshots。
+    执行器里每一步的函数都拿它当上下文，不必逐个传 steps / errors / screenshots。
     """
 
     def __init__(self, session_id: str, commands: list):

@@ -331,8 +331,8 @@ def write_pattern(domain: str, aliases: Optional[list] = None,
     _atomic_write_pattern(path, content)
     if appended:
         log(f"站点经验已更新: {domain}（+{appended} 条）")
-    # 写路径主动失效缓存：mtime 键在时钟粒度窗口内不更新（tmpfs 实测同一
-    # 窗口内写+删 mtime 不变概率 >95%），靠 mtime 判失效会伪命中旧缓存
+    # 写路径主动失效缓存：mtime 键在时钟粒度窗口内不更新（同一个时钟窗口里
+    # 写完再改，mtime 可能不变），只靠 mtime 判失效会伪命中旧缓存
     _PARSE_CACHE.clear()
     return {"ok": True, "domain": domain, "path": path,
             "appended_entries": appended, "aliases": merged_aliases}

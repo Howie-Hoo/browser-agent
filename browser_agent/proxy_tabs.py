@@ -658,8 +658,8 @@ class BrowserProxyTabs:
     async def _on_download(self, download) -> None:
         """页面下载事件 → 落到用户数据目录的 downloads/ 下。
 
-        文件名来自网页，不可信：清洗后再落盘，且不覆盖已有文件。此前直接拼接
-        suggested_filename——一个页面就能借下载往下载目录之外的任意位置写文件。
+        文件名来自网页，不可信：清洗后再落盘，且不覆盖已有文件。直接拼接
+        suggested_filename 的话，一个页面就能借下载往下载目录之外的任意位置写文件。
         """
         try:
             root = user_data.downloads_dir()

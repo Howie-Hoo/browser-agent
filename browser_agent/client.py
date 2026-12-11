@@ -282,8 +282,8 @@ class BrowserAgentClient:
             if not ok:
                 _log(f"资源预检未通过：{detail}")
                 return False
-        # 启动日志报的是**解析后**的地址与模式（配置文件里的也是它们）：以前报的是 client
-        # 自己的参数，配置成 attach 时日志写着「有头」，服务却按 attach 起了
+        # 启动日志报的是**解析后**的地址与模式（配置文件里的也是它们）：报 client
+        # 自己的参数的话，配置成 attach 时日志写着「有头」，服务却按 attach 起了
         _log(f"启动服务 → :{cfg.port} | {cfg.base_url} | "
              f"{'attach' if cfg.mode == ATTACH else ('无头' if cfg.headless else '有头')}")
 
@@ -400,8 +400,8 @@ class BrowserAgentClient:
     def _await_browser_ready(self, status: Optional[dict] = None) -> bool:
         """等浏览器真正可用——两种模式一个口径，返回 True 才算 `start` 成功。
 
-        此前只有 attach 会等：managed 下 Chromium 起不来（没装浏览器 / 资源不足 /
-        沙箱问题）时服务一应答 client 就返回成功，问题要等到下一条命令才暴露。
+        只等 attach 是不够的：managed 下 Chromium 起不来（没装浏览器 / 资源不足 /
+        沙箱问题）时，不等浏览器就返回成功，问题要等到下一条命令才暴露。
 
         - attach：新式开关下每条新调试连接都要用户在浏览器点「允许」。等待窗口
           BROWSER_AGENT_ATTACH_READY_SEC（默认 20s），超时**不杀服务**（用户点完

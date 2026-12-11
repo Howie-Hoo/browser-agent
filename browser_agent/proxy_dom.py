@@ -75,7 +75,7 @@ _INTERACTIVE_ELEMENTS_JS_TEMPLATE = """
                 else if (el.getAttribute('name')) selector = '[name="' + el.getAttribute('name') + '"]';
                 else if (el.getAttribute('aria-label')) selector = '[aria-label="' + el.getAttribute('aria-label') + '"]';
                 const type = el.tagName.toLowerCase() + (el.type ? '[' + el.type + ']' : '');
-                // 主文本：优先 innerText，其次 value（不再合并 placeholder/aria-label/title）
+                // 主文本：优先 innerText，其次 value（不合并 placeholder/aria-label/title）
                 const text = (el.innerText || el.value || '').trim().slice(0, 80);
                 // 独立匹配源字段
                 const placeholder = el.placeholder || null;
@@ -147,7 +147,7 @@ class BrowserProxyDOM:
         emit({"type": "get_annotated_dom", "count": len(annotations), "path": save_path})
         return {"ok": True, "elements": annotations, "screenshot_path": save_path}
 
-    # ── AI 友好高层方法 (V4) ─────────────────────────────────
+    # ── AI 友好高层方法 ─────────────────────────────────
 
     async def get_page_summary(self) -> dict:
         """返回面向 AI 的页面语义摘要，无需截图即可让 AI 理解当前页面。"""
@@ -254,7 +254,7 @@ class BrowserProxyDOM:
         附带最可靠的 selector 推荐（优先 id > data-testid > name > aria-label）。
         配合 click_by_id 使用，id 字段与 get_annotated_dom 的编号一致。
         """
-        # O3: 元素缓存 — 同页面 2s 内复用（按标签页隔离，并发批各用各的）
+        # 元素缓存 — 同页面 2s 内复用（按标签页隔离，并发批各用各的）
         import time as _time
         current_url = self._page.url if self._page else ""
         now = _time.monotonic()
@@ -270,7 +270,7 @@ class BrowserProxyDOM:
 
         script = _INTERACTIVE_ELEMENTS_JS_TEMPLATE.replace("__LIMIT__", str(limit))
         elements = await self._page.evaluate(script)
-        # O3: 更新元素缓存（当前标签页）
+        # 更新元素缓存（当前标签页）
         self._element_caches[self._tab()] = {"url": current_url, "time": now, "data": elements}
         emit({"type": "get_interactive_elements", "count": len(elements)})
         return {
@@ -278,7 +278,7 @@ class BrowserProxyDOM:
             "ai_hint": "优先使用有 selector 字段的元素直接 click/fill；无 selector 的元素用 click_by_id 通过 id 编号点击"
         }
 
-    # ── V6 高级感知与控制 ──────────────────────────────────────
+    # ── 高级感知与控制 ──────────────────────────────────────
 
     async def get_a11y_tree(self, root_selector: str = None, interesting_only: bool = True) -> dict:
         """

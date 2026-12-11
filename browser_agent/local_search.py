@@ -253,7 +253,7 @@ def _finalize_local_search(bookmarks: list, history: list,
         history.sort(key=lambda h: -h["visited_at"])
     if q.limit:
         bookmarks, history = bookmarks[:q.limit], history[:q.limit]
-    # ISO 只对切顶后存活的行为格式化（fromtimestamp 不再为丢弃行付费）
+    # ISO 只对切顶后存活的行格式化（被丢弃的行不花 fromtimestamp 的工夫）
     for h in history:
         h["visited_at_iso"] = datetime.fromtimestamp(
             h["visited_at"]).isoformat(timespec="seconds")

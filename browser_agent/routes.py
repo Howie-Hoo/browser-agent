@@ -241,7 +241,7 @@ async def handle_session_stop(request: web.Request) -> web.Response:
 
 
 async def handle_session_refresh(request: web.Request) -> web.Response:
-    """O5: 清除当前会话的 cookies + localStorage/sessionStorage，保留浏览器实例。"""
+    """清除当前会话的 cookies + localStorage/sessionStorage，保留浏览器实例。"""
     body = await read_body(request)
     sid = _sid_from_body(body)
     try:
@@ -363,8 +363,8 @@ def json_response(data: dict, status: int = 200) -> web.Response:
     """业务报文恒返 200（成败看 ok 字段）——避免中间层代理把 5xx 当网关故障掐断。
 
     status 参数只供**协议级拒绝**（来源校验 403/415、关停实例门 409）使用；
-    业务失败一律 200 + ok:false，不再传 4xx/5xx（历史上传了也被吞成 200，
-    现在明确了分工：协议层拒绝看状态码，业务层成败看 ok）。
+    业务失败一律 200 + ok:false，不传 4xx/5xx。分工：协议层拒绝看状态码，
+    业务层成败看 ok。
     """
     if "ok" not in data:
         data["ok"] = data.get("success", True)
@@ -404,7 +404,7 @@ def _sid_from_body(body: dict) -> str:
 # ─────────────────────────────────────────────────────────
 async def handle_auth_profiles(request: web.Request) -> web.Response:
     """GET /auth/profiles — 列出所有 profile 元数据。纯文件读，不拉浏览器也不加锁：
-    以前这里先 ensure_proxy()，attach 模式下为了列个清单就凭空触发一次授权请求。"""
+    先 ensure_proxy() 的话，attach 模式下为了列个清单就凭空触发一次授权请求。"""
     from .proxy_auth import list_profiles
     try:
         return json_response(await asyncio.to_thread(list_profiles))

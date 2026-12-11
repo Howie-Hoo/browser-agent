@@ -16,3 +16,7 @@ browser_agent.pid
 # 本地配置（从 config.example.yaml 复制后改）
 browser_agent.yaml
 uv.lock
+
+# 并行任务的临时工作目录（git worktree）与本地配置，不入库
+.claude/worktrees/
+.claude/settings.local.json

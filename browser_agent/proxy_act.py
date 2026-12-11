@@ -28,7 +28,7 @@ _HOVER_APPEARED_MENUS_JS = """
 class BrowserProxyAct:
     """按编号点击、语义查找并执行、悬停子菜单与拖拽动作。"""
 
-    # ── V5 AI 视角升级方法 ─────────────────────────────────
+    # ── 语义查找与执行 ─────────────────────────────────
 
     async def click_by_id(self, element_id: int) -> dict:
         """按 get_annotated_dom 返回的序号 ID 直接点击元素，无需写 selector。"""
@@ -66,7 +66,7 @@ class BrowserProxyAct:
         emit({"type": "click_by_id", "id": element_id, "element": result, "ok": True})
         return {"ok": True, "clicked": result}
 
-    # 匹配源优先级权重（O1: 扩展匹配源）
+    # 匹配源优先级权重
     _MATCH_SOURCES = [
         ("text", 1.0),
         ("label", 0.9),
@@ -178,7 +178,7 @@ class BrowserProxyAct:
             )
         }
 
-    # ── V7 高级交互 ──────────────────────────────────────────────
+    # ── 高级交互 ──────────────────────────────────────────────
 
     async def _click_submenu_target(self, hover_selector: str, click_selector: str, appeared: list) -> dict:
         """等待悬停后出现的子菜单目标可见并点击。"""

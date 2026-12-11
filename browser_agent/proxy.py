@@ -411,7 +411,7 @@ class BrowserProxy(BrowserProxyDOM, BrowserProxyWait, BrowserProxyExtract, Brows
 
     @staticmethod
     def _wrap_eval_value(value) -> dict:
-        # O6: 类型保留
+        # 类型保留
         if isinstance(value, bool):
             value_type = "boolean"
         elif isinstance(value, (int, float)):

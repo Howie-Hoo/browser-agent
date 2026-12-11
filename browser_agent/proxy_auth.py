@@ -89,8 +89,8 @@ def _read_profile(name: str) -> Optional[dict]:
 def list_profiles() -> dict:
     """全部 profile 的元数据。**绝不返回 storage_state 内容**（防凭证泄露 / 爆破响应体积）。
 
-    纯文件读、不依赖浏览器实例：HTTP 的 GET /auth/profiles 直接调它——以前那个
-    端点为了列个清单先把浏览器拉起来，attach 模式下等于凭空弹一次授权请求。
+    纯文件读、不依赖浏览器实例：HTTP 的 GET /auth/profiles 直接调它。为了列个
+    清单先拉浏览器的话，attach 模式下等于凭空弹一次授权请求。
     """
     root = profiles_dir()
     if not os.path.isdir(root):
@@ -227,7 +227,7 @@ class BrowserProxyAuth:
             context_args["ignore_https_errors"] = True
         if self.record_video_dir:
             context_args["record_video_dir"] = self.record_video_dir
-        # 不继承 record_har_path：多 context 抢同一 HAR 文件会损坏
+        # 不带 record_har_path：HAR 文件只由 default context 写（见 proxy_network）
         try:
             context = await self._browser.new_context(**context_args)
         except Exception as e:
@@ -235,9 +235,9 @@ class BrowserProxyAuth:
         page = await self._register_page(context, ctx_name, label=f"profile:{name}")
         self._set_active_profile(name)
         if navigate and origin:
-            # 新建的页要接住返回值再导航——以前这里用了一个不存在的名字 page，
-            # NameError 被下面的 except 吞掉：默认路径（into="new"）从来没有真的
-            # 导航到过 profile 的 origin，只在日志里留一行「导航失败」
+            # 新建的页要接住返回值再导航：对着一个不存在的名字导航，NameError
+            # 会被下面的 except 吞掉，profile 的 origin 没有被打开，只在日志里
+            # 留一行「导航失败」
             try:
                 await page.goto(origin, wait_until="domcontentloaded")
             except Exception as e:
