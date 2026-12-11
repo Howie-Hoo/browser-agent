@@ -509,6 +509,8 @@ def test_error_response_requires_klass():
 def test_unit_tests_never_see_the_machines_real_browsers():
     """conftest 的闸：单测里的浏览器发现默认看不到本机真实的浏览器目录——没打桩就走到
     发现路径的用例得到「没找到」的确定结果，不会去读用户的数据目录、探测他的调试端口。
-    （E2E 要连真实的浏览器，不套这层。）"""
+    （E2E 要连真实的浏览器，不套这层——所以这支用例只在单测模式下断言。）"""
+    if os.getenv("RUN_E2E"):
+        pytest.skip("E2E 模式下这道闸不套")
     assert ba.default_roots() == [] and ba.discover_browsers() == []
     assert bp.app_data_roots() == [] and bp.list_app_data_folders() == []
