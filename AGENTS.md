@@ -36,9 +36,12 @@ Python ≥ 3.10；Windows / macOS / Linux 三平台同一套代码，
     （`AppState` 的 mixin；`app_state.Session` / `app_state.DEFAULT_SESSION` 从这里再导出）
   - HTTP 处理函数与维护态中间件（全部端点；只做「取请求体 → 调用 → 包报文」）→
     `browser_agent/routes.py`
-  - 命令批执行（逐步执行 / 惰性建页闸 `_PageGate` / 批级宏指令 `loop` 与
-    `multi_page_batch` / 失败诊断与自愈 / `if_error_then` 降级链 / token 预算 / 事件广播 /
-    崩溃日志 `crash_report`）→ `browser_agent/executor.py`
+  - 命令批执行（主循环按命令分派：惰性建页闸 `_PageGate`、普通命令、`if_error_then`
+    降级链、步骤超时后的自愈、失败记账、报告；另有 token 预算、事件广播、崩溃日志
+    `crash_report`）→ `browser_agent/executor.py`
+  - 批级宏指令 `loop` / `multi_page_batch`（在分发器之外执行：模板替换、没有页面时的报文、
+    子命令或单个 URL 失败算这一步失败；`result_ok` / `first_line` 是各处共用的成败判定）
+    → `browser_agent/batch_macros.py`
   - 报告落盘（命令批的执行报告与检验报告，Markdown；目录里只留最新的一份定数）→
     `browser_agent/reports.py`
   - 关停流程（实例门 → 排水 → 收尾 → SIGTERM；`exit_cleanup` 幂等）→ `browser_agent/shutdown.py`
@@ -96,7 +99,7 @@ Python ≥ 3.10；Windows / macOS / Linux 三平台同一套代码，
 
 依赖方向是单向的：`instance` / `session_pages` ← `app_state` ← `executor` ← `routes` ←
 `shutdown` ← `server`；`records` / `proc_tree` / `config` / `http_guard` / `logs` / `utils`
-/ `reports` / `proxy_network` 各自只被下游引用；`browser_probe` → `browser_attach`、各个
+/ `reports` / `proxy_network` / `batch_macros` 各自只被下游引用；`browser_probe` → `browser_attach`、各个
 `proxy_*` mixin → `proxy` 是单向的，先导入谁都不该循环。
 跨模块共用的名字不带下划线（`app_state.STATE`、`executor.execute_commands`、
 `shutdown.exit_cleanup`、`routes.json_response` / `read_body`），下划线留给模块内部。
@@ -104,32 +107,26 @@ Python ≥ 3.10；Windows / macOS / Linux 三平台同一套代码，
 ## 回归验证
 
 ```bash
-pytest tests/ -q                            # 822 单测（macOS 上 818 通过，4 支 Windows 专属用例跳过）：
-                                           #  会话模型/锁语义/dispatch 命名空间/守卫/维护态/页级空闲回收
-                                           #  （含在途会话锁守卫/撕裂快照容错/越界 profile 拒绝）/用户数据迁移/
-                                           #  惰性建页（启动 / 连接不开页、第一条用到页面的命令才开且只开一页、
-                                           #   不用页的批不开、收养页原样使用、收养没成功时本批不另开页、
-                                           #   开不了页时报「无可用页面」）/
-                                           #   收养用户标签页（index / url / title / active 四种指认、多个匹配不猜、
-                                           #   入参类型把关、卡住的页不耽误指认、并发收养只登记一次、只取消注册绝不关闭）/
-                                           #   等锁期间会话被关的批不执行 / 存储清除的守卫看操作目标所在的 context /
-                                           #   命令报失败也走 if_error_then（降级链失败时 stop_on_error 照常、
-                                           #   收养没成功后的降级链只用会话自己的一页、开不出自建页则不执行、
-                                           #   只用页的链不解除拦阻、被拒的命令不读页）/ 宏指令的子命令失败算失败步骤 /
-                                           #   批里选定的页被关掉后恢复自动导航 / 回落页钉到本批路由 /
-                                           #   采标题期间用户开关页不越界且序号不留空洞 / 被拒的检验与登录请求不开页、
-                                           #   不登记会话 / ensure_auth 对不存在或没有判定规则的 profile 开工前否决 /
-                                           #   服务插入的空白页自动导航失败不计入批（主循环 / 降级链 / /check）/
-                                           #   收养只管这一批（下一个批不落在上一批收养的页上、/check 同理、
-                                           #   两个会话同时在用时留给还在用的那个、批结束回到批入口那一页、
-                                           #   指到别的会话的自建页同样只管一批、收尾被取消或卡住锁照放、
-                                           #   挂在用户页上的拦截随批撤掉、登记途中被打断也有人放开）/
-                                           #   服务插入的自动导航只等 load 事件、降级链里同一个上限、命令行不当失败打印 /
-                                           #   收养没成功后的降级命令留在批里自己选的页上、注销被切断不留半截登记、
-                                           #   带 profile 的 /auth/ensure 不开页 /
-                                           #   /session/refresh 等锁期间会话被关则不清 /
-                                           #   需要页面的命令名单对着分发器的命令表核对 / 批级宏指令（模板替换、
-                                           #   没有页面时的报文、导航失败计入失败）/
+pytest tests/ -q                            # 837 单测（macOS 上 833 通过，4 支 Windows 专属用例跳过）。
+                                           #  台架：fake_browser（假浏览器栈）+ browser_harness / server_harness /
+                                           #  session_harness（各自领域共用的运行态与替身）；用例按关注点分文件：
+                                           #  会话模型/锁语义/dispatch 命名空间/路由 ContextVar/标签页键归属/
+                                           #  共享上下文守卫/不带 session_id 的旧客户端（test_session_model）；
+                                           #  空闲回收——会话级与页级（test_session_recycling）；
+                                           #  关停维护态/崩溃报文/实例级配置只在冷启动生效/配置→启动参数
+                                           #  （test_maintenance_and_launch_config）；用户数据迁移；
+                                           #  惰性建页（test_lazy_pages：启动 / 连接不开页、第一条用到页面的命令才开
+                                           #  且只开一页、批里自己选定的页、开不了页时报「无可用页面」、/check 与 /status）；
+                                           #  收养用户标签页（test_adopt_tab：index / url / title / active 四种指认、
+                                           #  多个匹配不猜、入参类型把关、卡住的页不耽误指认、并发收养只登记一次、
+                                           #  只取消注册绝不关闭）与其生命周期（test_adopted_tab_lifecycle：收养只管
+                                           #  这一批、没指认到之后批内不执行、降级链与收养的边界、批结束放开收养页——
+                                           #  锁 / 挪回哪一页 / 拦截 / 登记途中被打断）；
+                                           #  命令批的失败处理（test_fallback_chain：宏指令成败、if_error_then、
+                                           #  stop_on_error、降级链记账、空白页自动导航；test_step_failures：步骤
+                                           #  超时后的自愈与记账）；登录确保的开工前否决（test_auth_ensure）；
+                                           #  命令名单对着分发器的命令表核对（test_command_lists）；等锁期间会话被关
+                                           #  与没有页时的存储清除（test_session_storage）；网络记录（test_network_log）；
                                            #  站点经验（含自由文本匹配）/本地资源检索/attach 解析+pin+四分类+受控探测/
                                            #  click_xy/scroll direction/端口防护/HTTP 来源校验+请求体字段 schema/
                                            #  配置解析（定位/严格校验/优先级/模式推导/命令行/示例即默认值）/
@@ -144,15 +141,15 @@ pytest tests/ -q                            # 822 单测（macOS 上 818 通过�
                                            #  Chromium 沙箱与降级/代理认证/下载落点安全/
                                            #  项目指令文件（CLAUDE.md 保持为指针 + 硬规则，点名的细节都在本文件里）/
                                            #  文档与代码不漂移（每条命令都进了命令参考、README 的命令数、相对链接、本文件的用例数、
-                                           #   examples/ 的示例命令批）/
-                                           #  实例记录（按端口分文件/归属删除/旧版退场/浏览器树登记）/
-                                           #  服务生命周期（拉起失败收尾/关闭/退出收尾/启动预检/前任残留/
-                                           #   启动钩子与心跳顺序）/
-                                           #  进程树辨认与回收（身份形状校验 / 启动时间 / 纯函数 + 真进程链路）/
-                                           #  精确清理决策 / 崩溃日志
-                                           #  网络记录（没配置不监听 / 页面开着就能读到接口调用 /
-                                           #   页关了记录跟着清 / HAR 文件只由 default context 写、
-                                           #   关浏览器前显式关掉它、用户的 context 从不关）
+                                           #   examples/ 的示例命令批）（test_project_docs）；
+                                           #  结构守卫——文件 ≤ 800 行、函数 ≤ 50 行，测试里两条分步走查的 E2E 写明豁免理由
+                                           #  （test_structure）；实例记录的生命周期（test_instance_records）；
+                                           #  服务启动——端口占用 / 前任残留 / 记录写入 / 首次后台拉起 / 启动钩子与心跳
+                                           #  （test_server_startup）；关闭与退出——拉起失败收尾 / 关闭浏览器 / 退出收尾 /
+                                           #  /shutdown 排水 / 关浏览器与建会话的交错（test_server_shutdown）；
+                                           #  不该拉浏览器的端点 / 当前生效配置 / 崩溃日志 / 断连标志 / 日志出口
+                                           #  （test_server_lifecycle）；进程树辨认与回收（身份形状校验 / 启动时间 /
+                                           #  纯函数 + 真进程链路）；精确清理决策 / 崩溃日志
                                            #  （另有 86 个 E2E 用例默认跳过）
 RUN_E2E=1 pytest tests/test_e2e_managed.py -v        # E2E 标的：managed 全命令面 + 并行证明（真并行/同会话保序/跨会话隔离）
                                                    #        + clip_screenshot 缺省落报告目录 + profile 默认加载路径的导航
@@ -259,6 +256,14 @@ Chrome 实例（`--remote-debugging-port=0` 自管端口），不碰用户日常
   单调时钟分辨率约 15.6 毫秒，短 sleep 一轮事件循环就醒，取消之类的动作会落在没料到的
   一步上。单个用例跑过 `faulthandler_timeout`（`tests/pytest.ini`，300 秒）时 pytest 把
   各线程的栈打到 stderr——用例卡住时据此看卡在哪。
+- **文件 ≤ 800 行、函数 ≤ 50 行**（`tests/test_structure.py` 守着，源码没有豁免）：超了
+  就按关注点拆——先把共用的台架 / 辅助抽出去，再把一段有名字的子步骤抽成小函数；搬代码
+  时整段原样搬（AST 比对能认出来），改了结构的函数单独说明。测试里只有「一条真实链路的
+  分步走查」这类必须连着读的 E2E 可以豁免，豁免连同理由写在 `LONG_TEST_SCENARIOS` 里，
+  用例拆短、改名或删掉之后豁免要跟着撤。
+- **测试台架是共享模块**：`tests/fake_browser.py`（假浏览器栈）与 `browser_harness.py` /
+  `server_harness.py` / `session_harness.py`（真实运行态跑在假栈上的装配）。同一领域的
+  用例写在该领域的测试文件里，新文件顶部的文档字符串写清它管什么。
 - **手工探针 / 临时验证脚本与用例同一纪律**：pytest 之外起的服务同样要隔离——临时
   `BROWSER_AGENT_HOME` + 显式的非默认端口 + **无头** + 用完即关。会自动拉起服务的子命令
   （`start` / `run` / `check` …）同样要带 `--headless`：漏了它，自动拉起的服务会在桌面
@@ -590,6 +595,10 @@ scripts/release.sh          # 预检 → 版本一致性 → 单测 → tag → 
   子命令同样算）、截图记进批的 `screenshots`。服务插入的空白页自动导航不计入 `errors`
   （主循环认 `auto` 步，降级链里不计入成败）。宏指令只在批的主循环里执行：降级链里的
   宏指令由分发器报「未知命令」，不为它开页。
+  主循环只管取命令与分派（`_BatchRun` 是一个批的执行现场）；一步的执行与记账各是一个
+  小函数。自愈（`_try_self_heal`）只接在**步骤超时**这条路上：命令内部抛出的超时被分发器
+  包成失败结果，不经过它。适用范围是选择器写成了 `text=` / `has-text=` 的点击 / 输入类
+  命令——页面上找得到那个文字，就把选择器换成 `text=` 重试一次（就地改写命令）。
 - **`ensure_auth` 只复用或续登带判定规则的已有 profile**（`proxy_auth.ensure_auth_blocker`）：
   profile 不存在、文件读不出来、或没有 `auth.check` 时判不了登录态——复用不了，续登之后
   也落不了盘，开工前就否决，不执行任何登录命令；HTTP 的 `/auth/ensure` 先问它，被否决的

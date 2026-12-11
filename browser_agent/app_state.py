@@ -195,48 +195,14 @@ class AppState(SessionPages):
         async with self._broker_lock:
             if self.proxy is not None and self.proxy.is_browser_open():
                 return False
-            c = {**self.config, **(launch or {})}
-            attach_mode = c["mode"] == ATTACH
-            # 无显示的 Linux 上有头 Chromium 起不来。决策放在**拉起浏览器的地方**：
-            # 配置文件 / CLI / 请求体都盖不掉它
-            if not attach_mode and displayless_reason():
-                c["headless"] = True
+            c = self._launch_config(launch)
             self.browser_starting = True
             try:
-                if not attach_mode:
-                    # 资源预检兜底（client 侧已查，此处防直接 HTTP 调 server 绕过）：
-                    # 低配机器余量不足时拒绝拉起 Chromium，防整机被压垮。
-                    # attach 模式不拉浏览器、几乎零内存开销，跳过预检
-                    from .utils import check_system_resources
-
-                    ok, detail = check_system_resources()
-                    if not ok:
-                        raise RuntimeError(f"资源预检未通过：{detail}")
+                self._refuse_if_resources_short(c["mode"])
                 _log(f"浏览器启动中（{c.get('mode')}；attach 时如浏览器出现授权弹窗，"
                      f"需用户点击「允许」）")
                 try:
-                    self.proxy = BrowserProxy(
-                        base_url=c["base_url"],
-                        headless=c["headless"],
-                        slow_mo=c["slow_mo"],
-                        viewport_w=c["viewport_w"],
-                        viewport_h=c["viewport_h"],
-                        timeout=c["timeout_ms"],
-                        proxy_server=c["proxy_server"],
-                        proxy_username=c["proxy_username"],
-                        proxy_password=c["proxy_password"],
-                        record_video_dir=c["record_video_dir"],
-                        record_har_path=c["record_har_path"],
-                        no_storage=not c["auto_load_state"],
-                        no_sandbox=c["no_sandbox"],
-                        ignore_https_errors=c["ignore_https_errors"],
-                        mode=c["mode"],
-                        attach_dir=c["attach_dir"],
-                        cdp_endpoint=c["cdp_endpoint"],
-                        stealth_enabled=c["stealth_enabled"],
-                        storage_guard=self.shared_context_refusal,
-                        context_resolver=self.session_context,
-                    )
+                    self.proxy = self._make_proxy(c)
                     await self.proxy.start()
                 except BaseException as e:
                     # 启动失败（附着被拒/端点死/资源不足…）：原因留在运行态，client 的
@@ -257,6 +223,55 @@ class AppState(SessionPages):
                 return True
             finally:
                 self.browser_starting = False
+
+    def _launch_config(self, launch: Optional[dict]) -> dict:
+        """这一次冷启动采用的配置：服务级配置 + 请求带入的实例级配置。
+
+        无显示的 Linux 上有头 Chromium 起不来：自动改无头的决策放在拉起浏览器的地方，
+        配置文件 / CLI / 请求体都盖不掉它。
+        """
+        c = {**self.config, **(launch or {})}
+        if c["mode"] != ATTACH and displayless_reason():
+            c["headless"] = True
+        return c
+
+    @staticmethod
+    def _refuse_if_resources_short(mode: str) -> None:
+        """资源预检兜底（client 侧已查，此处防直接 HTTP 调 server 绕过）：低配机器余量不足时
+        拒绝拉起 Chromium，防整机被压垮。attach 模式不拉浏览器、几乎零内存开销，跳过预检。"""
+        if mode == ATTACH:
+            return
+        from .utils import check_system_resources
+
+        ok, detail = check_system_resources()
+        if not ok:
+            raise RuntimeError(f"资源预检未通过：{detail}")
+
+    def _make_proxy(self, c: dict) -> BrowserProxy:
+        """按这一次冷启动采用的配置建 BrowserProxy。两个运行态钩子在构造时注入：
+        存储清除的守卫（按会话判是否落在共享的用户上下文里）、会话新页该落在哪个 context。"""
+        return BrowserProxy(
+            base_url=c["base_url"],
+            headless=c["headless"],
+            slow_mo=c["slow_mo"],
+            viewport_w=c["viewport_w"],
+            viewport_h=c["viewport_h"],
+            timeout=c["timeout_ms"],
+            proxy_server=c["proxy_server"],
+            proxy_username=c["proxy_username"],
+            proxy_password=c["proxy_password"],
+            record_video_dir=c["record_video_dir"],
+            record_har_path=c["record_har_path"],
+            no_storage=not c["auto_load_state"],
+            no_sandbox=c["no_sandbox"],
+            ignore_https_errors=c["ignore_https_errors"],
+            mode=c["mode"],
+            attach_dir=c["attach_dir"],
+            cdp_endpoint=c["cdp_endpoint"],
+            stealth_enabled=c["stealth_enabled"],
+            storage_guard=self.shared_context_refusal,
+            context_resolver=self.session_context,
+        )
 
     async def _abandon_launch(self) -> None:
         """启动失败后清掉半启动的实例，防泄漏 playwright driver 子进程。
@@ -411,43 +426,52 @@ class AppState(SessionPages):
             return {"ok": True, "closed": sid, "note": "会话不存在或已关闭"}
         # 只操作进入时捕获的那个浏览器实例：中途浏览器被别的路径回收，下面这些关闭
         # 最多是无害的空操作，不会对着已丢弃的实例取属性
-        pages, adopted = proxy._pages, proxy._adopted_tabs
-        # 收养的用户标签页：只取消注册（撤下端口防护），绝不当用户的页关掉。别的会话
-        # 还把它当操作目标（跨会话收养了同一个页）时留着，由最后一个用它的会话来放
+        await self._release_adopted_pages(proxy, sid, sess)
+        await self._close_own_pages(proxy, sid)
+        await self._close_own_contexts(proxy, sid, sess.context_mode)
+        if shutdown_if_last and not self.sessions and await self.shutdown_browser(when_idle=True):
+            return {"ok": True, "closed": sid, "browser_shutdown": True}
+        if self.session_id == sid:
+            self.session_id = next(iter(self.sessions), None)
+        return {"ok": True, "closed": sid}
+
+    async def _release_adopted_pages(self, proxy, sid: str, sess: Session) -> None:
+        """会话用过的收养的用户标签页：只取消注册（撤下端口防护），绝不当用户的页关掉。
+        别的会话还把它当操作目标（跨会话收养了同一个页）时留着，由最后一个用它的会话来放。"""
         for key in set(self._session_pages(sid)) | {sess.active_tab}:
-            if key in adopted and not any(s.active_tab == key for s in self.sessions.values()):
+            if key in proxy._adopted_tabs and not any(s.active_tab == key for s in self.sessions.values()):
                 await proxy._unregister_page(key, close=False)
-        # 自建页：名下每一页都关，不管它开在哪个 context——收养了用户标签页之后 new_tab
-        # 开出来的页落在共享 default context 里，只关自己 context 的话它会留在用户的浏览器里
+
+    async def _close_own_pages(self, proxy, sid: str) -> None:
+        """会话名下的自建页全部关闭，不论它开在哪个 context——收养了用户标签页之后 new_tab
+        开出来的页落在共享 default context 里，只关自己 context 的话它会留在用户的浏览器里。
+        别的会话还在用的收养页原样留着。"""
         for key in self._session_pages(sid):
-            if key in adopted:
-                continue            # 别的会话还在用的收养页：原样留着
-            page = pages.pop(key, None)
+            if key in proxy._adopted_tabs:
+                continue
+            page = proxy._pages.pop(key, None)
             proxy._purge_tab_state(key)
             if page is not None:
                 try:
                     await page.close()
                 except Exception:
                     pass
-        # 自己的 context（isolated 会话）与批内 new_isolated_session 建的 context（键为
-        # sid::name）一并回收，防泄漏；共享的 default context 绝不 close
-        own = [proxy._contexts.pop(sid, None)] if sess.context_mode == "isolated" else []
+
+    async def _close_own_contexts(self, proxy, sid: str, context_mode: str) -> None:
+        """自己的 context（isolated 会话）与批内 new_isolated_session 建的 context（键为
+        sid::name）一并回收，防泄漏；共享的 default context 绝不 close。"""
+        own = [proxy._contexts.pop(sid, None)] if context_mode == "isolated" else []
         own += [proxy._contexts.pop(ck) for ck in list(proxy._contexts)
                 if ck.startswith(BrowserProxy.tab_key(sid, ""))]
         for ctx in filter(None, own):
             # context.close() 自动关闭其下全部页面；注册表按 context 归属清理
-            for key in [k for k, p in list(pages.items()) if p.context is ctx]:
-                pages.pop(key, None)
+            for key in [k for k, p in list(proxy._pages.items()) if p.context is ctx]:
+                proxy._pages.pop(key, None)
                 proxy._purge_tab_state(key)
             try:
                 await ctx.close()
             except Exception:
                 pass
-        if shutdown_if_last and not self.sessions and await self.shutdown_browser(when_idle=True):
-            return {"ok": True, "closed": sid, "browser_shutdown": True}
-        if self.session_id == sid:
-            self.session_id = next(iter(self.sessions), None)
-        return {"ok": True, "closed": sid}
 
     async def reset_session_page(self, sid: str) -> str:
         """重置会话页面：在会话的 context 里新开一页替换当前操作目标（旧的自建页关掉）。"""

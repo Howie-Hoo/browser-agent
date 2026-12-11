@@ -24,6 +24,7 @@ class Page:
         self.state = None              # (是否在前台显示, 是否有焦点)；None = 读不了
         self.timeout = None
         self.match_count = 0          # locator(...).count() 的返回值（loop 宏指令用）
+        self.visible_text = ""        # 页面上能找到的文字（get_by_text 据此数个数，自愈路径用）
         self.unreachable = ()         # goto 到这些地址时抛错（导航失败的场景）
         self.title_hangs = False      # title() 永不返回（页面卡住的场景）
 
@@ -43,6 +44,9 @@ class Page:
 
     def locator(self, _selector):
         return Locator(self)
+
+    def get_by_text(self, text):
+        return TextLocator(self, text)
 
     async def evaluate(self, script, *args):
         if script.startswith("ping: "):
@@ -124,6 +128,16 @@ class Locator:
 
     async def count(self):
         return self._page.match_count
+
+
+class TextLocator:
+    """页面上「含某段文字的元素」的定位器：只支持 count()。"""
+
+    def __init__(self, page, text):
+        self._page, self._text = page, text
+
+    async def count(self):
+        return 1 if self._text in self._page.visible_text else 0
 
 
 class Context:

@@ -114,6 +114,10 @@ def list_profiles() -> dict:
     return {"ok": True, "profiles": items, "count": len(items)}
 
 
+class _UnknownCheckType(Exception):
+    """profile 的 auth.check.type 不是三型规则之一。"""
+
+
 class BrowserProxyAuth:
     """认证会话 / 命名 profile 管理方法。"""
 
@@ -207,33 +211,43 @@ class BrowserProxyAuth:
         origin = (data.get("auth") or {}).get("origin")
 
         if into == "new":
-            ctx_name = f"profile::{name}"
-            if ctx_name in self._contexts or ctx_name in self._pages:
-                return {"ok": False, "error": f"已存在隔离 profile 会话 '{ctx_name}'，请先 close_tab 再加载"}
-            context_args = {"viewport": self.viewport, "storage_state": state}
-            if getattr(self, "ignore_https_errors", False):
-                context_args["ignore_https_errors"] = True
-            if self.record_video_dir:
-                context_args["record_video_dir"] = self.record_video_dir
-            # 不继承 record_har_path：多 context 抢同一 HAR 文件会损坏
-            try:
-                context = await self._browser.new_context(**context_args)
-            except Exception as e:
-                return {"ok": False, "error": f"创建 context 失败: {str(e).splitlines()[0]}"}
-            page = await self._register_page(context, ctx_name, label=f"profile:{name}")
-            self._set_active_profile(name)
-            if navigate and origin:
-                # 新建的页要接住返回值再导航——以前这里用了一个不存在的名字 page，
-                # NameError 被下面的 except 吞掉：默认路径（into="new"）从来没有真的
-                # 导航到过 profile 的 origin，只在日志里留一行「导航失败」
-                try:
-                    await page.goto(origin, wait_until="domcontentloaded")
-                except Exception as e:
-                    log(f"load_profile 导航到 {origin} 失败（登录态已注入）: {e}")
-            emit({"type": "load_profile", "name": name, "into": "new", "ok": True})
-            return {"ok": True, "name": name, "into": "new", "context": ctx_name, "origin": origin}
+            return await self._load_profile_isolated(name, state, origin, navigate)
+        return await self._inject_profile_current(name, state, origin)
 
-        # into == "current"
+    async def _load_profile_isolated(self, name: str, state: dict, origin: Optional[str],
+                                     navigate: bool) -> dict:
+        """into="new"：建一个隔离 context，把 profile 的登录态原子注入（new_context 的
+        storage_state，含 httpOnly / Secure，最可靠），操作目标切到它的新页上。建出来的
+        context 以 profile 名为键（profile::<名字>），不随会话关闭。"""
+        ctx_name = f"profile::{name}"
+        if ctx_name in self._contexts or ctx_name in self._pages:
+            return {"ok": False, "error": f"已存在隔离 profile 会话 '{ctx_name}'，请先 close_tab 再加载"}
+        context_args = {"viewport": self.viewport, "storage_state": state}
+        if getattr(self, "ignore_https_errors", False):
+            context_args["ignore_https_errors"] = True
+        if self.record_video_dir:
+            context_args["record_video_dir"] = self.record_video_dir
+        # 不继承 record_har_path：多 context 抢同一 HAR 文件会损坏
+        try:
+            context = await self._browser.new_context(**context_args)
+        except Exception as e:
+            return {"ok": False, "error": f"创建 context 失败: {str(e).splitlines()[0]}"}
+        page = await self._register_page(context, ctx_name, label=f"profile:{name}")
+        self._set_active_profile(name)
+        if navigate and origin:
+            # 新建的页要接住返回值再导航——以前这里用了一个不存在的名字 page，
+            # NameError 被下面的 except 吞掉：默认路径（into="new"）从来没有真的
+            # 导航到过 profile 的 origin，只在日志里留一行「导航失败」
+            try:
+                await page.goto(origin, wait_until="domcontentloaded")
+            except Exception as e:
+                log(f"load_profile 导航到 {origin} 失败（登录态已注入）: {e}")
+        emit({"type": "load_profile", "name": name, "into": "new", "ok": True})
+        return {"ok": True, "name": name, "into": "new", "context": ctx_name, "origin": origin}
+
+    async def _inject_profile_current(self, name: str, state: dict, origin: Optional[str]) -> dict:
+        """into="current"：把 profile 的登录态注入当前活跃页所在的 context。较慢且需同源
+        （localStorage 只有在 origin 上才写得进去），仅在不能丢当前 context 时用。"""
         if not self._page:
             return {"ok": False, "error": "无活跃页面"}
         ctx = self._page.context
@@ -264,71 +278,88 @@ class BrowserProxyAuth:
         :param name: 给定时，先把它 load 到隔离 context 再检测（不破坏当前活跃 page）；
                      不给时检测当前活跃 page（按其 profile 的 auth.check，或返回无判定规则）。
         """
-        if name:
-            err = validate_profile_name(name)
-            if err:
-                return {"ok": False, "error": err}
-            data = _read_profile(name)
-            if data is None:
-                return {"ok": False, "error": f"profile '{name}' 不存在"}
-            ctx_name = f"profile::{name}"
-            if ctx_name in self._pages:
-                # profile context 已存在：切过去判定，避免重复 load 触发"已存在会话"报错
-                # _page 按 contextvar 取当前标签页，切换 tab 即可
-                self._set_current_tab(ctx_name)
-                self._set_active_profile(name)
-                self._cache_invalidate()
-            else:
-                lp = await self.load_profile(name, into="new", navigate=False)
-                if not lp.get("ok"):
-                    return lp
-        else:
-            active = self._active_profile_name()
-            data = _read_profile(active) if active else None
-
+        data, problem = await self._profile_to_check(name)
+        if problem is not None:
+            return problem
         auth = (data or {}).get("auth") or {}
         check = auth.get("check")
-        origin = auth.get("origin")
         if not check:
             return {"ok": True, "authenticated": False,
                     "reason": "profile 未定义 auth.check（仅是存储快照，无法判定登录态）"}
         if not self._page:
             return {"ok": False, "error": "无活跃页面"}
+        await self._goto_origin(auth.get("origin"))
+        try:
+            authed = await self._run_auth_check(check)
+        except _UnknownCheckType as e:
+            return {"ok": False, "error": str(e)}
+        except Exception as e:
+            return {"ok": False, "error": f"check_auth 执行失败: {str(e).splitlines()[0]}"}
 
-        # 确保在 origin 上，JS / URL / cookie 读取才一致
+        emit({"type": "check_auth", "name": name, "authenticated": authed, "ok": True})
+        return {"ok": True, "name": name, "authenticated": authed, "method": check.get("type")}
+
+    async def _profile_to_check(self, name: Optional[str]) -> tuple:
+        """判定登录态要用的 profile 数据，返回 (数据, None) 或 (None, 给调用方的失败结果)。
+
+        给了 name：先把那个 profile 备好——已加载就切过去判定（避免重复 load 触发
+        「已存在会话」报错；_page 按 contextvar 取当前标签页，切换 tab 即可），没加载就
+        加载进它自己的隔离 context（不破坏当前活跃页）。没给 name：当前页的 active profile。
+        """
+        if not name:
+            active = self._active_profile_name()
+            return (_read_profile(active) if active else None), None
+        err = validate_profile_name(name)
+        if err:
+            return None, {"ok": False, "error": err}
+        data = _read_profile(name)
+        if data is None:
+            return None, {"ok": False, "error": f"profile '{name}' 不存在"}
+        ctx_name = f"profile::{name}"
+        if ctx_name in self._pages:
+            self._set_current_tab(ctx_name)
+            self._set_active_profile(name)
+            self._cache_invalidate()
+        else:
+            loaded = await self.load_profile(name, into="new", navigate=False)
+            if not loaded.get("ok"):
+                return None, loaded
+        return data, None
+
+    async def _goto_origin(self, origin: Optional[str]) -> None:
+        """确保在 origin 上，JS / URL / cookie 读取才一致；打不开也不影响判定。"""
         if origin and not self._page.url.startswith(origin.rstrip("/")):
             try:
                 await self._page.goto(origin, wait_until="domcontentloaded")
             except Exception:
                 pass
 
+    async def _run_auth_check(self, check: dict) -> bool:
+        """按 auth.check 判定是否已登录。三型规则：js（页面上求值）、url_pattern（地址匹配
+        pattern）、cookie_exists（指定名字的 cookie 存在且没过期，可再限定 domain）；
+        negative 为真时结果取反。规则类型不认识时抛 _UnknownCheckType。"""
         ctype = check.get("type")
-        try:
-            if ctype == "js":
-                authed = bool(await self._page.evaluate(check["script"]))
-            elif ctype == "url_pattern":
-                hit = bool(re.search(check["pattern"], self._page.url))
-                authed = (not hit) if check.get("negative") else hit
-            elif ctype == "cookie_exists":
-                cookies = await self._page.context.cookies()
-                nm = check["name"]
-                dom = check.get("domain")
-                now = time.time()
-                hit = any(
-                    c.get("name") == nm
-                    and (not dom or dom in c.get("domain", ""))
-                    # 过滤已过期 cookie（expires=-1 表示会话 cookie，视为有效）
-                    and (c.get("expires", -1) == -1 or c.get("expires", 0) >= now)
-                    for c in cookies
-                )
-                authed = (not hit) if check.get("negative") else hit
-            else:
-                return {"ok": False, "error": f"未知 auth.check.type: {ctype}（支持 js / url_pattern / cookie_exists）"}
-        except Exception as e:
-            return {"ok": False, "error": f"check_auth 执行失败: {str(e).splitlines()[0]}"}
+        if ctype == "js":
+            return bool(await self._page.evaluate(check["script"]))
+        if ctype == "url_pattern":
+            hit = bool(re.search(check["pattern"], self._page.url))
+        elif ctype == "cookie_exists":
+            hit = await self._has_valid_cookie(check["name"], check.get("domain"))
+        else:
+            raise _UnknownCheckType(f"未知 auth.check.type: {ctype}（支持 js / url_pattern / cookie_exists）")
+        return (not hit) if check.get("negative") else hit
 
-        emit({"type": "check_auth", "name": name, "authenticated": authed, "ok": True})
-        return {"ok": True, "name": name, "authenticated": authed, "method": ctype}
+    async def _has_valid_cookie(self, name: str, domain: Optional[str]) -> bool:
+        """指定名字的 cookie 存在且没过期（expires=-1 是会话 cookie，视为有效）；给了 domain
+        时还要求它落在 cookie 的 domain 里。"""
+        cookies = await self._page.context.cookies()
+        now = time.time()
+        return any(
+            c.get("name") == name
+            and (not domain or domain in c.get("domain", ""))
+            and (c.get("expires", -1) == -1 or c.get("expires", 0) >= now)
+            for c in cookies
+        )
 
     async def ensure_auth(self, name: Optional[str] = None,
                           login_commands: Optional[list] = None) -> dict:

@@ -83,14 +83,38 @@ async def handle_macro_run(request: web.Request) -> web.Response:
     return json_response(report)
 
 async def handle_status(request: web.Request) -> web.Response:
-    browser_active = app_state.STATE.proxy is not None and app_state.STATE.proxy.is_browser_open()
-    # 浏览器连着但还没有任何会话开过页时为 null（标签页到用的时候才开）
-    page_url = (app_state.STATE.proxy.current_url or None) if browser_active else None
+    return json_response(_status_snapshot())
+
+
+def _status_snapshot() -> dict:
+    """/status 的报文：服务身份、浏览器、会话与回收参数的当前值。浏览器连着但还没有任何
+    会话开过页时 current_url 为 null（标签页到用的时候才开）。"""
+    state = app_state.STATE
+    browser_active = state.proxy is not None and state.proxy.is_browser_open()
     try:
         sites = site_patterns.list_patterns()
     except Exception:
         sites = {"patterns": []}
-    resp = {
+    resp = {**_service_status(browser_active), **_browser_status(browser_active)}
+    # 前置检查输出站点经验列表（带别名：用户说「小红书」也能对上
+    # xiaohongshu.com，选入口前就能 read_site 取先验——SKILL.md 契约）
+    resp["site_patterns"] = [
+        {"domain": p["domain"], "aliases": (p.get("aliases") or [])[:5]}
+        for p in sites.get("patterns", [])
+    ]
+    resp["user_data_dir"] = user_data.data_dir()
+    if browser_active:
+        attach_info = getattr(state.proxy, "_attach_info", None)
+        if attach_info:
+            resp["attach"] = attach_info
+    return resp
+
+
+def _service_status(browser_active: bool) -> dict:
+    """服务身份、当前生效的配置与会话 / 回收参数。"""
+    state = app_state.STATE
+    effective = state.effective_config()
+    return {
         "service": _SERVICE_NAME,
         "version": _VERSION,
         "status": "running",
@@ -100,46 +124,41 @@ async def handle_status(request: web.Request) -> web.Response:
         "pid": os.getpid(),
         "started_at": instance.STARTED_AT,
         "revision": instance.REVISION,
-        "maintenance": app_state.STATE.maintenance,
+        "maintenance": state.maintenance,
         "browser_active": browser_active,
-        "browser_mode": app_state.STATE.config.get("mode", "managed"),
-        "session_id": app_state.STATE.session_id,
-        "current_url": page_url,
+        "browser_mode": state.config.get("mode", "managed"),
+        "session_id": state.session_id,
+        # 浏览器连着但还没有任何会话开过页时为 null（标签页到用的时候才开）
+        "current_url": (state.proxy.current_url or None) if browser_active else None,
         # 实例级字段报**当前生效**的值：浏览器在跑就是它启动时采用的那一套（请求带入的
         # 实例级配置只作用于那一次冷启动），否则是服务级配置
-        "base_url": app_state.STATE.effective_config()["base_url"],
-        "headless": app_state.STATE.effective_config()["headless"],
-        "port": app_state.STATE.config["port"],
-        "sessions": app_state.STATE.sessions_info(),
-        "active_batches": app_state.STATE.inflight,
+        "base_url": effective["base_url"],
+        "headless": effective["headless"],
+        "port": state.config["port"],
+        "sessions": state.sessions_info(),
+        "active_batches": state.inflight,
         "queue_timeout_sec": app_state.QUEUE_TIMEOUT_SEC,
-        "idle_shutdown_sec": app_state.STATE.effective_idle_sec(),
+        "idle_shutdown_sec": state.effective_idle_sec(),
         "tab_idle_sec": app_state.TAB_IDLE_SEC,
+    }
+
+
+def _browser_status(browser_active: bool) -> dict:
+    """浏览器的连接状态、最近一次启动失败的原因、配置来源与日志位置。"""
+    state = app_state.STATE
+    return {
         # 浏览器连接中（attach ≈ 等待用户在浏览器点「允许」）：client 据此提示
-        "browser_starting": app_state.STATE.browser_starting,
+        "browser_starting": state.browser_starting,
         # 最近一次浏览器启动失败的原因（None = 没有失败在身）：client 的 start 据此
         # 如实报告，agent 不必去翻服务日志
-        "browser_error": app_state.STATE.browser_error,
+        "browser_error": state.browser_error,
         # 配置来源：有配置文件时给出路径；headless_auto 表示无头不是用户设的
-        "config_file": app_state.STATE.config.get("config_file", ""),
-        "headless_auto": bool(app_state.STATE.config.get("headless_auto", False)),
-        "sandbox": app_state.STATE.proxy.sandbox_info() if browser_active and app_state.STATE.proxy is not None else None,
+        "config_file": state.config.get("config_file", ""),
+        "headless_auto": bool(state.config.get("headless_auto", False)),
+        "sandbox": state.proxy.sandbox_info() if browser_active else None,
         # 全生命周期日志文件（client 失败时把路径带给用户/agent 排障）
-        "log_file": logs.log_path(app_state.STATE.config["port"]),
-        # 前置检查输出站点经验列表（带别名：用户说「小红书」也能对上
-        # xiaohongshu.com，选入口前就能 read_site 取先验——SKILL.md 契约）
-        "site_patterns": [
-            {"domain": p["domain"],
-             "aliases": (p.get("aliases") or [])[:5]}
-            for p in sites.get("patterns", [])
-        ],
-        "user_data_dir": user_data.data_dir(),
+        "log_file": logs.log_path(state.config["port"]),
     }
-    if browser_active and app_state.STATE.proxy is not None:
-        attach_info = getattr(app_state.STATE.proxy, "_attach_info", None)
-        if attach_info:
-            resp["attach"] = attach_info
-    return json_response(resp)
 
 
 # /session/start 可带入的实例级配置（只影响浏览器启动；浏览器运行期间固定）

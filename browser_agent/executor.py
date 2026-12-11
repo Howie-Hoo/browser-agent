@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 import time
 import traceback
 from datetime import datetime
@@ -20,6 +21,7 @@ from . import logs
 from . import site_patterns
 from .reports import write_check_report, write_run_report
 from .logs import service as _log   # 服务日志：stdout + 全生命周期日志文件（单点实现在 logs）
+from .batch_macros import MACRO_RUNNERS, first_line, result_ok
 from .utils import AUTO_NAV_TIMEOUT_MS, BATCH_MACROS, command_needs_page, no_page_result
 
 
@@ -272,129 +274,6 @@ def _failure_details(result) -> dict:
     return {k: v for k, v in result.items() if k not in ("success", "ok", "error")}
 
 
-# ── 批级宏指令 ─────────────────────────────────────────────────────
-# 两个宏指令在分发器之外直接读当前页、直接调 _dispatch：分发器的「无可用页面」兜底
-# 与成败判定都盖不到它们，要在这里各做一份。
-
-def _result_ok(result) -> bool:
-    """命令结果的成败（分发器的结果两种写法都认：success / ok）。"""
-    if not isinstance(result, dict):
-        return True
-    return bool(result.get("success", result.get("ok", True)))
-
-
-def _first_line(error: BaseException) -> str:
-    return str(error).split(chr(10))[0]
-
-
-async def _dispatch_or_raise(proxy, cmd: dict, timeout: float) -> dict:
-    """分发一条命令；命令自己报失败（分发器把它包成结果返回，不抛）时抛出，让调用方
-    按失败处理。"""
-    result = await asyncio.wait_for(proxy._dispatch(cmd), timeout=timeout)
-    if not _result_ok(result):
-        raise RuntimeError(result.get("error") or f"{cmd.get('action')} 失败")
-    return result
-
-
-def _macro_without_page() -> tuple:
-    """宏指令执行时会话没有可操作的页面：报的与分发器兜底是同一句话。"""
-    failed = no_page_result()
-    return False, {}, {"error": failed["error"], "ai_hint": failed["ai_hint"]}
-
-
-def _render_loop_command(template: dict, index: int, count: int) -> dict:
-    """把 loop 的命令模板里的 {{index}} / {{index_1based}} / {{count}} 换成本次迭代的值。"""
-    return json.loads(json.dumps(template, ensure_ascii=False)
-                      .replace("{{index}}", str(index))
-                      .replace("{{index_1based}}", str(index + 1))
-                      .replace("{{count}}", str(count)))
-
-
-async def _run_loop_macro(proxy, cmd: dict) -> tuple:
-    """loop 宏指令：对 selector 匹配到的每个元素循环执行一组命令。
-
-    返回 (ok, data, failure)：data 进步骤记录；failure 只在宏指令本身失败（没有页面、
-    读不到元素）时非空，带 error 与 ai_hint。子命令失败记在 data.results 里，不算宏失败。
-    """
-    selector, loop_cmds = cmd.get("selector", ""), cmd.get("commands", [])
-    limit = min(cmd.get("limit", 20), 100)
-    if proxy._page is None:
-        return _macro_without_page()
-    try:
-        count = await proxy._page.locator(selector).count()
-        actual = min(count, limit)
-        _log(f"  🔁 loop: 对 {actual}/{count} 个 '{selector}' 执行 {len(loop_cmds)} 条指令")
-        loop_results, loop_errors = [], 0
-        for idx in range(actual):
-            iter_steps = []
-            for template in loop_cmds:
-                iter_cmd = _render_loop_command(template, idx, actual)
-                try:
-                    iter_res = await asyncio.wait_for(proxy._dispatch(iter_cmd), timeout=30)
-                    iter_ok = _result_ok(iter_res)
-                    iter_steps.append({"action": iter_cmd.get("action"), "ok": iter_ok, "data": iter_res})
-                    loop_errors += 0 if iter_ok else 1
-                except Exception as e:
-                    iter_steps.append({"action": iter_cmd.get("action"), "ok": False, "error": _first_line(e)})
-                    loop_errors += 1
-            loop_results.append({"index": idx, "steps": iter_steps})
-        loop_ok = loop_errors == 0
-        data = {
-            "ok": loop_ok, "total_selectors": count, "iterations": actual,
-            "error_count": loop_errors, "results": loop_results,
-            "ai_hint": (
-                None if loop_ok else
-                f"loop 执行了 {actual} 次迭代，其中 {loop_errors} 次出现错误。"
-                f"请查看 results 数组中 ok=false 的迭代详情，考虑增加容错或减少迭代次数。"
-            )
-        }
-        return loop_ok, data, None
-    except Exception as e:
-        err = _first_line(e)
-        _log(f"  ✗ loop 错误: {err}")
-        return False, {}, {"error": err,
-                           "ai_hint": f"loop 失败: {err}。请先确认 selector '{selector}' 是否能匹配到元素。"}
-
-
-async def _run_multi_page_batch(proxy, cmd: dict) -> tuple:
-    """multi_page_batch 宏指令：依次导航到一批 URL 并按 schema 提取。返回值同 _run_loop_macro；
-    某个 URL 导航 / 提取失败记在 data.results 里（ok=false），不算宏指令本身失败。"""
-    urls, extract_schema = cmd.get("urls", []), cmd.get("schema", {})
-    limit, inter_delay = min(len(urls), cmd.get("limit", 10)), cmd.get("delay_ms", 800)
-    if proxy._page is None:
-        return _macro_without_page()
-    _log(f"  🌐 multi_page_batch: 共 {len(urls)} 个 URL，处理前 {limit} 个")
-    batch_results, success_count = [], 0
-    for index, url in enumerate(urls[:limit]):
-        try:
-            await _dispatch_or_raise(proxy, {"action": "navigate", "url": url, "wait_until": "load"}, 30)
-            await asyncio.sleep(inter_delay / 1000.0)
-            extracted = {}
-            if extract_schema:
-                extracted = (await _dispatch_or_raise(proxy, {"action": "extract", "schema": extract_schema}, 15)).get("data", {})
-            batch_results.append({"url": url, "ok": True, "index": index, "data": extracted})
-            success_count += 1
-        except Exception as e:
-            err = _first_line(e)
-            batch_results.append({"url": url, "ok": False, "index": index, "error": err})
-            _log(f"    ✗ URL [{index+1}] {url[:50]} 失败: {err}")
-    batch_ok = success_count == limit
-    data = {
-        "urls_total": len(urls), "processed": limit,
-        "success": success_count, "failed": limit - success_count,
-        "results": batch_results,
-        "ai_hint": (
-            None if batch_ok else
-            f"批量处理 {limit} 个 URL，{limit - success_count} 个失败。"
-            f"请查看 results 中 ok=false 的项目详情。"
-            f"建议：单独对失败的 URL 执行 navigate+extract 重试"
-        )
-    }
-    return batch_ok, data, None
-
-
-_BATCH_MACROS = {"loop": _run_loop_macro, "multi_page_batch": _run_multi_page_batch}
-
 
 # ── 一步失败之后：if_error_then 降级链，再看 stop_on_error ─────────────────
 
@@ -479,11 +358,11 @@ async def _run_fallback_item(proxy, gate: "_PageGate", cmd: dict, label: str,
     limit = AUTO_NAV_TIMEOUT_MS / 1000 if auto else 30
     try:
         result = await asyncio.wait_for(proxy._dispatch(cmd), timeout=limit)
-        record.update(ok=_result_ok(result), data=result)
+        record.update(ok=result_ok(result), data=result)
     except asyncio.TimeoutError:
         record.update(ok=False, error=f"操作超时 (>{int(limit * 1000)}ms)")
     except Exception as e:
-        record.update(ok=False, error=_first_line(e))
+        record.update(ok=False, error=first_line(e))
     return record
 
 
@@ -495,15 +374,68 @@ async def _after_failed_step(proxy, gate: "_PageGate", cmd: dict, step_no: int, 
     return bool(cmd.get("stop_on_error", False)) and outcome is not True
 
 
+class _BatchRun:
+    """一个命令批的执行现场：操作目标（proxy / 会话 / 惰性建页的闸）与三份记账。
+
+    执行器里每一步的函数都拿它当上下文，不再逐个传 steps / errors / screenshots。
+    """
+
+    def __init__(self, session_id: str, commands: list):
+        self.session_id = session_id
+        self.proxy = app_state.STATE.proxy
+        self.sess = app_state.STATE.sessions.get(session_id)
+        self.gate = _PageGate(self.sess, commands)
+        self.steps: list = []
+        self.screenshots: list = []
+        self.errors: list = []
+
+    async def stop_after_failure(self, cmd: dict, step_no: int, err_msg: str, is_auto: bool) -> bool:
+        """一步失败之后要不要中止后面的命令：先走 if_error_then，再看 stop_on_error。
+
+        服务插入的自动导航不是调用方的命令：它失败既不计入 errors，也不触发这两样。
+        """
+        if is_auto:
+            return False
+        return await _after_failed_step(self.proxy, self.gate, cmd, step_no, err_msg,
+                                        self.steps, self.errors, self.screenshots)
+
+
+def _elapsed_ms(t0: float) -> int:
+    return int((time.monotonic() - t0) * 1000)
+
+
+def _begin_step(sess, cmd: dict, index: int, total: int) -> float:
+    """一步开始：刷新会话的活跃时间——单步长命令（如 watch_for_change 数分钟）期间会话
+    仍算活跃，不会被空闲回收腰斩正在执行的批。打一行日志，返回这一步的起点时刻。"""
+    if sess is not None:
+        sess.touch()
+    comment = cmd.get("comment", "")
+    _log(f"步骤 {index}/{total}: {cmd.get('action', '')}" + (f" ({comment})" if comment else ""))
+    return time.monotonic()
+
+
+# 单步执行的超时熔断（毫秒）：防止底层抛不出错误无限死锁
+_STEP_TIMEOUT_MS = 30000
+_WAIT_FOR_STEP_TIMEOUT_MS = 60000
+_WAIT_BUFFER_MS = 8000            # 等待类命令：步骤超时 = 命令 timeout + 这段安全缓冲
+_WAIT_ACTIONS = frozenset({"watch_for_change", "smart_wait", "wait_for", "wait_for_stable"})
+
+
+def _step_timeout_ms(cmd: dict, action: str) -> int:
+    """这一步的超时（毫秒）。watch_for_change / smart_wait 等内部有自己的等待逻辑，带了
+    timeout 时步骤超时须大于命令自己的 timeout。"""
+    cmd_timeout_ms = cmd.get("timeout", 0)
+    if action in _WAIT_ACTIONS and cmd_timeout_ms > 0:
+        return cmd_timeout_ms + _WAIT_BUFFER_MS
+    return cmd.get("timeout", _WAIT_FOR_STEP_TIMEOUT_MS if action == "wait_for" else _STEP_TIMEOUT_MS)
+
+
 async def _execute_commands_inner(commands, out_dir, compact, generate_report,
                                    session_id) -> dict:
-    proxy = app_state.STATE.proxy
-    sess = app_state.STATE.sessions.get(session_id)
-    steps, screenshots, errors = [], [], []
+    run = _BatchRun(session_id, commands)
 
     # 空白页的自动导航是插进队列的一步：按下标走这个可变队列，不遍历原始命令数组
     queue = list(commands)
-    gate = _PageGate(sess, queue)
     injected = None                # 服务插入的那一步（空白页先导航到 base_url）：下一轮就执行它
     i = -1
     while i + 1 < len(queue):
@@ -513,192 +445,234 @@ async def _execute_commands_inner(commands, out_dir, compact, generate_report,
         # 不计入批的 errors——批的 ok 与退出码只看调用方的命令
         is_auto = cmd is injected
         injected = None
-        action = cmd.get("action", "")
-        comment = cmd.get("comment", "")
-        inj = await gate.before(cmd)
+        inj = await run.gate.before(cmd)
         if inj:
             queue.insert(i, inj)
             i -= 1                 # 下一轮先走这条插入的命令，再回到当前命令
             injected = inj
             continue
-        # 每步开始即刷新活跃时间：单步长命令（如 watch_for_change 数分钟）期间
-        # 会话仍算活跃，不会被空闲回收腰斩正在执行的批
-        if sess is not None:
-            sess.touch()
-        _log(f"步骤 {i+1}/{len(queue)}: {action}" + (f" ({comment})" if comment else ""))
-        t0 = time.monotonic()
-
-        # ── 批级宏指令（loop / multi_page_batch）：在分发器之外执行，见 _run_loop_macro ──
-        if action in BATCH_MACROS:
-            # 宏指令不走上面对 proxy._dispatch 的那条路：收养没成功之后的「不执行」要在这里单独拦
-            refused = gate.refusal(cmd)
-            ok, data, failure = ((False, {}, {"error": refused["error"], "ai_hint": refused["ai_hint"]})
-                                 if refused else await _BATCH_MACROS[action](proxy, cmd))
-            _sync_session_tab(sess, proxy)    # 子命令里可能换了操作目标页
-            gate.note(cmd, ok, proxy._tab() if proxy else None)
-            step_record = {"step": i+1, "action": action, "comment": comment, "ok": ok,
-                           "data": data, "duration_ms": int((time.monotonic() - t0) * 1000),
-                           **(failure or {})}
-            steps.append(step_record)
-            await _broadcast("step", step_record)
-            if not ok:
-                # 宏指令自己失败，或它的子命令 / 某个 URL 失败：都是失败的一步（批的 ok 看 errors）
-                err = failure["error"] if failure else (data.get("ai_hint") or f"{action} 有子步骤失败")
-                errors.append({"step": i+1, "action": action, "error": err})
-                if await _after_failed_step(proxy, gate, cmd, i+1, err, steps, errors, screenshots):
-                    break
-            continue
-
-        try:
-            # 引入单步执行的指令超时熔断(P0，防止底层抛不出错误无限死锁)，默认 30000ms
-            # watch_for_change / smart_wait 等内部有自己的等待逻辑，步骤超时须 > 命令 timeout + 缓冲
-            WAIT_ACTIONS = {"watch_for_change", "smart_wait", "wait_for", "wait_for_stable"}
-            cmd_timeout_ms = cmd.get("timeout", 0)
-            if action in WAIT_ACTIONS and cmd_timeout_ms > 0:
-                timeout_ms = cmd_timeout_ms + 8000  # 命令 timeout + 8s 安全缓冲
-            else:
-                timeout_ms = cmd.get("timeout", 60000 if action == "wait_for" else 30000)
-            refused = gate.refusal(cmd)       # 收养没成功之后：不执行，也不碰任何页
-            result = refused or await asyncio.wait_for(proxy._dispatch(cmd), timeout=timeout_ms / 1000.0)
-            dur = int((time.monotonic() - t0) * 1000)
-            _sync_session_tab(sess, proxy)
-
-            # 支持业务层面的 False（如断言失败，或者常规 action 的 success: False）
-            is_ok = True
-            if isinstance(result, dict):
-                is_ok = result.get("success", result.get("ok", True))
-                if action == "screenshot" and result.get("path"):
-                    screenshots.append(result["path"])
-            gate.note(cmd, is_ok, proxy._tab())
-
-            if is_ok:
-                step_record = {"step": i+1, "action": action, "comment": comment, "ok": True, "data": result, "duration_ms": dur, "session_id": session_id}
-                # navigate 后自动附加页面摘要，让 AI 就地知道当前在哪里
-                if action == "navigate" and proxy and proxy._page:
-                    try:
-                        summary_data = await proxy.get_page_summary()
-                        step_record["data"]["page_summary"] = summary_data
-                    except Exception:
-                        pass
-                    # 站点经验提示：目标域名已有积累的经验 → 指引先读取先验
-                    try:
-                        hit = site_patterns.match_site(result.get("url") or "")
-                        if hit.get("matched"):
-                            step_record["data"]["site_experience"] = {
-                                "domain": hit["domain"],
-                                "match_type": hit.get("match_type"),
-                                "updated": hit.get("updated"),
-                                "ai_hint": "该站点已有经验记录，建议先执行 read_site 获取先验（平台特征/有效模式/已知陷阱）",
-                            }
-                    except Exception:
-                        pass
-                # V6: Token 预算控制 — 截断超大响应以保护 AI 上下文窗口
-                budget = cmd.get("max_response_chars", 0)
-                if budget > 0:
-                    step_record = _apply_token_budget(step_record, budget)
-                if is_auto:
-                    step_record["auto"] = True
-                steps.append(step_record)
-                await _broadcast("step", step_record)
-            else:
-                err_msg = result.get("error", "操作返回了失败状态但未提供详细信息")
-                # 被拦下不执行的命令不碰任何页：失败提示只带命令自己给的那句
-                hint = {} if refused else await _build_error_hint(proxy, action, err_msg, cmd.get("selector"))
-                # 命令自己给出的细节（候选清单、可用项、ai_hint）留在步骤里：只留一句 error，
-                # 「列了候选让调用方指认」就送不到调用方手上
-                details = _failure_details(result)
-                if details.get("ai_hint"):
-                    hint["suggestion"] = details["ai_hint"]
-                _log(f"  ✗ {err_msg}")
-                if not is_auto:
-                    errors.append({"step": i+1, "action": action, "error": err_msg})
-                step_record = {"step": i+1, "action": action, "comment": comment, "ok": False,
-                               "error": err_msg, "hint": hint, "duration_ms": dur, **({"data": details} if details else {})}
-                if is_auto:
-                    step_record["auto"] = True
-                steps.append(step_record)
-                await _broadcast("step", step_record)
-                # 命令报失败同样走 if_error_then：分发器把命令内部的异常都包成结果字典，
-                # 只有这里接住，「失败时的备用命令链」才对普通的命令失败也成立
-                if not is_auto and await _after_failed_step(proxy, gate, cmd, i+1, err_msg, steps, errors, screenshots):
-                    break
-        except (asyncio.TimeoutError, Exception) as e:
-            err_msg = str(e) if not isinstance(e, asyncio.TimeoutError) else f"操作超时 (>{cmd.get('timeout', 30000)}ms)"
-            healed = False
-            if action in ("click", "type", "fill", "hover") and "selector" in cmd and ("Timeout" in err_msg or "超时" in err_msg):
-                import re
-                old_sel = cmd["selector"]
-                txt_match = re.search(r'text=([\'"]?)(.+?)\1', old_sel) or re.search(r'has-text=([\'"]?)(.+?)\1', old_sel)
-                if txt_match:
-                    fuzzy = txt_match.group(2)
-                    _log(f"  ✗ {err_msg} - 尝试 AI 自愈: 降级搜索文本 '{fuzzy}'")
-                    try:
-                        loc = proxy._page.get_by_text(fuzzy)
-                        if await loc.count() > 0:
-                            cmd["selector"] = f"text={fuzzy}"
-                            _log(f"  ✓ 【AI 自愈】已将其纠正为 text={fuzzy} 并重试")
-                            result = await asyncio.wait_for(proxy._dispatch(cmd), timeout=timeout_ms / 1000.0)
-                            dur = int((time.monotonic() - t0) * 1000)
-                            is_ok = result.get("success", result.get("ok", True)) if isinstance(result, dict) else True
-                            if is_ok:
-                                step_record = {"step": i+1, "action": action, "comment": "[AI自愈] " + str(comment), "ok": True, "data": result, "duration_ms": dur, "healed_selector": cmd["selector"]}
-                                steps.append(step_record)
-                                await _broadcast("step", step_record)
-                                healed = True
-                    except Exception:
-                        pass
-
-            if not healed:
-                dur = int((time.monotonic() - t0) * 1000)
-                gate.note(cmd, False, proxy._tab() if proxy else None)
-                _log(f"  ✗ {err_msg}")
-                hint = await _build_error_hint(proxy, action, err_msg, cmd.get("selector"))
-                if not is_auto:
-                    errors.append({"step": i+1, "action": action, "error": err_msg})
-                step_record = {"step": i+1, "action": action, "comment": comment, "ok": False, "error": err_msg, "hint": hint, "duration_ms": dur}
-                if is_auto:
-                    step_record["auto"] = True
-                steps.append(step_record)
-                await _broadcast("step", step_record)
-
-                if not is_auto and await _after_failed_step(proxy, gate, cmd, i+1, err_msg, steps, errors, screenshots):
-                    break
+        t0 = _begin_step(run.sess, cmd, i + 1, len(queue))
+        if cmd.get("action", "") in BATCH_MACROS:
+            stop = await _run_macro_step(run, cmd, i + 1, t0)
+        else:
+            stop = await _run_command_step(run, cmd, i + 1, t0, is_auto)
+        if stop:
+            break
+    return await _batch_report(run, out_dir, compact, generate_report)
 
 
+async def _run_macro_step(run: _BatchRun, cmd: dict, step_no: int, t0: float) -> bool:
+    """执行一条批级宏指令（loop / multi_page_batch），它在分发器之外执行。返回是否中止
+    后面的命令。"""
+    proxy, gate = run.proxy, run.gate
+    action, comment = cmd.get("action", ""), cmd.get("comment", "")
+    # 宏指令不走分发器那条路：收养没成功之后的「不执行」要在这里单独拦
+    refused = gate.refusal(cmd)
+    ok, data, failure = ((False, {}, {"error": refused["error"], "ai_hint": refused["ai_hint"]})
+                         if refused else await MACRO_RUNNERS[action](proxy, cmd))
+    _sync_session_tab(run.sess, proxy)    # 子命令里可能换了操作目标页
+    gate.note(cmd, ok, proxy._tab() if proxy else None)
+    record = {"step": step_no, "action": action, "comment": comment, "ok": ok, "data": data,
+              "duration_ms": _elapsed_ms(t0), **(failure or {})}
+    run.steps.append(record)
+    await _broadcast("step", record)
+    if ok:
+        return False
+    # 宏指令自己失败，或它的子命令 / 某个 URL 失败：都是失败的一步（批的 ok 看 errors）
+    err = failure["error"] if failure else (data.get("ai_hint") or f"{action} 有子步骤失败")
+    run.errors.append({"step": step_no, "action": action, "error": err})
+    return await run.stop_after_failure(cmd, step_no, err, is_auto=False)
+
+
+async def _run_command_step(run: _BatchRun, cmd: dict, step_no: int, t0: float,
+                            is_auto: bool) -> bool:
+    """执行一条普通命令并记账。返回是否中止后面的命令（stop_on_error）。
+
+    结果的两种写法（success / ok）都认。命令内部的异常与步骤超时走同一条收尾，
+    见 _handle_step_exception。
+    """
+    proxy, gate = run.proxy, run.gate
+    action = cmd.get("action", "")
+    try:
+        timeout_ms = _step_timeout_ms(cmd, action)
+        refused = gate.refusal(cmd)       # 收养没成功之后：不执行，也不碰任何页
+        result = refused or await asyncio.wait_for(proxy._dispatch(cmd), timeout=timeout_ms / 1000.0)
+        dur = _elapsed_ms(t0)
+        _sync_session_tab(run.sess, proxy)
+        is_ok = result_ok(result)
+        if action == "screenshot" and isinstance(result, dict) and result.get("path"):
+            run.screenshots.append(result["path"])
+        gate.note(cmd, is_ok, proxy._tab())
+        if is_ok:
+            record = await _ok_step_record(run, cmd, step_no, result, dur, is_auto)
+            run.steps.append(record)
+            await _broadcast("step", record)
+            return False
+        err_msg = (result.get("error", "操作返回了失败状态但未提供详细信息")
+                   if isinstance(result, dict) else "")
+        return await _record_failed_step(run, cmd, step_no, err_msg, dur, is_auto,
+                                         refused=refused, details=_failure_details(result))
+    except (asyncio.TimeoutError, Exception) as e:
+        return await _handle_step_exception(run, cmd, step_no, t0, is_auto, e)
+
+
+async def _ok_step_record(run: _BatchRun, cmd: dict, step_no: int, result, dur: int,
+                          is_auto: bool) -> dict:
+    """成功的一步：navigate 之后附带页面摘要与站点经验提示；按 max_response_chars 截断。"""
+    record = {"step": step_no, "action": cmd.get("action", ""), "comment": cmd.get("comment", ""),
+              "ok": True, "data": result, "duration_ms": dur, "session_id": run.session_id}
+    if record["action"] == "navigate" and run.proxy and run.proxy._page:
+        await _attach_navigation_context(run.proxy, result, record["data"])
+    budget = cmd.get("max_response_chars", 0)
+    if budget > 0:
+        record = _apply_token_budget(record, budget)
+    if is_auto:
+        record["auto"] = True
+    return record
+
+
+async def _attach_navigation_context(proxy, result, data) -> None:
+    """navigate 后自动附加页面摘要（让 AI 就地知道当前在哪里），以及站点经验提示：
+    目标域名已有积累的经验时指引先读取先验。两段各自尽力而为，失败不影响这一步。"""
+    try:
+        data["page_summary"] = await proxy.get_page_summary()
+    except Exception:
+        pass
+    try:
+        hit = site_patterns.match_site(result.get("url") or "")
+        if hit.get("matched"):
+            data["site_experience"] = {
+                "domain": hit["domain"],
+                "match_type": hit.get("match_type"),
+                "updated": hit.get("updated"),
+                "ai_hint": "该站点已有经验记录，建议先执行 read_site 获取先验（平台特征/有效模式/已知陷阱）",
+            }
+    except Exception:
+        pass
+
+
+async def _record_failed_step(run: _BatchRun, cmd: dict, step_no: int, err_msg: str,
+                              dur: int, is_auto: bool, refused=None, details=None) -> bool:
+    """记下失败的一步（命令报失败、或步骤抛异常之后）。返回是否中止后面的命令。"""
+    # 被拦下不执行的命令不碰任何页：失败提示只带命令自己给的那句
+    hint = {} if refused else await _build_error_hint(
+        run.proxy, cmd.get("action", ""), err_msg, cmd.get("selector"))
+    # 命令自己给出的细节（候选清单、可用项、ai_hint）留在步骤里：只留一句 error，
+    # 「列了候选让调用方指认」就送不到调用方手上
+    if details and details.get("ai_hint"):
+        hint["suggestion"] = details["ai_hint"]
+    _log(f"  ✗ {err_msg}")
+    if not is_auto:
+        run.errors.append({"step": step_no, "action": cmd.get("action", ""), "error": err_msg})
+    record = {"step": step_no, "action": cmd.get("action", ""), "comment": cmd.get("comment", ""),
+              "ok": False, "error": err_msg, "hint": hint, "duration_ms": dur,
+              **({"data": details} if details else {})}
+    if is_auto:
+        record["auto"] = True
+    run.steps.append(record)
+    await _broadcast("step", record)
+    # 命令报失败同样走 if_error_then：分发器把命令内部的异常都包成结果字典，只有走到
+    # 这里，「失败时的备用命令链」才对普通的命令失败也成立
+    return await run.stop_after_failure(cmd, step_no, err_msg, is_auto)
+
+
+async def _handle_step_exception(run: _BatchRun, cmd: dict, step_no: int, t0: float,
+                                is_auto: bool, error: BaseException) -> bool:
+    """命令抛了异常或步骤超时：先看能不能自愈，不能就记失败的一步。"""
+    err_msg = (str(error) if not isinstance(error, asyncio.TimeoutError)
+               else f"操作超时 (>{cmd.get('timeout', _STEP_TIMEOUT_MS)}ms)")
+    if await _try_self_heal(run, cmd, step_no, t0, err_msg):
+        return False
+    run.gate.note(cmd, False, run.proxy._tab() if run.proxy else None)
+    return await _record_failed_step(run, cmd, step_no, err_msg, _elapsed_ms(t0), is_auto)
+
+
+# 能自愈的命令：选择器写的是文字（text= / has-text=），页面上有这个文字就降级重试
+_HEALABLE_ACTIONS = frozenset({"click", "type", "fill", "hover"})
+_TEXT_SELECTOR = re.compile(r'text=([\'"]?)(.+?)\1')
+_HAS_TEXT_SELECTOR = re.compile(r'has-text=([\'"]?)(.+?)\1')
+
+
+async def _try_self_heal(run: _BatchRun, cmd: dict, step_no: int, t0: float,
+                         err_msg: str) -> bool:
+    """点击 / 输入类命令因文本选择器超时：页面上找得到这个文字，就把选择器换成 text=
+    重试一次（就地改写调用方的命令）。自愈成功时记一步并返回 True；不适用、没找到、
+    重试也没成，都返回 False，照常走失败的收尾。"""
+    if cmd.get("action", "") not in _HEALABLE_ACTIONS or "selector" not in cmd:
+        return False
+    if "Timeout" not in err_msg and "超时" not in err_msg:
+        return False
+    match = _TEXT_SELECTOR.search(cmd["selector"]) or _HAS_TEXT_SELECTOR.search(cmd["selector"])
+    if not match:
+        return False
+    fuzzy = match.group(2)
+    _log(f"  ✗ {err_msg} - 尝试 AI 自愈: 降级搜索文本 '{fuzzy}'")
+    try:
+        loc = run.proxy._page.get_by_text(fuzzy)
+        if await loc.count() == 0:
+            return False
+        cmd["selector"] = f"text={fuzzy}"
+        _log(f"  ✓ 【AI 自愈】已将其纠正为 text={fuzzy} 并重试")
+        action = cmd.get("action", "")
+        result = await asyncio.wait_for(run.proxy._dispatch(cmd), timeout=_step_timeout_ms(cmd, action) / 1000.0)
+        if not result_ok(result):
+            return False
+        record = {"step": step_no, "action": action, "comment": "[AI自愈] " + str(cmd.get("comment", "")),
+                  "ok": True, "data": result, "duration_ms": _elapsed_ms(t0),
+                  "healed_selector": cmd["selector"]}
+        run.steps.append(record)
+        await _broadcast("step", record)
+        return True
+    except Exception:
+        return False
+
+
+_VIDEO_PATH_TIMEOUT_SEC = 0.01     # 录屏文件路径只顺手取一下：取不到不耽误出报告
+
+
+async def _batch_report(run: _BatchRun, out_dir, compact: bool, generate_report: bool) -> dict:
+    """批跑完的结果：摘要、落盘的报告文件、精简输出。批的 ok 只看 errors。"""
+    proxy = run.proxy
     video_path = ""
     if proxy and proxy.record_video_dir and proxy._page and proxy._page.video:
         try:
-            video_path = await asyncio.wait_for(proxy._page.video.path(), timeout=0.01)
+            video_path = await asyncio.wait_for(proxy._page.video.path(), timeout=_VIDEO_PATH_TIMEOUT_SEC)
         except Exception:
             pass
 
-    ok_count = sum(1 for s in steps if s["ok"])
-    summary = f"执行了 {len(steps)} 步，{ok_count} 步成功" + (f"，{len(errors)} 步失败。" if errors else "。")
-    auto_failed = sum(1 for s in steps if s.get("auto") and not s["ok"])
+    ok_count = sum(1 for s in run.steps if s["ok"])
+    summary = (f"执行了 {len(run.steps)} 步，{ok_count} 步成功"
+               + (f"，{len(run.errors)} 步失败。" if run.errors else "。"))
+    auto_failed = sum(1 for s in run.steps if s.get("auto") and not s["ok"])
     if auto_failed:
         summary += f" 其中 {auto_failed} 步是服务插入的空白页自动导航，没打开 base_url（页面停在空白页，不计入失败）。"
     report_path = ""
     if generate_report:
-        report_path = write_run_report(session_id, steps, screenshots, errors, summary, out_dir, video_path)
+        report_path = write_run_report(run.session_id, run.steps, run.screenshots, run.errors,
+                                       summary, out_dir, video_path)
     result = {
-        "ok": not errors,
-        "session_id": session_id,
+        "ok": not run.errors,
+        "session_id": run.session_id,
         "executed_at": datetime.now().isoformat(),
-        "steps": steps,
-        "screenshots": screenshots,
-        "errors": errors,
+        "steps": run.steps,
+        "screenshots": run.screenshots,
+        "errors": run.errors,
         "summary": summary,
     }
     if generate_report:
         result["report_file"] = report_path
     if compact:
-        result["steps"] = [
-            {"step": s["step"], "action": s["action"], "ok": s["ok"], "duration_ms": s.get("duration_ms"),
-             **({"auto": True} if s.get("auto") else {})}
-            for s in steps
-        ]
+        result["steps"] = _compact_steps(run.steps)
         result["screenshots"] = []
     return result
+
+
+def _compact_steps(steps: list) -> list:
+    return [
+        {"step": s["step"], "action": s["action"], "ok": s["ok"], "duration_ms": s.get("duration_ms"),
+         **({"auto": True} if s.get("auto") else {})}
+        for s in steps
+    ]
 
 
 async def execute_check(check_type: str, out_dir: str, session_id: str = "unknown") -> dict:
