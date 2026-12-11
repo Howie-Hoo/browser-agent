@@ -76,6 +76,45 @@ def test_run_requires_non_empty_command_object_list() -> None:
     assert (status, reason) == (400, "missing-field")
 
 
+def test_bad_command_batch_says_which_command_and_what_is_wrong() -> None:
+    """类型对、内容不对的命令数组：报文要说清是第几条、哪里不对——此前只说
+    「应为「命令对象数组」，收到「数组」」，字面自相矛盾，调用方只能瞎试。"""
+    def error(body: dict) -> str:
+        status, message, reason = body_rejection(*_RUN, body)
+        assert (status, reason) == (400, "bad-field")
+        return message
+
+    wrapped = error({"commands": [{"commands": [{"action": "get_title"}]}]})
+    assert "第 1 条不是命令对象" in wrapped and "不要再包一层" in wrapped
+    assert "第 2 条不是命令对象（缺 action）" in error(
+        {"commands": [{"action": "get_title"}, {"foo": 1}]})
+    assert "第 1 条的 action 不是非空字符串" in error({"commands": [{"action": 3}]})
+    assert "action 不是非空字符串（收到空串）" in error({"commands": [{"action": ""}]})
+    assert "第 1 条不是命令对象（是一个字符串" in error({"commands": ["get_title"]})
+    assert "空数组" in error({"commands": []})
+    # 类型本身就不对的：通用报文已经说清了（应为数组、收到字符串），不画蛇添足
+    assert error({"commands": "get_title"}).endswith("，收到「字符串」")
+
+
+def test_bad_command_batch_message_never_echoes_request_content() -> None:
+    """报文只说位置与形状：不合格的那一条里带着口令 / token，一个字都不能回显
+    （前面那条合格的命令也不提）。"""
+    body = {"commands": [{"action": "fill", "selector": "#pw", "value": "S3cret-Passw0rd"},
+                         {"login": [{"action": "fill", "value": "T0ken-xyz"}]}]}
+    _, error, _ = body_rejection(*_RUN, body)
+    assert all(part not in error for part in ("S3cret", "T0ken", "#pw", "fill", "login"))
+
+
+def test_every_commands_field_gets_the_same_diagnosis() -> None:
+    """/macro/save 与 /auth/ensure 的命令数组走同一份判定、同一句报文。"""
+    for route, body in ((("POST", "/macro/save"), {"name": "m", "commands": [1]}),
+                        (("POST", "/auth/ensure"), {"profile": "p", "login_commands": [{}]})):
+        _, error, _ = body_rejection(*route, body)
+        assert "第 1 条不是命令对象" in error, (route, error)
+    # 这两处的空数组由处理函数按业务语义报错，schema 不拦（只有 /run 要求非空）
+    assert body_rejection("POST", "/macro/save", {"name": "m", "commands": []}) is None
+
+
 def test_unknown_field_is_rejected_with_the_allowed_list() -> None:
     """拼错的字段名不该被当成没传：报错里列出该路由的全部可用字段。"""
     status, error, reason = body_rejection(*_RUN, {"commands": [{"action": "get_title"}], "slowmo": 1})
@@ -337,6 +376,18 @@ def test_bad_fields_never_reach_the_handler(app, monkeypatch):
     assert _run(app2, check) == [(400, "json-not-object"), (400, "unknown-field"),
                                  (400, "bad-field"), (400, "bad-field"), (400, "unknown-field")]
     assert calls == []
+
+
+def test_wrapped_command_batch_gets_the_pointed_hint_through_the_real_chain(app) -> None:
+    """全链路：把请求体的形状包进了命令数组的那个请求，拿到的 400 直接点破
+    「不要再包一层」，并且不回显请求内容。"""
+    async def check(client):
+        r = await client.post("/run", json={"commands": [
+            {"commands": [{"action": "fill", "value": "S3cret-Passw0rd"}]}]})
+        return r.status, (await r.json()).get("error")
+
+    status, error = _run(server.build_app(), check)
+    assert status == 400 and "不要再包一层" in error and "S3cret" not in error
 
 
 def test_handlers_receive_normalized_body(app, isolated_home):

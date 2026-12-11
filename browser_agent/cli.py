@@ -4,7 +4,10 @@
 
   browser-agent-client status
   browser-agent-client start [--url=http://...] [--headless] [--port=7788] [--slow-mo=N]
-  browser-agent-client run <json文件或JSON字符串>
+  browser-agent-client run '<命令数组的JSON>'   执行命令批：入参直接是 [{"action": "get_url"}, …]
+                                或单条 {"action": …}；也可以给存着命令数组的 JSON 文件路径
+                                （不要包一层 {"commands": …}——那是 HTTP 请求体的形状。
+                                入参不对直接报错退出 1，不启动服务）
   browser-agent-client check <类型>
   browser-agent-client reset
   browser-agent-client stop-session        关闭本客户端会话（多任务共享服务时用它代替 shutdown）
@@ -37,7 +40,7 @@ import json
 import sys
 from typing import Optional
 
-from .client import BrowserAgentClient, _err, _log, attach_pending
+from .client import BrowserAgentClient, CommandInputError, _err, _log, attach_pending
 from . import browser_attach
 from .config import ConfigError, flag_int, flag_value, resolve_config, wants_help
 
@@ -62,7 +65,7 @@ USAGE = """用法: browser-agent-client <子命令> [参数]
 子命令:
   status                                  查看服务状态（/status 原样输出）
   start [--url=地址] [--headless] [--port=N] [--slow-mo=N]    启动服务并等浏览器就绪
-  run <json文件或JSON字符串>              执行命令批
+  run '<命令数组的JSON或JSON文件路径>'   执行命令批：[{"action": "get_url"}, …] 或单条 {"action": …}
   check [full|panels|dom|perf|a11y|interact|all]             运行预设检验
   reset                                   重置会话页面
   stop-session                            关闭本客户端会话
@@ -191,9 +194,15 @@ def _dispatch(sub: str, pos: list, opts: dict, client: BrowserAgentClient) -> in
 
     if sub == "run":
         if not pos:
-            _err("用法: browser-agent-client run <json文件或JSON字符串>")
+            _err("用法: browser-agent-client run '<命令数组的JSON或JSON文件路径>'\n"
+                 "例如: browser-agent-client run '[{\"action\": \"get_url\"}]'")
             return 1
-        return 0 if client.run(pos[0]).get("ok") else 1
+        try:
+            result = client.run(pos[0])
+        except CommandInputError as e:      # 入参不对：一句原因，不是一页 traceback
+            _err(str(e))
+            return 1
+        return 0 if result.get("ok") else 1
 
     if sub == "check":
         return 0 if client.check(pos[0] if pos else "full").get("ok") else 1

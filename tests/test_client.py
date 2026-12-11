@@ -459,3 +459,89 @@ def test_started_by_me_set_only_after_popen(monkeypatch, isolated_home) -> None:
     """真正 Popen 出服务进程才置 True（服务确系本进程拉起）。"""
     c, _ = _captured_launch(monkeypatch)
     assert c.started_by_me is True
+
+
+# ── run 的入参先校验：形状不对时既不连接也不启动任何服务 ─────────────
+# 此前入参不对会先自动拉起服务和浏览器，再由服务端回一句「应为「命令对象数组」，
+# 收到「数组」」——字面自相矛盾；JSON 写错了则是一页 traceback。
+
+class _NoRequestsHttp:
+    """入参不对时 HTTP 客户端一次都不该被用到。"""
+
+    def get(self, *args, **kwargs):
+        pytest.fail("入参不对，不该发任何请求")
+
+    def post(self, *args, **kwargs):
+        pytest.fail("入参不对，不该发任何请求")
+
+    def close(self):
+        pass
+
+
+def _untouching_client(monkeypatch: pytest.MonkeyPatch) -> "ba_client.BrowserAgentClient":
+    """真实的 BrowserAgentClient，但「连接 / 启动服务」与「发请求」都换成碰到即失败。"""
+    c = ba_client.BrowserAgentClient(auto_start=False)
+    c._http.close()                       # 真的 httpx 客户端用不上，先关掉
+    monkeypatch.setattr(c, "_http", _NoRequestsHttp())
+    monkeypatch.setattr(c, "ensure_service_running",
+                        lambda: pytest.fail("入参不对，不该走到启动 / 连接服务这一步"))
+    return c
+
+
+@pytest.mark.parametrize("commands, expected", [
+    ('{"commands":[{"action":"get_title"}]}', "入参多包了一层"),
+    ({"commands": [{"action": "get_title"}], "context": "user"}, "入参多包了一层"),
+    ([{"action": "get_title"}, {"foo": 1}], "第 2 条不是命令对象（缺 action）"),
+    ([{"action": 3}], "第 1 条的 action 不是非空字符串"),
+    ([], "命令数组为空"),
+    ("{bad json", "不是合法 JSON"),
+    ("/no/such/batch.json", "命令批文件不存在"),
+    ("   ", "入参为空"),
+    (None, "顶层必须是 JSON 数组或对象"),
+])
+def test_run_rejects_a_bad_batch_before_touching_the_service(
+        monkeypatch: pytest.MonkeyPatch, isolated_home, commands, expected) -> None:
+    c = _untouching_client(monkeypatch)
+    with pytest.raises(ba_client.CommandInputError, match=expected) as raised:
+        c.run(commands)
+    assert isinstance(raised.value, ValueError)      # 一直是「入参解析失败抛 ValueError」，老调用方照旧
+
+
+@pytest.mark.parametrize("commands, expected", [
+    ([{"action": "get_title"}, {"action": "get_url"}], [{"action": "get_title"}, {"action": "get_url"}]),
+    ({"action": "get_title"}, [{"action": "get_title"}]),
+    ('[{"action":"get_title"}]', [{"action": "get_title"}]),
+    ('  {"action":"get_title"}  ', [{"action": "get_title"}]),
+])
+def test_run_accepts_an_array_a_single_command_or_inline_json(monkeypatch, isolated_home,
+                                                              commands, expected) -> None:
+    c, _ = _client(monkeypatch, [_ON])
+    assert c._parse_commands(commands) == expected
+
+
+def test_run_accepts_a_json_file_and_names_a_broken_one(monkeypatch, isolated_home, tmp_path) -> None:
+    c, _ = _client(monkeypatch, [_ON])
+    batch = tmp_path / "batch.json"
+    batch.write_text('[{"action": "get_title"}]', encoding="utf-8")
+    single = tmp_path / "one.json"
+    single.write_text('{"action": "get_url"}', encoding="utf-8")
+    broken = tmp_path / "broken.json"
+    broken.write_text("{not json", encoding="utf-8")
+    assert c._parse_commands(str(batch)) == [{"action": "get_title"}]
+    assert c._parse_commands(str(single)) == [{"action": "get_url"}]
+    with pytest.raises(ba_client.CommandInputError, match="不是合法 JSON"):
+        c._parse_commands(str(broken))
+
+
+def test_a_valid_batch_is_sent_as_given(monkeypatch, isolated_home) -> None:
+    """校验只拦不合格的：合格的命令数组原样下发给 /run，不被改写。"""
+    c = ba_client.BrowserAgentClient(auto_start=False)
+    try:
+        monkeypatch.setattr(c, "ensure_service_running", lambda: True)
+        sent = []
+        monkeypatch.setattr(c._http, "post", lambda url, json=None, **k: sent.append(json) or _Resp(
+            {"ok": True, "steps": []}))
+        assert c.run({"action": "get_title"})["ok"] is True
+    finally:
+        c._http.close()
+    assert sent[0]["commands"] == [{"action": "get_title"}]

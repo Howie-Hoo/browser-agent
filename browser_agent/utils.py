@@ -13,7 +13,7 @@ import re
 import socket
 import subprocess
 import sys
-from typing import Optional, Tuple
+from typing import Any, Optional, Tuple
 
 from . import logs
 from . import proc_tree
@@ -216,6 +216,53 @@ def read_json(path: str, default=None):
     except (OSError, ValueError):
         return default
     return data if isinstance(data, dict) else default
+
+
+# ── 命令批的形状（client 校验入参与服务端 400 报文共用一份口径）──────
+# 命令对象 = 带非空字符串 action 的 JSON 对象。client（run 的入参）与服务端
+# （/run、/macro/save、/auth/ensure 的请求体）判的是同一个形状，报文也说是同一句话。
+
+WRAPPED_COMMANDS_HINT = 'commands 的值直接就是命令数组，不要再包一层 {"commands": [……]}'
+
+
+def json_type_name(value: Any) -> str:
+    """值的 JSON 类型名（报文里展示：对象 / 数组 / 字符串 / 布尔值 / 整数 / 数字 / null）。"""
+    if value is None:
+        return "null"
+    return {dict: "对象", list: "数组", str: "字符串", bool: "布尔值",
+            int: "整数", float: "数字"}.get(type(value), type(value).__name__)
+
+
+def looks_wrapped(item: Any) -> bool:
+    """命令批的一条长得像「把整个请求体当成了命令」：没有 action、只有 commands。"""
+    return isinstance(item, dict) and "action" not in item and "commands" in item
+
+
+def command_shape_problem(item: Any, index: int) -> str:
+    """命令批第 index 条（从 1 数）不是命令对象时返回一句原因；合格返回空串。
+
+    只说位置与形状，不回显内容——登录命令里可能有口令，这句话会原样进 HTTP 400 的报文。
+    """
+    if not isinstance(item, dict):
+        return f"第 {index} 条不是命令对象（是一个{json_type_name(item)}，命令必须是对象）"
+    if "action" not in item:
+        if looks_wrapped(item):
+            return f"第 {index} 条不是命令对象（没有 action，只有 commands）——{WRAPPED_COMMANDS_HINT}"
+        return f"第 {index} 条不是命令对象（缺 action）"
+    action = item["action"]
+    if not isinstance(action, str) or not action:
+        received = "空串" if action == "" else json_type_name(action)
+        return f"第 {index} 条的 action 不是非空字符串（收到{received}）"
+    return ""
+
+
+def commands_problem(items: list) -> str:
+    """命令数组里第一处不合格的原因（空串 = 全部合格）。空数组算不算合格由调用方定。"""
+    for index, item in enumerate(items, 1):
+        problem = command_shape_problem(item, index)
+        if problem:
+            return problem
+    return ""
 
 
 # ── 关停时限（服务 / client / cleanup 三处同源，杜绝"魔法余量"各自漂移）──────

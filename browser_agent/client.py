@@ -5,7 +5,7 @@
     from browser_agent.client import BrowserAgentClient
     client = BrowserAgentClient(port=7788, base_url="http://localhost:3000")
     client.ensure_service_running()
-    report = client.run(commands)
+    report = client.run([{"action": "get_title"}])    # 入参直接是命令数组（或单条命令对象）
     client.shutdown()
 
 命令行界面在 cli.py（pip 安装后的 browser-agent-client）；`python -m browser_agent.client`
@@ -17,9 +17,10 @@ import subprocess
 import sys
 import time
 import uuid
-from typing import Optional, Union
+from typing import Any, Optional, Union
 
 from . import SERVICE_NAME as _SERVICE_NAME
+from . import utils
 from .config import ATTACH, MANAGED, resolve_config
 from .utils import SERVICE_EXIT_STUCK_SEC, check_system_resources, use_utf8_stdio
 
@@ -55,6 +56,49 @@ def _log(msg: str) -> None:
 
 def _err(msg: str) -> None:
     print(f"[错误] {msg}", file=sys.stderr, flush=True)
+
+
+class CommandInputError(ValueError):
+    """`run` 的入参不是合法的命令批（类型 / JSON / 命令对象的形状）。消息自包含，可直接
+    展示；在连接或启动服务之前就抛——入参错了不该先拉起一台服务和浏览器。"""
+
+
+# `run` 入参的正确形状：报错时带上它，调用方不必翻文档
+_RUN_INPUT_SHAPE = ('run 的入参是命令数组（[{"action": …}, …]）或单条命令对象（{"action": …}），'
+                    '每条命令都要有非空字符串的 action')
+
+
+def _load_commands(text: str) -> Any:
+    """`run` 的文本入参 → 解析出的 JSON：以 { 或 [ 开头的按内联 JSON，其余按文件路径。
+
+    分两种写法是为了把话说清楚：打错的路径当成 JSON 去解析，报出来是一句
+    「Expecting value: line 1 column 1」，看不出其实是文件不存在。
+    """
+    if not text:
+        raise CommandInputError(f"run 的入参为空。{_RUN_INPUT_SHAPE}")
+    if not text.startswith(("{", "[")) or os.path.isfile(text):
+        if not os.path.isfile(text):
+            raise CommandInputError(f"命令批文件不存在：{text}（也可以直接给命令数组的 JSON）")
+        try:
+            with open(text, "r", encoding="utf-8") as f:
+                return json.load(f)
+        except OSError as e:
+            raise CommandInputError(f"命令批文件读不了：{text}（{e}）") from None
+        except ValueError as e:
+            raise CommandInputError(f"命令批文件不是合法 JSON：{text}（{e}）") from None
+    try:
+        return json.loads(text)
+    except ValueError as e:
+        raise CommandInputError(f"命令批不是合法 JSON（{e}）。{_RUN_INPUT_SHAPE}") from None
+
+
+def _input_error_message(item: Any, problem: str) -> str:
+    """`run` 入参里某一条不合格时的整句原因。最常见的一种多带一句针对性的提示：
+    把 HTTP 请求体的形状照搬过来了（整批命令被包成了一个命令对象）。"""
+    if utils.looks_wrapped(item):
+        return ('run 的入参多包了一层：直接给命令数组（[{"action": …}, …]）或单条命令对象'
+                '（{"action": …}），不要写成 {"commands": […]}')
+    return f"{problem}。{_RUN_INPUT_SHAPE}"
 
 
 def classify(status: Optional[dict]) -> str:
@@ -394,6 +438,10 @@ class BrowserAgentClient:
         """
         发送命令批次，返回富报告。命令路由到 self.session_id 对应的会话。
 
+        :param commands: 命令数组（[{"action": …}, …]）、单条命令对象（{"action": …}），
+                        或存着它的 JSON 文本 / 文件路径。入参就是命令数组本身——不要再
+                        包一层 {"commands": […]}（那是 HTTP 请求体的形状）。形状不对抛
+                        CommandInputError（ValueError），此时既没连接也没启动任何服务。
         :param context: "isolated"（默认，隔离 context）或 "user"（共享 default
                         context；attach 模式=用户真实 profile，登录态免费）。
                         会话已存在时此参数被忽略（沿用建立时的模式）。
@@ -646,20 +694,27 @@ class BrowserAgentClient:
 
     # ── 内部工具 ──────────────────────────────────────────
 
-    def _parse_commands(self, commands) -> list:
-        if isinstance(commands, dict):
-            return [commands]
-        if isinstance(commands, list):
-            return commands
+    def _parse_commands(self, commands: Union[list, dict, str]) -> list:
+        """`run` 的入参 → 命令数组：命令数组、单条命令对象、JSON 文本或文件路径都认。
+
+        形状不对抛 CommandInputError，说清是第几条、应该长什么样。先于一切服务交互
+        调用：入参错了不该先拉起一台服务和浏览器，再由服务端回一句看不懂的 400。
+        """
         if isinstance(commands, str):
-            path = commands.strip()
-            if os.path.isfile(path):
-                with open(path, "r", encoding="utf-8") as f:
-                    data = json.load(f)
-            else:
-                data = json.loads(path)
-            return [data] if isinstance(data, dict) else data
-        raise ValueError(f"无法解析命令类型: {type(commands)}")
+            commands = _load_commands(commands.strip())
+        if isinstance(commands, dict):
+            commands = [commands]
+        if not isinstance(commands, list):
+            raise CommandInputError(
+                f"命令批的顶层必须是 JSON 数组或对象，收到「{utils.json_type_name(commands)}」。"
+                f"{_RUN_INPUT_SHAPE}")
+        if not commands:
+            raise CommandInputError("命令数组为空：run 至少要有一条命令")
+        for index, item in enumerate(commands, 1):
+            problem = utils.command_shape_problem(item, index)
+            if problem:
+                raise CommandInputError(_input_error_message(item, problem))
+        return commands
 
 
 if __name__ == "__main__":

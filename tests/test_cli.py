@@ -255,6 +255,43 @@ def test_run_without_a_batch_is_a_usage_error(monkeypatch, isolated_home, capsys
     assert cli.main(["run"]) == 1 and "用法: browser-agent-client run" in capsys.readouterr().err
 
 
+class _NoRequestsHttp:
+    """入参不对时 HTTP 客户端一次都不该被用到。"""
+
+    def get(self, *args, **kwargs):
+        pytest.fail("入参不对，不该发任何请求")
+
+    def post(self, *args, **kwargs):
+        pytest.fail("入参不对，不该发任何请求")
+
+    def close(self):
+        pass
+
+
+def test_run_with_a_bad_batch_exits_1_with_the_reason_and_no_traceback(
+        monkeypatch, isolated_home, capsys) -> None:
+    """走真实的 client.run：入参不对 → 退出码 1 + 一句原因（stderr），不是一页 traceback；
+    期间不连接、不启动服务（下面的替身碰到就判失败）。以前 `run '{"commands":[…]}'`
+    会先拉起服务和浏览器，再回一句自相矛盾的 400；JSON 写错则是一页 traceback。"""
+    real_cls = cli.BrowserAgentClient
+    made = []
+
+    def _guarded_client(**kwargs):
+        c = real_cls(auto_start=False, **kwargs)
+        c._http.close()
+        monkeypatch.setattr(c, "_http", _NoRequestsHttp())
+        monkeypatch.setattr(c, "ensure_service_running", lambda: pytest.fail("不该走到启动 / 连接服务"))
+        made.append(c)
+        return c
+
+    monkeypatch.setattr(cli, "BrowserAgentClient", _guarded_client)
+    assert cli.main(["run", '{"commands":[{"action":"get_url"}]}', f"--port={TEST_PORT}"]) == 1
+    assert cli.main(["run", "{bad json", f"--port={TEST_PORT}"]) == 1
+    err = capsys.readouterr().err
+    assert "入参多包了一层" in err and "不是合法 JSON" in err and "Traceback" not in err
+    assert made
+
+
 # ── 真实子进程：入口、输出编码、错误原因可见 ──────────────────
 
 _CLI_ENV_EXTRAS = {"PYTHONFAULTHANDLER": "1"}
@@ -425,3 +462,15 @@ def test_find_url_and_check_pass_their_options_through(monkeypatch, isolated_hom
                                 "since": "7d", "sort": "visits"})
     assert cli.main(["check", "perf"]) == 0
     assert client.calls[-1] == ("check", ("perf",), {})
+
+
+@pytest.mark.parametrize("batch, expected", [
+    ("{bad json", "不是合法 JSON"),
+    ("/no/such/batch.json", "命令批文件不存在"),
+])
+def test_real_run_with_unparsable_input_fails_cleanly(tmp_path: Path, batch: str, expected: str) -> None:
+    """真实子进程：run 的入参解析不了 → 退出码 1、原因在输出里、没有 traceback
+    （以前是一页 JSONDecodeError，打错的路径也报成 JSON 语法错）。解析先于一切服务
+    交互，所以这两个入参在任何情况下都不会启动服务。"""
+    code, out = _real_cli(tmp_path / "home", "run", batch, "--headless")
+    assert code == 1 and expected in out and "Traceback" not in out, (code, out)

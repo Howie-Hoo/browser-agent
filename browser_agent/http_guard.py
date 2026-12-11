@@ -24,7 +24,8 @@
    AttributeError 砸穿处理函数变成 500——破坏「业务端点恒返 200」的契约，
    也让调用方拿到一页无意义的 traceback 而不是一句原因。
 5. **字段按路由 schema 校验**（ROUTE_SCHEMAS）：不认识的字段、类型不对、缺
-   必填字段一律 400，并写明是哪个字段、应为哪种类型。入口校验完，处理函数
+   必填字段一律 400，并写明是哪个字段、应为哪种类型；类型对、内容不对的（命令
+   数组里某一条不是命令对象）再说明是第几条、哪里不对。入口校验完，处理函数
    拿到的就是可信形状，不必在每个端点里各写一遍防御。
 
 协议级拒绝不走「恒返 200」业务契约（用 400/403/415），便于运维侧一眼区分
@@ -40,6 +41,7 @@ import aiohttp.web as web
 
 from . import config
 from . import logs
+from . import utils
 from .run_check import CHECK_TYPES
 
 # 回环主机名（Host 头可带 :port；端口写法由客户端决定，不参与判定）
@@ -101,10 +103,16 @@ async def request_guard(request: web.Request, handler):
 
 @dataclass(frozen=True)
 class Field:
-    """请求体字段规格：类型说明（报错时展示）、判定、是否必填。"""
+    """请求体字段规格：类型说明（报错时展示）、判定、是否必填。
+
+    detail 可选：判定不过时把「具体哪里不对」说完整，返回空串则退回通用的
+    「收到「某类型」」——留给「类型对、内容不对」的字段（命令数组里某一条不合格时，
+    只说「收到「数组」」等于什么都没说）。detail 只说位置与形状，不回显请求体内容。
+    """
     typ: str
     check: Callable[[Any], bool]
     required: bool = False
+    detail: Optional[Callable[[Any], str]] = None
 
 
 def Str() -> Field:
@@ -120,12 +128,25 @@ def Enum(*values: str) -> Field:
 
 
 def _is_commands(value: Any) -> bool:
-    return isinstance(value, list) and all(
-        isinstance(c, dict) and isinstance(c.get("action"), str) and c["action"] for c in value)
+    return isinstance(value, list) and not utils.commands_problem(value)
 
 
-def Commands() -> Field:
-    return Field("命令对象数组（每项是带非空字符串 action 的对象）", _is_commands)
+def _commands_detail(value: Any) -> str:
+    """命令数组不合格时的具体原因。不是数组时返回空串：用通用的类型报文就够了。"""
+    if not isinstance(value, list):
+        return ""
+    if not value:
+        return "收到「空数组」——命令批至少要有一条命令"
+    return f"收到「数组」，其中{utils.commands_problem(value)}"
+
+
+def Commands(*, nonempty: bool = False, required: bool = False) -> Field:
+    """命令对象数组（每项是带非空字符串 action 的对象）。nonempty：空批次没有意义（/run）。"""
+    if nonempty:
+        return Field("非空的命令对象数组（每项是带非空字符串 action 的对象）",
+                     lambda v: bool(v) and _is_commands(v), required=required, detail=_commands_detail)
+    return Field("命令对象数组（每项是带非空字符串 action 的对象）", _is_commands,
+                 required=required, detail=_commands_detail)
 
 
 def StrOrStrList() -> Field:
@@ -146,8 +167,7 @@ _INSTANCE = {name: Configured(name) for name in
 
 ROUTE_SCHEMAS: dict = {
     ("POST", "/run"): {
-        "commands": Field("非空的命令对象数组（每项是带非空字符串 action 的对象）",
-                          lambda v: bool(v) and _is_commands(v), required=True),
+        "commands": Commands(nonempty=True, required=True),
         "compact": Bool(), "report": Bool(), **_SESSION,
     },
     ("POST", "/check"): {"type": Enum(*CHECK_TYPES), **_SESSION},
@@ -171,11 +191,12 @@ ROUTE_SCHEMAS: dict = {
 # schema 只管形状——所以 /macro/save、/macro/run、/auth/ensure 的 name / profile
 # 不标 required。
 
-def _json_type(value: Any) -> str:
-    if value is None:
-        return "null"
-    return {dict: "对象", list: "数组", str: "字符串", bool: "布尔值",
-            int: "整数", float: "数字"}.get(type(value), type(value).__name__)
+def _bad_field_message(key: str, field: Field, value: Any) -> str:
+    """字段不合格的报文。带 detail 的字段由它把话说完整；其余只说字段名、应为的
+    类型与实收的类型。两种都不回显请求体内容。"""
+    expected = f"字段 {key} 应为「{field.typ}」"
+    specific = field.detail(value) if field.detail else ""
+    return f"{expected}：{specific}" if specific else f"{expected}，收到「{utils.json_type_name(value)}」"
 
 
 def body_rejection(method: str, path: str, body: Any) -> Optional[Tuple[int, str, str]]:
@@ -183,10 +204,10 @@ def body_rejection(method: str, path: str, body: Any) -> Optional[Tuple[int, str
 
     通用规则：顶层必须是 JSON 对象。登记了 schema 的路由再逐字段校验——
     不认识的字段、类型不对、缺必填字段都拒（拼错的字段名不该被当成没传）。
-    可选字段显式给 null 等同没给。报文只说字段名与类型，不回显请求体内容。
+    可选字段显式给 null 等同没给。报文只说字段名、类型与哪一条不合格，不回显请求体内容。
     """
     if not isinstance(body, dict):
-        return (400, f"请求体必须是 JSON 对象（收到{_json_type(body)}）", "json-not-object")
+        return (400, f"请求体必须是 JSON 对象（收到{utils.json_type_name(body)}）", "json-not-object")
     schema = ROUTE_SCHEMAS.get((method.upper(), path))
     if schema is None:
         return None
@@ -197,7 +218,7 @@ def body_rejection(method: str, path: str, body: Any) -> Optional[Tuple[int, str
         if value is None and not schema[key].required:
             continue
         if not schema[key].check(value):
-            return (400, f"字段 {key} 应为「{schema[key].typ}」，收到「{_json_type(value)}」", "bad-field")
+            return (400, _bad_field_message(key, schema[key], value), "bad-field")
     for key, field in schema.items():
         if field.required and body.get(key) is None:
             return (400, f"缺少必填字段 {key}（应为「{field.typ}」）", "missing-field")
