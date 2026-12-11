@@ -1,0 +1,104 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""假浏览器集成测试台架 — 真实 BrowserProxy + 真实运行态 + 真实执行器跑在假浏览器上。
+
+供 tests/test_lazy_pages.py、test_adopted_tab_lifecycle.py、test_fallback_chain.py、
+test_auth_ensure.py、test_command_lists.py、test_session_storage.py 共享：
+经 HTTP 处理函数驱动真实执行链路，底下是假浏览器（tests/fake_browser.py），
+断言「浏览器里实际多出了几个标签页、开在哪个 context」。
+"""
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import sys
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
+
+from browser_agent import app_state  # noqa: E402  运行态
+from browser_agent import routes  # noqa: E402  HTTP 处理函数
+from browser_agent.proxy import BrowserProxy  # noqa: E402  浏览器操作核心（底下是假栈）
+import fake_browser  # noqa: E402
+from fake_browser import Browser, Context, open_tabs  # noqa: E402
+
+BASE = "http://base.example"
+
+
+class Req:
+    path, method = "/run", "POST"
+
+    def __init__(self, body):
+        self._raw = json.dumps(body).encode("utf-8")
+
+    async def read(self):
+        return self._raw
+
+
+def wired(monkeypatch, mode="managed"):
+    """真实 BrowserProxy（底下是假浏览器）+ 真实运行态；浏览器视为已在运行。"""
+    state = app_state.AppState()
+    proxy = BrowserProxy(base_url=BASE, stealth_enabled=False, mode=mode,
+                         context_resolver=state.session_context,
+                         storage_guard=state.shared_context_refusal)   # 与 ensure_proxy 注入的是同一份
+    proxy._browser = Browser(contexts=[Context("default")])
+    proxy._contexts["default"] = proxy._browser.contexts[0]
+    proxy._shared_default_context = mode == "attach"
+    state.proxy = proxy
+    state.browser_config = {**state.config, "base_url": BASE}
+
+    async def _already_running(launch=None):
+        return False                      # 浏览器在跑：不为这个会话重拉
+
+    monkeypatch.setattr(state, "ensure_proxy", _already_running)
+    monkeypatch.setattr(app_state, "STATE", state)
+    return state, proxy
+
+
+def attached_with_user_tabs(monkeypatch, *urls):
+    state, proxy = wired(monkeypatch, mode="attach")
+    return state, proxy, [proxy._contexts["default"].add_page(url) for url in urls]
+
+
+def post(handler, body: dict) -> dict:
+    return json.loads(asyncio.run(handler(Req(body))).text)
+
+
+def run_batch(commands, sid="s", **extra) -> dict:
+    return post(routes.handle_run, {"commands": commands, "report": False, "session_id": sid, **extra})
+
+
+def actions(report) -> list:
+    return [s["action"] for s in report["steps"]]
+
+
+def tab_urls(proxy) -> list:
+    return [page.url for page in open_tabs(proxy)]
+
+
+def unreachable(monkeypatch, url):
+    """让某个地址打不开（base_url 没起服务的场景）。"""
+    original = fake_browser.Page.goto
+
+    async def goto(self, target, wait_until=None):
+        if target == url:
+            raise RuntimeError(f"net::ERR_CONNECTION_REFUSED at {url}")
+        return await original(self, target, wait_until)
+
+    monkeypatch.setattr(fake_browser.Page, "goto", goto)
+
+
+def blackhole(monkeypatch, url):
+    """让某个地址变成不通的主机：连接既不被拒也不应答（goto 一直挂着）。"""
+    original = fake_browser.Page.goto
+
+    async def goto(self, target, wait_until=None):
+        if target == url:
+            await asyncio.sleep(3600)
+        return await original(self, target, wait_until)
+
+    monkeypatch.setattr(fake_browser.Page, "goto", goto)
+
+
+def run(coro):
+    return asyncio.run(coro)
