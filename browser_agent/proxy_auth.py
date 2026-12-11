@@ -35,6 +35,36 @@ def validate_profile_name(name: str) -> Optional[str]:
     return None
 
 
+def ensure_auth_blocker(name: Optional[str]) -> Optional[dict]:
+    """ensure_auth 开工前的否决，None = 可以做。profile 名不合法、profile 不存在、或
+    profile 没有 auth.check：判不了登录态，就既复用不了、续登之后也落不了盘——命令跑了
+    也只会以 unauthenticated 收场。新登录态在登录后用 save_profile 存，判定规则写进
+    profile 文件的 auth.check。HTTP 的 /auth/ensure 先问它，被否决的请求不登记会话、
+    不开页。"""
+    if not name:
+        return None
+    err = validate_profile_name(name)
+    if err:
+        return {"ok": False, "error": err}
+    data = _read_profile(name)
+    if data is None:
+        if os.path.isfile(profile_path(name)):
+            return {"ok": False, "name": name, "result": "unreadable_profile",
+                    "error": f"profile '{name}' 的文件读不出来（不是合法的 JSON）",
+                    "ai_hint": "修好这个文件或删掉它（GET /auth/profiles 对它报 parse_failed）；"
+                               "只存一份登录态用 save_profile"}
+        return {"ok": False, "name": name, "result": "unknown_profile",
+                "error": f"profile '{name}' 不存在",
+                "ai_hint": "ensure_auth 只复用或续登已有的 profile；新登录态在登录后用 "
+                           "save_profile 存，并把判定规则写进 profile 的 auth.check"}
+    if not (data.get("auth") or {}).get("check"):
+        return {"ok": False, "name": name, "result": "no_auth_check",
+                "error": f"profile '{name}' 没有判定规则（auth.check），判不了登录态",
+                "ai_hint": "把判定规则写进这个 profile 的 auth.check 再用 ensure_auth；"
+                           "只存一份登录态用 save_profile"}
+    return None
+
+
 def profile_path(name: str) -> str:
     """计算 profile 文件绝对路径（纵深防御：safe_join 保证仍在 profiles/ 内）。"""
     err = validate_profile_name(name)
@@ -301,22 +331,24 @@ class BrowserProxyAuth:
         return {"ok": True, "name": name, "authenticated": authed, "method": ctype}
 
     async def ensure_auth(self, name: Optional[str] = None,
-                          login_commands: Optional[list] = None, into: str = "new") -> dict:
+                          login_commands: Optional[list] = None) -> dict:
         """
-        确保处于已登录状态：
-        1. profile 存在且 check_auth 通过 → 直接复用；
+        确保处于已登录状态（name 是已有的 profile 时）：
+        1. check_auth 通过 → 直接复用；
         2. 否则执行 login_commands（复用 _dispatch，所以 navigate/fill_form/detect_captcha
            等任何现有命令都能当登录流程）；
-        3. 再 check；若提供了 name 则 save_profile 落盘新登录态。
+        3. 再 check；通过则 save_profile 落盘。判定与登录命令都在 profile 自己的
+           隔离 context 里的那一页上。
+        name 不给时只执行 login_commands（当前页上）。profile 不存在时什么都不做：
+        没有 profile 就没有 auth.check，判不了登录态——见 ensure_auth_blocker。
         """
+        blocked = ensure_auth_blocker(name)
+        if blocked:
+            return blocked
         if name:
-            err = validate_profile_name(name)
-            if err:
-                return {"ok": False, "error": err}
-            if _read_profile(name) is not None:
-                res = await self.check_auth(name)
-                if res.get("authenticated"):
-                    return {"ok": True, "name": name, "result": "reused", "detail": res}
+            res = await self.check_auth(name)
+            if res.get("authenticated"):
+                return {"ok": True, "name": name, "result": "reused", "detail": res}
 
         if login_commands:
             for cmd in login_commands:

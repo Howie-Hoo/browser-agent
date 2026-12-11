@@ -137,6 +137,9 @@ class BrowserProxy(BrowserProxyAI, BrowserProxyTabs, BrowserProxyAuth,
         # adopt_tab 收养的用户标签页键集合：这些页属于用户，
         # 服务/会话关闭时只取消注册、绝不关闭它们
         self._adopted_tabs: set = set()
+        # 收养页键 → 这一批里在用它的会话（{sid, …}）：收养只管当前这一批，批结束由
+        # 运行态把本会话减掉，没人用了就取消注册（AppState.release_adopted_tabs）
+        self._adopted_users: dict = {}
         # ── 以下运行态全部按标签页键隔离（并发批不串扰）──
         self._downloads = {}
         self._frames: dict = {}                      # tab_key -> 当前 iframe Frame
@@ -493,6 +496,7 @@ class BrowserProxy(BrowserProxyAI, BrowserProxyTabs, BrowserProxyAuth,
                         pass
                 self._pages.clear()
                 self._adopted_tabs.clear()
+                self._adopted_users.clear()
             await self._browser.close()
         if self._playwright:
             await self._playwright.stop()
@@ -918,7 +922,7 @@ class BrowserProxy(BrowserProxyAI, BrowserProxyTabs, BrowserProxyAuth,
             "list_profiles":     lambda: self.list_profiles(),
             "delete_profile":    lambda: self.delete_profile(p["name"]),
             "check_auth":        lambda: self.check_auth(p.get("name")),
-            "ensure_auth":       lambda: self.ensure_auth(p.get("name"), p.get("login_commands"), p.get("into", "new")),
+            "ensure_auth":       lambda: self.ensure_auth(p.get("name"), p.get("login_commands")),
             "assert_text":       lambda: self.assert_text(p["selector"], p["expected"]),
             "assert_url":        lambda: self.assert_url(p["expected"]),
             "assert_visible":    lambda: self.assert_visible(p["selector"]),
@@ -947,7 +951,7 @@ class BrowserProxy(BrowserProxyAI, BrowserProxyTabs, BrowserProxyAuth,
             "hover_submenu":     lambda: self.hover_submenu(p["hover_selector"], p.get("click_selector"), p.get("wait_after_hover", 600)),
             "smart_wait":        lambda: self.smart_wait(p["condition"], p.get("value"), p.get("timeout", 10000)),
             "drag_drop":         lambda: self.drag_drop(p["source_selector"], p.get("target_selector"), p.get("target_x"), p.get("target_y"), p.get("steps", 15)),
-            "clip_screenshot":   lambda: self.clip_screenshot(p["selector"], p.get("path"), p.get("padding", 8)),
+            "clip_screenshot":   lambda: self.clip_screenshot(p["selector"], p.get("path")),
         }
 
         if action not in handlers:

@@ -183,6 +183,7 @@ class BrowserProxyTabs:
         if name not in self._pages:
             return {"ok": False, "error": f"标签页 '{name}' 不存在"}
         self._set_current_tab(name)
+        self._note_tab_user(name)
         # attach 模式不抢用户焦点：只切换本服务的操作目标，不把标签页拉到前台。
         # 例外：adopt_tab 收养的页是用户明确要求操作的——切到它时照常激活
         if not self._shared_default_context or name in self._adopted_tabs:
@@ -196,15 +197,34 @@ class BrowserProxyTabs:
         收养页注销时同步撤销我们装上的端口防护路由，不留残余拦截。"""
         was_adopted = key in self._adopted_tabs
         page = self._pages.pop(key, None)
-        if page is not None and close and not was_adopted:
-            try:
-                await page.close()
-            except Exception:
-                pass
-        if page is not None and was_adopted:
-            await self._unguard_debug_port(page)
-        self._adopted_tabs.discard(key)
-        self._purge_tab_state(key)
+        try:
+            if page is not None and close and not was_adopted:
+                try:
+                    await page.close()
+                except Exception:
+                    pass
+            if page is not None and was_adopted:
+                # 用户的页：撤下端口防护，也撤掉这一批在它上面挂的路由拦截——登记马上要清掉，
+                # 不撤的话拦截就一直留在用户的页上，之后连 clear_routes 都找不到它
+                await self._unguard_debug_port(page)
+                for pattern in self._routes.get(key, []):
+                    try:
+                        await page.unroute(pattern)
+                    except Exception:
+                        pass
+        finally:
+            # 登记的清理不等任何 await 的结果：撤防护 / 拦截途中被取消或卡住，也不能留下
+            # 一截只挂在 _adopted_tabs 里的键——空闲回收只扫 _pages，永远轮不到它
+            self._adopted_tabs.discard(key)
+            self._adopted_users.pop(key, None)
+            self._purge_tab_state(key)
+
+    def _note_tab_user(self, key: str) -> None:
+        """收养页的使用登记：这一批里在用它的是哪个会话。收养与切到收养页时调用；
+        没有批（没有 router）时无从登记，那一页留给空闲回收取消注册。"""
+        sid = self._router_sid()
+        if key in self._adopted_tabs and sid:
+            self._adopted_users.setdefault(key, set()).add(sid)
 
     def _owned_fallback_tab(self, closed_key: str, closed_ctx) -> Optional[str]:
         """关闭页后的回落目标：只在本会话名下（键前缀归属）且非收养的页里选。
@@ -275,7 +295,7 @@ class BrowserProxyTabs:
         标题并发采集，每个页面各限 _TITLE_TIMEOUT_SEC：一个卡住的页只拖慢自己
         （标题记空串），不拖垮整张表。
         """
-        pages = ctx.pages
+        pages = list(ctx.pages)            # 快照：之后要等标题，期间用户可能开关标签页
 
         async def _title(p):
             try:
@@ -284,11 +304,14 @@ class BrowserProxyTabs:
                 return ""
 
         titles = await asyncio.gather(*(_title(p) for p in pages))
-        return [self._tab_entry(ctx, i, title or "") for i, title in enumerate(titles)]
+        title_of = dict(zip(pages, titles))
+        # 等标题的那一会儿用户可能开关了标签页：以此刻的列表为准、按此刻的序号编——
+        # 关掉的不进表，这期间新开的页也列出来（标题来不及采，记空串）。表里的 index
+        # 紧接着交给 adopt_tab(index=…) 指认的就是这一页
+        return [self._tab_entry(p, i, title_of.get(p) or "") for i, p in enumerate(ctx.pages)]
 
-    def _tab_entry(self, ctx, index: int, title: str = "") -> dict:
-        """default context 第 index 个标签页的条目；managed / key 取的是此刻的登记表。"""
-        page = ctx.pages[index]
+    def _tab_entry(self, page, index: int, title: str = "") -> dict:
+        """一个标签页的条目；managed / key 取的是此刻的登记表。"""
         known = {p: k for k, p in self._pages.items()}
         return {"index": index, "page": page, "title": title, "url": page.url,
                 "managed": page in known,       # 是否已在服务注册（自建或已收养）
@@ -315,7 +338,8 @@ class BrowserProxyTabs:
         指认方式给一种：index（list_user_tabs 的序号）、url / title（子串，不分大小写，
         可以同时给）、active（用户此刻正在看的那个）。匹配到多个不猜，把候选列出来
         让调用方指认。收养的页原样使用——服务不会替它导航；activate（缺省 true）把它
-        切到前台；不再有会话用它时只取消注册，绝不关闭该页。
+        切到前台。收养只管它所在的这一批：批结束就取消注册，绝不关闭该页——后面还要
+        用它的批自己再指认一次。
         """
         ctx = self._contexts.get("default")
         if not ctx:
@@ -334,6 +358,7 @@ class BrowserProxyTabs:
         registered = next((k for k, p in self._pages.items() if p is page), None)
         if registered is not None:
             self._set_current_tab(registered)
+            self._note_tab_user(registered)
             await self._bring_to_front(page, activate)
             return {"ok": True, "name": registered, "index": pos, "adopted": False,
                     "note": "该标签页已注册，直接切换"}
@@ -341,6 +366,8 @@ class BrowserProxyTabs:
         if key in self._pages:
             return {"ok": False, "error": f"键 '{key}' 已被占用，换一个 name"}
         self._adopted_tabs.add(key)
+        self._adopted_users[key] = set()
+        self._note_tab_user(key)     # 先登记使用方再 await：登记途中被步骤超时打断，这一页也有人负责放开
         # 收养走统一注册咽喉（活动时间/端口防护与自建页同一套不变式）
         await self._register_existing_page(key, page)
         await self._bring_to_front(page, activate)
@@ -367,7 +394,7 @@ class BrowserProxyTabs:
             if index < 0 or index >= len(ctx.pages):
                 return {"ok": False, "error": f"index 越界（共 {len(ctx.pages)} 个标签页）",
                         "ai_hint": "先执行 list_user_tabs 查看有效 index"}
-            return {"ok": True, "entry": self._tab_entry(ctx, index), "index": index}
+            return {"ok": True, "entry": self._tab_entry(ctx.pages[index], index), "index": index}
         entries = await self._user_tab_entries(ctx)
         if active:
             return await _pick_front_tab(entries)

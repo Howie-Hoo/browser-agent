@@ -57,6 +57,7 @@ class _FakeProxy:
         self._active_tab = "default"
         self._shared_default_context = False
         self._adopted_tabs = set()
+        self._adopted_users = {}       # 收养页键 → 这一批里在用它的会话
         self.stop_result, self.stop_raises = stop_result, stop_raises
         self.closed_with = None   # stop() 被调用时，本进程登记的浏览器树
 

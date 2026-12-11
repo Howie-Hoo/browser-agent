@@ -67,6 +67,10 @@ class SessionPages:
             return sess.active_tab
         return next(iter(self._session_pages(sess.sid)), None)
 
+    def operating_on_adopted_tab(self) -> bool:
+        """本批此刻的操作目标是不是收养的用户标签页。"""
+        return self.proxy is not None and self.proxy._tab() in self.proxy._adopted_tabs
+
     def page_in_default_context(self) -> bool:
         """当前批的操作目标页是否落在共享的 default context 里（收养的用户标签页、
         别的 user 会话的页都在那儿）。"""
@@ -120,25 +124,107 @@ class SessionPages:
         """会话此刻可操作的页键；会话还没有页时在它自己的 context 里开一页。
 
         惰性建页的唯一入口：命令批在第一条用到页面的命令之前调用。刚登记的会话、
-        名下的页都被关了的会话都在这里重新拿到自己那一页（home_tab）。浏览器不在、
-        context 建不出来、建页出错时返回 None（原因落服务日志）。
+        名下的页都被关了的会话都在这里重新拿到自己那一页（home_tab）。回落到名下
+        别的存留页时顺手把本批的路由切过去——否则路由还指着刚被关掉的那个键。
+        浏览器不在、context 建不出来、建页出错时返回 None（原因落服务日志）。
         """
         tab = self.resolve_active_tab(sess)
+        proxy = self.proxy
         if tab is not None:
+            if proxy._tab() != tab:
+                proxy._set_current_tab(tab)
             return tab
+        return await self._open_home_page(sess)
+
+    async def ensure_own_page(self, sess: Session) -> Optional[str]:
+        """会话自己建的一页——不是收养的用户标签页。
+
+        当前操作目标是自建页就原样返回；否则回到这一批入口所在的那一页（还活着、还是
+        自己的），再不行用名下别的自建页，一页都没有才另开一页并切过去。收养的用户
+        标签页原样留着。用于收养没成功之后的降级链：调用方为失败准备的另一条路，不该
+        跑在一个这一批并没有指认到的用户标签页上。
+        """
+        proxy = self.proxy
+        if proxy is None:
+            return None
+        current = proxy._tab()
+        if current is not None and current in proxy._pages and not self._foreign_tab(sess.sid, current):
+            return current                 # 当前操作目标已经是自建页（批里 new_tab 开的也算）：原样返回
+        tab = self._restore_tab(sess, self._batch_entry_tab.get(sess.sid))
+        if tab is not None:
+            if proxy._tab() != tab:
+                proxy._set_current_tab(tab)
+            return tab
+        return await self._open_home_page(sess)
+
+    def _foreign_tab(self, sid: str, key: Optional[str]) -> bool:
+        """这一页是不是「别人的」：收养的用户标签页，或别的会话名下的页。profile 页
+        （profile::名字）按 profile 名跨批复用，不算别人的。"""
+        if not key or self.proxy is None:
+            return False
+        if key in self.proxy._adopted_tabs:
+            return True
+        return key != sid and not key.startswith(f"{sid}::") and not key.startswith("profile::")
+
+    def _restore_tab(self, sess: Session, entry: Optional[str]) -> Optional[str]:
+        """离开别人的页之后该回到哪一页：这一批入口所在的那一页（还活着、还是自己的），
+        其次是会话自己那一页，再次是名下其余的自建页；都没有返回 None（调用方另开）。"""
+        proxy = self.proxy
+        if entry is not None and entry in proxy._pages and not self._foreign_tab(sess.sid, entry):
+            return entry
+        adopted = proxy._adopted_tabs
+        own = self._session_pages(sess.sid)
+        if sess.home_tab in own and sess.home_tab not in adopted:
+            return sess.home_tab
+        return next((k for k in own if k not in adopted), None)
+
+    async def _open_home_page(self, sess: Session) -> Optional[str]:
+        """在会话自己的 context 里开它那一页（home_tab），并切成本批的操作目标。
+        这个键上已经登记着一页时不再开，直接切过去——同一个键再登记会把原来那一页
+        顶出登记表，从此没人关得了它（attach 模式下就留在用户的浏览器里）。"""
         proxy = self.proxy
         if proxy is None or not proxy.is_browser_open():
             return None
+        home = sess.home_tab
         try:
-            ctx = await self.session_context(sess.sid)
-            if ctx is None:
-                return None
-            await proxy._register_page(ctx, sess.home_tab, label=f"session:{sess.sid}")
+            if home not in proxy._pages:
+                ctx = await self.session_context(sess.sid)
+                if ctx is None:
+                    return None
+                await proxy._register_page(ctx, home, label=f"session:{sess.sid}")
         except Exception as e:
             _log(f"会话 {sess.sid} 建页失败: {failure_reason(e)}")
             return None
-        sess.active_tab = sess.home_tab
-        return sess.home_tab
+        proxy._set_current_tab(home)
+        sess.active_tab = home
+        return home
+
+    async def release_adopted_tabs(self, sid: str) -> None:
+        """命令批结束：收养只管这一批——本会话这一批用过的用户标签页不再归它，
+        操作目标挪回这一批入口所在的那一页。
+
+        还有别的会话的批在用的留着；没人用了就取消注册（浏览器里的页原样留着）。
+        不做这一步，同一会话后面的批没有指认也会落在用户的那一页上。adopt_tab 指到
+        一个已在服务注册的页（别的会话的自建页）时同样只管这一批。
+        """
+        proxy = self.proxy
+        if proxy is None:
+            return
+        entry = self._batch_entry_tab.get(sid)      # session_batch 的收尾负责清掉它
+        sess = self.sessions.get(sid)
+        if sess is not None and self._foreign_tab(sid, sess.active_tab):
+            # 先把会话的操作目标挪回自己的一页（同步，不会被打断）：后面取消注册出岔子，
+            # 也不会让下一个批落在别人的页上
+            sess.active_tab = self._restore_tab(sess, entry) or sess.home_tab
+        for key, users in list(proxy._adopted_users.items()):
+            if sid not in users:
+                continue
+            users.discard(sid)
+            if not users:
+                try:
+                    await proxy._unregister_page(key, close=False)
+                except Exception as e:
+                    _log(f"取消注册收养的标签页 {key} 失败（留给空闲回收）: {failure_reason(e)}")
 
     def page_is_blank(self, tab: str) -> bool:
         """这一页是不是服务自己的空白页（该不该先导航到 base_url）。

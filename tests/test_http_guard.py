@@ -115,6 +115,13 @@ def test_every_commands_field_gets_the_same_diagnosis() -> None:
     assert body_rejection("POST", "/macro/save", {"name": "m", "commands": []}) is None
 
 
+def test_auth_ensure_no_longer_accepts_the_into_field() -> None:
+    """`into` 从来不起作用（登录命令固定在 profile 自己的隔离 context 里跑）：收着不用
+    等于让调用方以为生效了。现在按不认识的字段拒，报文列出可用字段。"""
+    _, error, kind = body_rejection("POST", "/auth/ensure", {"profile": "p", "into": "current"})
+    assert kind == "unknown-field" and "into" in error and "login_commands" in error
+
+
 def test_range_and_choice_fields_say_what_is_wrong_too() -> None:
     """/check 的类型、/session/start 的配置项：类型对、取值不对时也要把话说完整——
     「应为「1–10000 的整数」，收到「整数」」和命令数组当年那句一样，等于什么都没说。"""

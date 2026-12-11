@@ -231,22 +231,25 @@ def test_adopt_user_tab_flow(svc, chrome, pages):
 
 def test_adopting_an_existing_tab_opens_nothing_and_navigates_nowhere(svc, chrome, pages):
     """用户已经打开目标页：按地址 / 标题关键词指认后直接在它上面干活——不开新标签页，
-    也不替它导航。同一会话后面的批继续落在这一页上。"""
+    也不替它导航。收养只管这一批：批一结束那一页就与会话脱钩，同一会话下一个批没有
+    再指认时另开自己的一页（不落在用户的那一页上），再指认一次才回到它上面。"""
     second = _open_user_tab(chrome, pages, "adopt-me")
     before = len(_browser_tabs(chrome))
-    r = svc.run([
-        {"action": "adopt_tab", "title": "adopt-me"},
-        {"action": "get_url"},
-        {"action": "get_title"},
-    ], sid="adopt-keyword")
+    commands = [{"action": "adopt_tab", "title": "adopt-me"}, {"action": "get_url"}, {"action": "get_title"}]
+    r = svc.run(commands, sid="adopt-keyword")
     assert r["ok"], [s.get("error") for s in r["steps"] if not s["ok"]]
     assert [s["action"] for s in r["steps"]] == ["adopt_tab", "get_url", "get_title"]   # 没有自动导航
     assert ok_step(r, 1)["url"] == second and ok_step(r, 2)["title"] == "adopt-me"
     assert len(_browser_tabs(chrome)) == before                            # 一个新标签页都没开
-    r2 = svc.run([{"action": "get_url"}], sid="adopt-keyword")          # 下一个批：还在这一页上
-    assert [s["action"] for s in r2["steps"]] == ["get_url"]
-    assert ok_step(r2, 0)["url"] == second
-    assert len(_browser_tabs(chrome)) == before
+
+    r2 = svc.run([{"action": "get_url"}], sid="adopt-keyword")           # 下一个批：没有再指认
+    assert r2["ok"] and _step_by_action(r2, "get_url")["data"]["url"] != second, r2
+    assert len(_browser_tabs(chrome)) == before + 1                       # 会话自己开了一页
+    assert any(t["url"] == second for t in _browser_tabs(chrome))        # 用户的那一页原样留着
+
+    r3 = svc.run(commands, sid="adopt-keyword")                          # 再指认一次：回到它上面，不多开
+    assert r3["ok"] and _step_by_action(r3, "get_url")["data"]["url"] == second
+    assert len(_browser_tabs(chrome)) == before + 1
 
 
 def test_adopt_by_url_and_by_index(svc, chrome, pages):
@@ -422,17 +425,21 @@ def test_cli_attach_success_full_chain(chrome, pages):
         ]), timeout=120)
         assert code == 0 and "执行了 2 步，2 步成功" in out, out
         assert len(_browser_tabs(chrome)) == tabs_before + 2      # 只有第 3b 步用户自己开的那一页
-        # 那个会话的操作目标就是用户这一页：在同一会话里读到的标题是它的
+        # 收养只管那一个批：CLI 的会话已与用户那一页脱钩。在同一会话里不指认读到的不是
+        # 它的标题（另开自己的一页）；批首先再指认一次才落在它上面，不多开标签页
         sid = re.search(r"report_(cli-[0-9a-f]+)_", out).group(1)
         c = httpx.Client(timeout=30, proxy=None)
         try:
-            r = c.post(f"http://127.0.0.1:{CLI_ATTACH_PORT}/run",
-                       json={"commands": [{"action": "get_title"}], "report": False,
-                             "session_id": sid}).json()
+            def post(commands):
+                return c.post(f"http://127.0.0.1:{CLI_ATTACH_PORT}/run",
+                              json={"commands": commands, "report": False, "session_id": sid}).json()
+            r = post([{"action": "get_title"}])
+            assert r["ok"] and r["steps"][-1]["data"]["title"] != "cli-adopt", r
+            r = post([{"action": "adopt_tab", "url": "?title=cli-adopt"}, {"action": "get_title"}])
         finally:
             c.close()
-        assert r["ok"] and r["steps"][0]["data"]["title"] == "cli-adopt", r
-        assert len(_browser_tabs(chrome)) == tabs_before + 2      # 仍然没有多开
+        assert r["ok"] and r["steps"][-1]["data"]["title"] == "cli-adopt", r
+        assert len(_browser_tabs(chrome)) == tabs_before + 3      # 用户自己开的两页 + 会话自己的一页
 
         # 4) shutdown（实例门）→ 退出码 0；Chrome 不受影响
         code, out = _cli(home, "shutdown")

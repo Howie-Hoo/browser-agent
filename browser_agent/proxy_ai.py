@@ -1255,7 +1255,7 @@ class BrowserProxyAI:
                 )
             }
 
-    async def clip_screenshot(self, selector: str, path: str = None, padding: int = 8) -> dict:
+    async def clip_screenshot(self, selector: str, path: str = None) -> dict:
         """
         只截取指定元素区域的截图（非全页），大幅减少 Token 消耗（通常 5~15% 全页大小）。
         适用：只需看某个错误消息框、图表、Modal 的具体内容时。

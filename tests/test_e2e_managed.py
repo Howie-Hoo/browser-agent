@@ -308,6 +308,17 @@ def test_assertions(svc, pages):
 
 # ── 宏 ────────────────────────────────────────────────────
 
+def test_if_error_then_runs_after_a_failed_command(svc, pages):
+    """命令自己报失败（这里是切到不存在的标签页）也走降级链：降级命令全部成功时批 ok。"""
+    r = svc.run([{"action": "switch_tab", "name": "no-such-tab",
+                  "if_error_then": [{"action": "navigate", "url": f"{pages}/second"}]},
+                 {"action": "get_url"}], sid="fallback")
+    assert r["ok"], r
+    assert [s["action"] for s in r["steps"]] == ["switch_tab", "navigate", "get_url"]
+    assert r["steps"][0]["ok"] is False and r["steps"][1]["comment"].startswith("[降级]")
+    assert ok_step(r, 2)["url"].rstrip("/") == f"{pages}/second"
+
+
 def test_macros(svc, pages):
     assert svc.post("/macro/save", {"name": "e2e-macro", "commands": [
         {"action": "navigate", "url": pages},

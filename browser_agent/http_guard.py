@@ -185,8 +185,7 @@ ROUTE_SCHEMAS: dict = {
                         "platform": StrOrStrList(), "patterns": StrOrStrList(),
                         "pitfalls": StrOrStrList()},
     ("POST", "/attach/select"): {"attach_dir": Str(), "cdp_endpoint": Str(), "forget": Bool()},
-    ("POST", "/auth/ensure"): {"profile": Str(), "login_commands": Commands(),
-                               "into": Enum("new", "current"), **_SESSION},
+    ("POST", "/auth/ensure"): {"profile": Str(), "login_commands": Commands(), **_SESSION},
     # instance_id 不设必填：缺省 / 失配由关停实例门自己回 409（那是它的契约）
     ("POST", "/shutdown"): {"instance_id": Str()},
 }

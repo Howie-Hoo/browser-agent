@@ -439,19 +439,111 @@ def test_storage_clearing_is_refused_for_an_isolated_session_on_a_shared_context
 
 
 def test_session_refresh_is_refused_for_an_isolated_session_that_adopted_a_user_tab(monkeypatch):
-    """attach：isolated 会话收养了用户的一个标签页。/session/refresh 的守卫只看会话声明
-    的模式的话，清掉的就是用户整个浏览器的 cookie。"""
+    """attach：isolated 会话此刻在用户的一个标签页上（批进行中）。/session/refresh 的
+    守卫只看会话声明的模式的话，清掉的就是用户整个浏览器的 cookie。"""
+    state, proxy = _attached(monkeypatch)
+    user = proxy._contexts["default"]
+    user.cookies.append({"name": "sid", "value": "the user"})
+    _session_using(state, "iso", url="notifications")
+    out = json.loads(run(routes.handle_session_refresh(_Req({"session_id": "iso"}))).text)
+    assert out["ok"] is False and "用户日常浏览器" in out["error"]
+    assert user.cookies and user.clear_cookies_calls == 0
+
+
+def test_session_refresh_after_the_adoption_batch_clears_nothing_of_the_users(monkeypatch):
+    """收养只管那一批：批一结束会话就不在用户的标签页上了。之后来的 /session/refresh
+    轮不到用户的 cookie（会话自己还没有页，回「无活跃页面」）。"""
     state, proxy = _attached(monkeypatch)
     user = proxy._contexts["default"]
     user.cookies.append({"name": "sid", "value": "the user"})
     run(state.ensure_session("iso"))
     _run([{"action": "adopt_tab", "url": "notifications"}], sid="iso")
     out = json.loads(run(routes.handle_session_refresh(_Req({"session_id": "iso"}))).text)
-    assert out["ok"] is False and "用户日常浏览器" in out["error"]
+    assert out["ok"] is False and "无活跃页面" in out["error"]
     assert user.cookies and user.clear_cookies_calls == 0
+
+
+def test_an_adopted_tab_belongs_only_to_the_batch_that_adopted_it(monkeypatch):
+    """收养只管它所在的这一批：批结束就取消注册（浏览器里的页原样留着）。同一会话
+    下一个批没有再指认时，用的是会话自己开的一页，不落在上一批收养的用户标签页上。"""
+    state, proxy = _attached(monkeypatch)
+    run(state.ensure_session("iso"))
+    report = _run([{"action": "adopt_tab", "url": "notifications"}, {"action": "get_url"}], sid="iso")
+    assert ok(report, "adopt_tab") and report["ok"], report
+    assert report["steps"][1]["data"]["url"] == "https://github.com/notifications"
+    assert proxy._adopted_tabs == set() and proxy._pages == {}   # 批结束：只取消注册，没开过别的页
+
+    report = _run([{"action": "get_url"}], sid="iso")
+    assert proxy._adopted_tabs == set() and list(proxy._pages) == ["iso"]
+    assert state.sessions["iso"].active_tab == "iso"
+    assert report["steps"][-1]["data"]["url"] == state.effective_config()["base_url"]
+    listing = run(proxy.list_user_tabs())["tabs"]
+    assert [t["managed"] for t in listing] == [False, False, False]   # 用户的页只是取消了注册
+
+    report = _run([{"action": "adopt_tab", "url": "notifications"}, {"action": "get_url"}], sid="iso")
+    assert report["ok"] and report["steps"][1]["data"]["url"] == "https://github.com/notifications"
+    assert len(_user_tabs(proxy)) == 3                              # 用户的 context 里只有他自己的三页
+    assert len(proxy._contexts["iso"].pages) == 1                   # 会话自己的一页开在它自己的 context 里
+
+
+def test_an_adopted_tab_stays_registered_while_another_sessions_batch_still_uses_it(monkeypatch):
+    """两个会话的批同时落在用户的同一个标签页上：先结束的那一批只把自己摘掉，页留着
+    给还在用的那个会话；最后一个批结束才取消注册。"""
+    state, proxy = _attached(monkeypatch)
+    notifications = _user_tabs(proxy)[1]
+    run(state.ensure_session("a"))
+    run(state.ensure_session("b"))
+    key_a = _session_using(state, "a", url="notifications")       # a 的批进行中
+    proxy._begin_batch("b", None)
+    out_b = asyncio.run(proxy._dispatch({"action": "adopt_tab", "url": "notifications"}))
+    assert out_b["ok"] and out_b["name"] == key_a
+    assert proxy._adopted_users == {key_a: {"a", "b"}}
+
+    run(state.release_adopted_tabs("a"))
+    assert key_a in proxy._pages and proxy._adopted_users == {key_a: {"b"}}
+    run(state.release_adopted_tabs("b"))
+    assert key_a not in proxy._pages and proxy._adopted_users == {}
+    assert notifications in _user_tabs(proxy) and not notifications.closed
+
+
+def test_a_page_opened_during_the_title_read_is_listed_with_the_next_index(monkeypatch):
+    """等标题的那一会儿用户新开了一页：这一页也列出来（标题来不及采，记空串），序号
+    紧接着交给 adopt_tab(index=…) 指认的就是它。"""
+    state, proxy = _attached(monkeypatch)
+    fresh = Context().add_page("https://new.example/", "New tab")   # 先不放进用户的 context
+    fresh.context = proxy._contexts["default"]
+
+    async def _title_and_open():
+        proxy._contexts["default"].pages.insert(0, fresh)      # 读标题的同时，用户开了一页
+        return "Notifications"
+
+    _user_tabs(proxy)[1].title = _title_and_open
+    out = run(asyncio.wait_for(proxy.list_user_tabs(), 5))
+    assert [t["index"] for t in out["tabs"]] == [0, 1, 2, 3]
+    assert [t["url"] for t in out["tabs"]][0] == "https://new.example/" and out["tabs"][0]["title"] == ""
+    assert _adopt(proxy, index=3)["ok"], fresh                   # 表里的 index 与真实的页对得上
 
 
 def ok(report, action):
     step = next(s for s in report["steps"] if s["action"] == action)
     assert step["ok"], step
     return step
+
+
+def test_a_tab_closed_while_titles_are_being_read_is_left_out(monkeypatch):
+    """标题是对 await 之前的那一批页采的：等标题的时候用户关掉一页，不能因此越界。"""
+    state, proxy = _attached(monkeypatch)
+    closing = _user_tabs(proxy)[1]
+
+    async def _title_then_close():
+        await closing.close()                    # 读到标题的同时，这一页被关掉了
+        return closing.title_text
+
+    closing.title = _title_then_close
+    out = asyncio.run(asyncio.wait_for(proxy.list_user_tabs(), 5))
+    assert out["count"] == 2 and [t["index"] for t in out["tabs"]] == [0, 1]
+    assert [t["url"] for t in out["tabs"]] == [TABS[0][0], TABS[2][0]]   # 按此刻的列表重新编号
+    adopted = _adopt(proxy, index=1)
+    assert adopted["ok"] and proxy._page is _user_tabs(proxy)[1]    # 表里的 index 与真实的页对得上
+    adopted = _adopt(proxy, url="notifications")
+    assert adopted["ok"] is False and "没有地址或标题包含" in adopted["error"]

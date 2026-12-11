@@ -68,6 +68,7 @@ class FakeProxy:
         self.mode = "managed"
         self._shared_default_context = False
         self._adopted_tabs = set()
+        self._adopted_users = {}       # 收养页键 → 这一批里在用它的会话
 
     def _tab(self):
         return self._active_tab

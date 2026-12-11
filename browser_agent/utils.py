@@ -336,13 +336,22 @@ def command_needs_page(cmd: dict) -> bool:
 
     两张名单之外的命令名（拼错的、不认识的）一律算不需要：让分发器去报「未知命令」，
     不为一个不存在的命令开标签页。load_profile 默认建自己的隔离 context，into="current"
-    注入的却是当前页——这种写法需要页面。
+    注入的却是当前页——这种写法需要页面。ensure_auth 带 name 时判定与登录命令都在
+    profile 自己的隔离 context 里（被否决的请求更是什么都不做），只有不带 name 的
+    「在当前页上执行登录命令」需要页面。
     """
     action = cmd.get("action", "")
     if action == "load_profile":
         return cmd.get("into", "new") == "current"
+    if action == "ensure_auth":
+        return not cmd.get("name")
     return action in PAGE_ACTIONS or action in BATCH_MACROS
 
+
+# 服务插入的「空白页先导航到 base_url」最多等多久（毫秒）。它只是给后面的命令垫个底，
+# 不是调用方的命令：base_url 是个不通的主机（连接被丢包而不是被拒）时，不该让每个新
+# 会话都白等一个完整的导航超时
+AUTO_NAV_TIMEOUT_MS = 8000
 
 _NO_PAGE_ERROR = "无可用页面：会话还没有可操作的页面（浏览器未连接、建页失败，或页面已被关闭）"
 _NO_PAGE_HINT = ("页面由命令批在第一条用到它的命令之前自动创建；反复出现时查看 /status 的 "

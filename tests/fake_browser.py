@@ -56,10 +56,20 @@ class Page:
     async def bring_to_front(self):
         self.front += 1
 
+    async def screenshot(self, path=None, **kwargs):
+        data = b"\x89PNG\r\n\x1a\nfake"
+        if path:
+            with open(path, "wb") as f:
+                f.write(data)
+        return data
+
     async def close(self):
         self.closed = True
         if self in self.context.pages:
             self.context.pages.remove(self)
+
+    def is_closed(self):
+        return self.closed
 
     def on(self, event, handler):
         self.handlers[event] = handler
@@ -112,6 +122,9 @@ class Context:
 
     async def add_cookies(self, cookies):
         self.cookies.extend(cookies)
+
+    async def storage_state(self):
+        return {"cookies": list(self.cookies), "origins": []}
 
 
 class Browser:

@@ -511,7 +511,7 @@ class BrowserAgentClient:
         for p in result.get("screenshots", []):
             _log(f"截图: {p}")
         for s in result.get("steps", []):
-            if not s.get("ok"):
+            if not s.get("ok") and not s.get("auto"):     # 服务插入的自动导航不算调用方的失败
                 _err(f"  步骤 {s['step']} [{s['action']}] 失败: {s.get('error','')}")
 
     def check(self, check_type: str = "full") -> dict:

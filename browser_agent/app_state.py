@@ -52,6 +52,9 @@ IDLE_SHUTDOWN_SEC = _env_int("BROWSER_AGENT_IDLE_SHUTDOWN_SEC", 900)
 # 收养页、各会话 active 页、在途批会话名下的页除外——会话整体归
 # /session/stop 与全局空闲回收管）。批完成后事件驱动扫描（节流），心跳兜底。
 TAB_IDLE_SEC = _env_int("BROWSER_AGENT_TAB_IDLE_SEC", 1800)
+# 命令批结束时放开这一批收养的标签页最多花多久：收尾里要向浏览器撤路由，driver 卡住时
+# 不能让会话锁跟着一直不放（超时的登记留给页级空闲回收）
+ADOPTED_RELEASE_TIMEOUT_SEC = 5
 
 
 class BatchPermit:
@@ -85,6 +88,8 @@ class AppState(SessionPages):
         # O2（升级）：命令批按**会话**排队——不同会话的批真并行（contextvar 标签
         # 上下文隔离操作目标页），同一会话内仍串行（页面状态有序变更）
         self._session_locks: dict = {}
+        # 会话 → 它当前这一批入口所在的操作目标（批结束收回养的页时挪回去）
+        self._batch_entry_tab: dict = {}
         self._registry_lock = asyncio.Lock()  # 会话注册的 check-and-create 互斥
         self.inflight = 0                    # 正在执行的命令批数（关停排水用）
         # 浏览器启动中（attach 时≈等待用户在浏览器点「允许」）：/status 可见，
@@ -132,6 +137,7 @@ class AppState(SessionPages):
         """
         timeout = CONTROL_LOCK_TIMEOUT_SEC if control else None
         acquired = await self._acquire_session_lock(sid, timeout_sec=timeout)
+        ran_batch = False
         try:
             if acquired is None:
                 yield BatchPermit(self._batch_refusal(sid, control))
@@ -146,10 +152,23 @@ class AppState(SessionPages):
                     # 会话还没有页也钉上归属：批内随后建的页才知道属于哪个会话
                     tab = self.resolve_active_tab(self.sessions[sid])
                     self.proxy._begin_batch(sid, tab)
+                    ran_batch = not control
+                    if ran_batch:
+                        self._batch_entry_tab[sid] = tab     # 批结束收回养的页时挪回这一页
                 yield BatchPermit()
         finally:
             if acquired is not None:
-                acquired.release()
+                try:
+                    if ran_batch:
+                        # 命令批结束（含中途出错）：这一批收养的用户标签页不再归会话。
+                        # 收尾有时限、出错不外抛——这里被取消或卡住，会话锁也必须照常放开
+                        await asyncio.wait_for(self.release_adopted_tabs(sid),
+                                               timeout=ADOPTED_RELEASE_TIMEOUT_SEC)
+                except Exception as e:
+                    _log(f"命令批结束时放开收养的标签页没做完（登记留给空闲回收）: {failure_reason(e)}")
+                finally:
+                    self._batch_entry_tab.pop(sid, None)   # 收尾被取消到没跑起来，也不留陈旧的入口记录
+                    acquired.release()
 
     @staticmethod
     def _batch_refusal(sid: str, control: bool) -> str:

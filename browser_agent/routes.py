@@ -27,8 +27,10 @@ from . import site_patterns
 from . import user_data
 from .config import ATTACH, ConfigError, resolve_config
 from .http_guard import VALIDATED_BODY
+from .proxy_auth import ensure_auth_blocker
+from .run_check import CHECK_TYPES
 from .logs import service as _log   # 服务日志：stdout + 全生命周期日志文件（单点实现在 logs）
-from .utils import report_dir
+from .utils import AUTO_NAV_TIMEOUT_MS, failure_reason, report_dir
 
 
 async def handle_stream(request: web.Request) -> web.Response:
@@ -230,6 +232,11 @@ async def handle_session_refresh(request: web.Request) -> web.Response:
         async with app_state.STATE.session_batch(sid, control=True) as ok:
             if not ok:
                 return json_response({"ok": False, "error": ok.error})
+            if sid not in app_state.STATE.sessions:
+                # 排在 /session/stop 后面拿到锁：会话已经不在了，它的路由可能还钉在
+                # 用户的一个标签页上——不清任何东西
+                return json_response({"ok": False,
+                                      "error": f"会话 '{sid}' 已关闭：等锁期间被 /session/stop 关掉，没有清除任何东西"})
             # 守卫在锁内做：拿到锁之前，这个会话的操作目标可能已经被它自己的前一批换掉
             # （比如换成了收养的用户标签页）——按换掉之后的页判，才拦得住对用户日常
             # 浏览器上下文的清除
@@ -298,6 +305,9 @@ async def handle_check(request: web.Request) -> web.Response:
     if not body:
         body = {}
     check_type = body.get("type", "full")
+    if check_type not in CHECK_TYPES:       # 先校验：请求被拒不登记会话，更不开页
+        return json_response({"success": False, "ok": False,
+                              "error": f"未知类型: {check_type}，可用: {sorted(CHECK_TYPES)}"})
 
     sid = _sid_from_body(body)
     try:
@@ -315,7 +325,15 @@ async def handle_check(request: web.Request) -> web.Response:
             if tab is None:
                 return json_response({"success": False, "ok": False, "error": f"会话 '{sid}' 无可用页面"})
             if app_state.STATE.page_is_blank(tab):
-                await app_state.STATE.proxy.navigate(app_state.STATE.effective_config()["base_url"])
+                # 空白页先尽量导航到 base_url：打不开就在空白页上检验（与启动导航同一口径，
+                # base_url 没起不该让检验报崩溃）
+                try:
+                    await asyncio.wait_for(
+                        app_state.STATE.proxy.navigate(
+                            app_state.STATE.effective_config()["base_url"], "load"),
+                        timeout=AUTO_NAV_TIMEOUT_MS / 1000)
+                except Exception as e:
+                    _log(f"检验前的 base_url 导航失败，在空白页上检验: {failure_reason(e)}")
             report = await executor.execute_check(check_type, report_dir(), session_id=sid)
             return json_response(report)
         except Exception:
@@ -376,8 +394,14 @@ async def handle_auth_profiles(request: web.Request) -> web.Response:
 
 
 async def handle_auth_ensure(request: web.Request) -> web.Response:
-    """POST /auth/ensure {profile, login_commands, into} — 确保已登录，必要时执行登录命令并落盘。"""
+    """POST /auth/ensure {profile, login_commands} — 确保已登录，失效时执行登录命令并落盘。"""
     body = await read_body(request)
+    profile_name = body.get("profile")
+    # 先校验：请求注定达不到目的（profile 名不合法、profile 不存在）时不登记会话，
+    # 更不开页——开了也只是一张留在用户 default context 里的空白页
+    blocked = ensure_auth_blocker(profile_name)
+    if blocked:
+        return json_response(blocked)
     sid = _sid_from_body(body)
     try:
         await app_state.STATE.ensure_session(sid, str(body.get("owner") or ""),
@@ -387,14 +411,15 @@ async def handle_auth_ensure(request: web.Request) -> web.Response:
     async with app_state.STATE.session_batch(sid) as ok:
         if not ok:
             return json_response({"ok": False, "error": ok.error})
-        # 登录流程在会话自己的页上跑：还没有页就在这里开
-        sess = app_state.STATE.sessions.get(sid)
-        tab = await app_state.STATE.ensure_page(sess) if sess is not None else None
-        if tab is None:
-            return json_response({"ok": False, "error": f"会话 '{sid}' 无可用页面"})
-        res = await app_state.STATE.proxy.ensure_auth(
-            body.get("profile"), body.get("login_commands"), body.get("into", "new")
-        )
+        if not profile_name:
+            # 不带 profile：登录命令在会话自己的页上跑，还没有页就在这里开。带 profile 时
+            # 判定与登录命令都在 profile 自己的隔离 context 里——不为这个请求开页
+            # （attach 的 default 会话里，开了就是留在用户浏览器里的一张空白页）
+            sess = app_state.STATE.sessions.get(sid)
+            tab = await app_state.STATE.ensure_page(sess) if sess is not None else None
+            if tab is None:
+                return json_response({"ok": False, "error": f"会话 '{sid}' 无可用页面"})
+        res = await app_state.STATE.proxy.ensure_auth(profile_name, body.get("login_commands"))
     return json_response(res)
 
 
