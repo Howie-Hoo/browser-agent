@@ -12,16 +12,13 @@ import sys
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
 from browser_agent import proxy_network  # noqa: E402  网络记录所在的模块
+from browser_harness import actions, run_batch, wired  # noqa: E402  台架（与惰性建页的用例共用）
 import fake_browser  # noqa: E402
 from fake_browser import Browser, patch_playwright  # noqa: E402
-from test_lazy_pages import _actions, _run, _wired  # noqa: E402  台架（与惰性建页的用例共用）
-
-BASE = "http://base.example"
-
 
 def _recording(monkeypatch, mode="managed", har="/tmp/net-test.har"):
     """配置了 record_har_path 的一套运行态（路径是假的：这些用例不读它）。"""
-    state, proxy = _wired(monkeypatch, mode=mode)
+    state, proxy = wired(monkeypatch, mode=mode)
     proxy.record_har_path = har
     return state, proxy
 
@@ -38,8 +35,8 @@ def _respond(page, url, **kwargs):
 
 
 def _analyze_step() -> dict:
-    report = _run([{"action": "analyze_network"}])
-    assert _actions(report) == ["analyze_network"]
+    report = run_batch([{"action": "analyze_network"}])
+    assert actions(report) == ["analyze_network"]
     return report["steps"][0]
 
 
@@ -54,8 +51,8 @@ def _analyze() -> dict:
 
 def test_nothing_is_watched_or_recorded_without_the_setting(monkeypatch):
     """没配 record_har_path：不挂监听、不留记录，analyze_network 一句话说明怎么开。"""
-    state, proxy = _wired(monkeypatch)
-    report = _run([{"action": "get_url"}])
+    state, proxy = wired(monkeypatch)
+    report = run_batch([{"action": "get_url"}])
     assert report["ok"] and "response" not in proxy._page.handlers and proxy._network == {}
     step = _analyze_step()
     assert step["ok"] is False and step["error"] == "未配置 record_har_path：不记录网络请求"
@@ -65,7 +62,7 @@ def test_nothing_is_watched_or_recorded_without_the_setting(monkeypatch):
 def test_api_calls_of_the_open_page_are_readable_right_away(monkeypatch):
     """页面开着就能读到：只记地址像 API / JSON、或响应类型是 JSON 的请求；请求体与响应体各截 500 字符。"""
     state, proxy = _recording(monkeypatch)
-    assert _run([{"action": "get_url"}])["ok"]
+    assert run_batch([{"action": "get_url"}])["ok"]
     page = proxy._pages["s"]
     _respond(page, "https://shop.example/api/cart", method="POST", req_body='{"add":1}', res_body='{"count":3}')
     _respond(page, "https://shop.example/data/latest", mime="application/json", res_body='{"v":2}')
@@ -82,7 +79,7 @@ def test_api_calls_of_the_open_page_are_readable_right_away(monkeypatch):
 
 def test_a_page_with_no_calls_yet_says_so(monkeypatch):
     state, proxy = _recording(monkeypatch)
-    assert _run([{"action": "get_url"}])["ok"]
+    assert run_batch([{"action": "get_url"}])["ok"]
     out = _analyze()
     assert out["ok"] and out["total_apis"] == 0 and "还没有记到" in out["ai_hint"]
 
@@ -108,11 +105,11 @@ def test_an_adopted_user_tab_is_recorded_too(monkeypatch):
 
 def test_a_page_takes_its_record_with_it_when_it_closes(monkeypatch):
     state, proxy = _recording(monkeypatch)
-    assert _run([{"action": "new_tab", "name": "work"}])["ok"]
+    assert run_batch([{"action": "new_tab", "name": "work"}])["ok"]
     page = proxy._pages["s::work"]
     _respond(page, "https://x.example/api/one", res_body="{}")
     assert len(proxy._network["s::work"]) == 1
-    assert _run([{"action": "close_tab", "name": "work"}])["ok"]
+    assert run_batch([{"action": "close_tab", "name": "work"}])["ok"]
     assert "s::work" not in proxy._network
     _respond(page, "https://x.example/api/two", res_body="{}")     # 页关掉之后才到的响应
     assert proxy._network == {}
@@ -120,7 +117,7 @@ def test_a_page_takes_its_record_with_it_when_it_closes(monkeypatch):
 
 def test_an_unreadable_body_still_leaves_the_call_on_record(monkeypatch):
     state, proxy = _recording(monkeypatch)
-    assert _run([{"action": "get_url"}])["ok"]
+    assert run_batch([{"action": "get_url"}])["ok"]
     _respond(proxy._pages["s"], "https://x.example/api/gone", res_body="", body_error=RuntimeError("Target closed"))
     out = _analyze()
     assert out["total_apis"] == 1 and out["api_calls"][0]["res_body"] == ""
@@ -129,7 +126,7 @@ def test_an_unreadable_body_still_leaves_the_call_on_record(monkeypatch):
 def test_each_page_keeps_only_the_most_recent_calls(monkeypatch):
     monkeypatch.setattr(proxy_network, "NETWORK_LOG_SIZE", 5)
     state, proxy = _recording(monkeypatch)
-    assert _run([{"action": "get_url"}])["ok"]
+    assert run_batch([{"action": "get_url"}])["ok"]
     for i in range(8):
         _respond(proxy._pages["s"], f"https://x.example/api/{i}", res_body="{}")
     assert [c["url"] for c in _analyze()["api_calls"]] == [f"https://x.example/api/{i}" for i in range(3, 8)]
@@ -139,7 +136,7 @@ def test_each_page_keeps_only_the_most_recent_calls(monkeypatch):
 
 def _launch(monkeypatch, record_har_path, mode="managed", user_contexts=None):
     """走一遍真实的 start()。返回（proxy, 假浏览器）——假浏览器记下了每次 new_context 收到的参数。"""
-    state, proxy = _wired(monkeypatch, mode=mode)
+    state, proxy = wired(monkeypatch, mode=mode)
     proxy.record_har_path = record_har_path
     browser = Browser(contexts=list(user_contexts or []))
     patch_playwright(monkeypatch, launch=browser, connect=browser)
