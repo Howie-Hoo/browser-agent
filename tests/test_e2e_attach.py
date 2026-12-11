@@ -85,8 +85,9 @@ def _open_user_tab(chrome: dict, pages: str, name: str) -> str:
 
 
 def _wait_for_title(s: Service, title: str, timeout: float = 30.0) -> None:
-    """等服务这边读得到这个标题再往下走。按标题指认靠的是服务去读标题（每个页各限 3 秒），
-    机器忙的时候会读成空串——DevTools 那边早有标题了也一样。list_user_tabs 不开页。"""
+    """等服务这边同步到这一页、并且读得到它的标题，再往下走。测试自己开的页在 DevTools
+    那边有标题，不代表服务这边已经读得到——刚开出来就按标题指认，偶发认不到。list_user_tabs
+    只读，不开页。"""
     deadline = time.time() + timeout
     while time.time() < deadline:
         listed = ok_step(s.run([{"action": "list_user_tabs"}], sid="title-probe"), 0)
@@ -250,7 +251,8 @@ def test_adopting_an_existing_tab_opens_nothing_and_navigates_nowhere(svc, chrom
     before = len(_browser_tabs(chrome))
     commands = [{"action": "adopt_tab", "title": "adopt-me"}, {"action": "get_url"}, {"action": "get_title"}]
     r = svc.run(commands, sid="adopt-keyword")
-    assert r["ok"], [s.get("error") for s in r["steps"] if not s["ok"]]
+    # 失败时带上服务当时看到的标签页清单：分得清是「这一页还没进服务的页面列表」还是「进了、标题是空的」
+    assert r["ok"], [s.get("error") for s in r["steps"] if not s["ok"]] + [r["steps"][0].get("data", {}).get("tabs")]
     assert [s["action"] for s in r["steps"]] == ["adopt_tab", "get_url", "get_title"]   # 没有自动导航
     assert ok_step(r, 1)["url"] == second and ok_step(r, 2)["title"] == "adopt-me"
     assert len(_browser_tabs(chrome)) == before                            # 一个新标签页都没开
