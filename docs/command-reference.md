@@ -8,8 +8,8 @@
 
 | 命令 | 参数 | 说明 |
 | --- | --- | --- |
-| `navigate` | `url`, `wait_until` | 导航到 URL，自动附加 page_summary |
-| `reload` | `wait_until` | 刷新页面 |
+| `navigate` | `url?`, `wait_until?=networkidle` | 导航到 URL（不给 `url` 则去 `base_url`；相对路径按 `base_url` 拼接），自动附加 page_summary |
+| `reload` | `wait_until?=networkidle` | 刷新页面 |
 | `go_back` | `wait_until?="load"` | 后退一页；无历史时 `went_back: false` 如实回报（不报错） |
 | `get_title` | — | 页面 title |
 | `get_url` | — | 当前 URL |
@@ -19,31 +19,35 @@
 
 | 命令 | 参数 | 说明 |
 | --- | --- | --- |
-| `click` | `selector`, `button`, `click_count` | CSS 选择器精确点击（底层，永远可用） |
-| `click_xy` | `x`, `y`, `button`, `click_count`, `delay` | 按视口坐标真实鼠标点击（move → down → up）；canvas/地图/视频/滑块等无 selector 目标，坐标取 `get_bounding_box` 中心，命中与否需事后核对 |
+| `click` | `selector`, `button?=left`, `click_count?=1`, `delay?=0`, `position?` | CSS 选择器精确点击（底层，永远可用） |
+| `click_xy` | `x`, `y`, `button?=left`, `click_count?=1`, `delay?=0` | 按视口坐标真实鼠标点击（move → down → up）；canvas/地图/视频/滑块等无 selector 目标，坐标取 `get_bounding_box` 中心，命中与否需事后核对 |
 | `click_text` | `text`, `exact` | 按文字内容点击 |
 | `click_by_id` | `id`(数字) | 按 get_annotated_dom 序号点击 |
-| `find_and_act` | `description`, `act`, `value` | 语义匹配（无需 selector） |
+| `click_nth` | `selector`, `index?=0` | 点击 selector 匹配到的第 index 个元素（从 0 数） |
+| `find_and_act` | `description`, `act?=click`, `value?` | 语义匹配（无需 selector） |
 
 ### 输入与表单
 
 | 命令 | 参数 | 说明 |
 | --- | --- | --- |
 | `fill` | `selector`, `value` | 直接填入（底层） |
-| `type` | `selector`, `text`, `delay` | 逐字输入 |
+| `type` | `selector`, `text`, `delay?=0`, `clear_first?=true` | 逐字输入（`clear_first: false` 时接着已有的内容输入） |
+| `clear` | `selector` | 清空输入框 |
+| `press_key` | `key`, `selector?` | 按键（Playwright 键名，如 `Enter` / `Escape` / `Control+a`）；给 `selector` 时先聚焦该元素再按 |
 | `fill_form` | `fields`({selector: value}) | 批量填表 |
-| `form_analyze` | `form_selector` | 分析表单结构，返回 fill_guide |
+| `form_analyze` | `form_selector?=form` | 分析表单结构，返回 fill_guide |
 | `select` | `selector`, `value/label/index` | 下拉选择 |
-| `check` / `uncheck` | `selector` | 复选框操作 |
+| `check` / `uncheck` | `selector`（`check` 另有 `force?`） | 勾选 / 取消勾选复选框 |
 
 ### 等待
 
 | 命令 | 参数 | 说明 |
 | --- | --- | --- |
-| `wait_for` | `selector`, `state`, `timeout` | 等待元素出现/消失 |
-| `wait_for_stable` | `timeout` | 智能等待（网络静默+DOM稳定） |
-| `smart_wait` | `condition`, `value`, `timeout` | 精细单条件等待 |
-| `watch_for_change` | `conditions`, `timeout` | 多条件监听（消除轮询） |
+| `wait_for` | `selector`, `state?=visible`, `timeout?` | 等待元素出现/消失（`state`: visible / hidden / attached / detached） |
+| `wait_for_text` | `text`, `timeout?` | 等待页面出现该文字 |
+| `wait_for_stable` | `timeout?=10000` | 智能等待（网络静默+DOM稳定） |
+| `smart_wait` | `condition`, `value?`, `timeout?=10000` | 精细单条件等待：`url_is` / `url_contains` / `url_changes` / `text_appears` / `text_disappears` / `selector_visible` / `selector_hidden` / `selector_count_gte`（`value` 写 `"5|.item"`）/ `network_idle` / `dom_stable` |
+| `watch_for_change` | `conditions`, `timeout?=10000`, `poll_interval?=500` | 多条件监听，满足任一即返回（消除轮询）。条件：`text_appears` / `text_disappears`（带 `value`）、`url_contains`（带 `value`）、`url_changes`、`title_changes`、`element_visible` / `element_hidden`（带 `selector`） |
 | `wait_ms` | `ms` | 固定延迟 |
 
 ### DOM 读取
@@ -53,8 +57,10 @@
 | `get_text` / `get_all_text` | `selector` | 获取元素文本 |
 | `get_attr` | `selector`, `attr` | 获取属性值 |
 | `get_count` | `selector` | 元素数量 |
-| `get_html` | `selector`, `outer` | innerHTML/outerHTML |
+| `get_html` | `selector?`, `outer?=false` | 不给 `selector` 是整页的 HTML；给了是该元素的 innerHTML（`outer: true` 为 outerHTML） |
 | `get_value` | `selector` | 输入框当前值 |
+| `get_style` | `selector`, `prop` | 首个匹配元素的计算后 CSS 属性值（如 `color`） |
+| `get_bounding_box` | `selector` | 首个匹配元素的位置与尺寸（视口 CSS 像素：x / y / width / height） |
 | `is_visible` / `is_enabled` / `is_checked` | `selector` | 状态检查 |
 
 ### 高级感知（AI 友好）
@@ -65,14 +71,14 @@
 | `get_interactive_elements` | `limit` | 可交互元素清单 |
 | `get_annotated_dom` | — | 可交互元素标注截图 |
 | `extract` | `schema`, `wait_timeout` | 多框架结构化提取 |
-| `snapshot_dom` / `get_dom_diff` | — | DOM 快照与变化对比 |
+| `snapshot_dom` / `get_dom_diff` | `get_dom_diff` 带 `snapshot` | DOM 快照；`get_dom_diff` 把 `snapshot_dom` 返回的快照与当前 DOM 对比，给出变化 |
 
 ### 截图
 
 | 命令 | 参数 | 说明 |
 | --- | --- | --- |
 | `screenshot` | `path`, `full_page`, `selector`, `clip`, `image_type?="png"`, `quality?=80`, `scale?="css"\|"device"` | 全页/区域/元素截图（传入的相对 `path` 按服务进程 cwd 写入，返回绝对路径）；`image_type: "jpeg"` + `quality` 省 token（内容型页面比 PNG 小 3~5 倍）；`scale: "css"` 高分屏上出图更小 |
-| `clip_screenshot` | `selector`, `path`, `padding` | 元素截图（节省 Token）；`path` 缺省落报告目录（与执行报告同目录，返回绝对路径，认 `BROWSER_AGENT_REPORT_DIR`） |
+| `clip_screenshot` | `selector`, `path?` | 元素截图（节省 Token）；`path` 缺省落报告目录（与执行报告同目录，返回绝对路径，认 `BROWSER_AGENT_REPORT_DIR`） |
 
 ### 多标签页与会话
 
@@ -80,22 +86,45 @@
 页面的命令执行之前，服务才在会话自己的 context 里开一页（isolated 会话 = 它独占的
 context；`user` 会话与 default 会话 = 共享的 default context）。只用得到文件的命令和
 下表里自己建页的命令不开页。刚开出来的是空白页而本批没有 `navigate` 时，服务先导航到
-`base_url`（在报告里记为一步）；批里自带 `navigate`、或用的是收养的页时不导航。
+`base_url`（在报告里记为一步，带 `auto: true`）；批里自带 `navigate`、或用的是收养的页时
+不导航。这一步是服务插的，不是调用方的命令：只等到页面的 load 事件，最多等 8 秒；`base_url`
+打不开时页面停在空白页，步骤带 `auto: true`、记为失败但不计入批的 `errors`（命令行也不把它
+当失败打印）。批里在收养的页上挂的 `mock_route` 拦截随批结束一并撤掉。
 
 | 命令 | 参数 | 说明 |
 | --- | --- | --- |
 | `new_tab` | `name` | 同 context 新标签（共享 cookie）；多会话下名称自动按会话隔离；会话还没有页时落在会话自己的 context |
 | `new_isolated_session` | `name`, `profile?` | 隔离 context（独立 cookie；传 `profile` 同时注入登录态） |
 | `new_shared_session` | `name` | 共享 default context 建会话页（attach 模式=用户真实 profile；关闭只关自建标签页） |
-| `list_user_tabs` | — | 列出 default context 全部标签页（含用户已打开的；attach 模式定位用户 tab）：每项 `index` / `title` / `url` / `managed`（是否已在服务注册）/ `key` |
-| `adopt_tab` | `index?`, `url?`, `title?`, `active?`, `name?`, `activate?=true` | 用用户已打开的标签页——**仅限用户明确要求时**。指认方式给一种：`index`（`list_user_tabs` 的序号）、`url` / `title`（子串，不分大小写，可同时给）、`active: true`（正在看的那个）。匹配到多个时失败并带 `candidates`，没匹配到时带 `tabs`。收养页原样使用（不替它导航）；不再有会话用它时只取消注册，绝不关闭。`activate` 缺省把这一页切到前台——后台标签页的定时器与渲染会被浏览器节流，操作结果不可靠；不想动用户正在看的页时传 `activate: false` |
+| `list_user_tabs` | — | 列出 default context 全部标签页（含用户已打开的；attach 模式定位用户 tab）：每项 `index`（按出表那一刻的列表编号）/ `title` / `url` / `managed`（是否已在服务注册）/ `key` |
+| `adopt_tab` | `index?`, `url?`, `title?`, `active?`, `name?`, `activate?=true` | 用用户已打开的标签页——**仅限用户明确要求时**。指认方式给一种：`index`（`list_user_tabs` 的序号）、`url` / `title`（子串，不分大小写，可同时给）、`active: true`（正在看的那个）。匹配到多个时失败并带 `candidates`，没匹配到时带 `tabs`。收养页原样使用（不替它导航）。**收养只管它所在的这一批**：批结束即取消注册，绝不关闭；后面还要用它的批自己再指认一次。`activate` 缺省把这一页切到前台——后台标签页的定时器与渲染会被浏览器节流，操作结果不可靠；不想动用户正在看的页时传 `activate: false` |
 | `switch_tab` / `close_tab` | `name` | 切换/关闭标签（attach 模式自建页切换不抢焦点；收养页激活、close 仅注销） |
+| `get_session_context` | — | 状态快照：当前页的地址与标题、操作目标 `active_tab`、所在 context 的 cookie 数量、视口与 `base_url`、是否配了代理；另有三项是整个服务的、不分会话：已注册的标签页 `open_tabs`、context 名 `contexts`、待处理的下载 `downloads_pending`（会话还没有页面时地址与标题为空串） |
 
 `adopt_tab` 的 `active: true`：每个浏览器窗口各有一个正在显示的页，其中恰好一个拿到焦点、
-或者只有一个在显示时才算指认成功；其余情况失败并列出候选（`candidates`），换 `index`
-或关键词重新指认。`adopt_tab` 没成功时，同一批里后面用到页面的命令不执行（以
-「无可用页面」失败），也不另开标签页——不会落到别的标签页上；`if_error_then` 的降级
-命令照常执行。
+或者只有一个在显示时才算指认成功；多个窗口各有一个在显示又分不出焦点时失败并带候选
+（`candidates`），一个在显示的都没有时（窗口最小化、页面读不了）带全部标签页
+（`tabs`）——换 `index` 或关键词重新指认。
+
+收养只管它所在的这一批：批一结束，那一页就不再属于会话（只取消注册，浏览器里的页原样
+留着）。每个要用用户已打开标签页的命令批——CLI 的每次 `run`、HTTP 同一会话的每个请求
+——都在批首先 `adopt_tab`；没有指认的批（含 `/check`）用的是会话自己开的一页，不落在
+之前收养的页上。批结束时会话回到这一批开始时所在的那一页。`adopt_tab` 指到一个已在
+服务注册的页（别的会话的自建页）时同样只管这一批。
+
+`adopt_tab` 没成功时，同一批里后面用到页面的命令不执行（以「无可用页面」失败），也不另开
+标签页——不会落到别的标签页上。命令自带的 `if_error_then` 降级命令照常执行，用到页面时
+只用会话自己开的一页；降级链里又有一次成功的 `adopt_tab`，或降级链全部成功并在会话自己
+的一页上跑过用到页面的命令时，后面的命令在那一页上继续。
+
+### 网络拦截与下载
+
+| 命令 | 参数 | 说明 |
+| --- | --- | --- |
+| `mock_route` | `url_pattern`, `response_data?` | 拦截当前页上匹配 `url_pattern`（glob）的请求，直接返回给定的 JSON 响应（`response_data.status` 缺省 200、`response_data.body` 缺省 `{}`） |
+| `clear_routes` | — | 撤销当前页上由 `mock_route` 设的全部拦截 |
+| `analyze_network` | — | 解析 HAR 文件，列出其中的接口调用（地址、方法、状态码、请求体与响应体各截 500 字符）。只有批内 `new_isolated_session`（不带 `profile`）建的 context 才录 HAR（需配置 `record_har_path`），而且 Playwright 在那个 context 关闭时才写文件 |
+| `wait_for_download` | `filename` | 等待页面给出的文件名为 `filename` 的下载完成（最多 30 秒），返回落盘的绝对路径（`~/.browser-agent/downloads/`） |
 
 ### iframe
 
@@ -109,9 +138,9 @@ context；`user` 会话与 default 会话 = 共享的 default context）。只�
 
 | 命令 | 参数 | 说明 |
 | --- | --- | --- |
-| `save_storage` | `path` | 保存完整会话状态（单一 state.json） |
+| `save_storage` | `path?` | 保存当前页所在 context 的完整状态（Playwright storageState）；`path` 缺省是 `~/.browser-agent/state.json` |
 | `clear_storage` | — | 清除当前页所在 context 的 cookie 与页面 localStorage + 磁盘上的 cookies.json / state.json（不影响 profiles/）；会话还没有页时清它名下 context 的 cookie，`scope` 说明清在哪里（`page` / `context` / `none`） |
-| `save_cookies` / `load_cookies` | `path` | Cookie 持久化 |
+| `save_cookies` / `load_cookies` | `path?` | 当前页所在 context 的 Cookie 持久化；`path` 缺省是 `~/.browser-agent/cookies.json` |
 
 ### 认证会话（命名 profile）
 
@@ -120,13 +149,12 @@ profile 机制与项目接入写法见 [`SKILL.md`](../SKILL.md)「认证会话�
 | 命令 | 参数 | 说明 |
 | --- | --- | --- |
 | `save_profile` | `name`, `include_auth?` | 把当前活跃 context 的 storage_state 落盘为命名 profile（保留旧 auth 规则） |
-| `load_profile` | `name`, `into?="new"`, `navigate?=true` | 加载登录态；`into="new"`（推荐，原子注入）建隔离 context，`into="current"` 注入当前页 |
+| `load_profile` | `name`, `into?="new"`, `navigate?=true` | 加载登录态；`into="new"`（推荐，原子注入）建隔离 context 并把操作目标切到它的新页上（`navigate: false` 则停在空白页），`into="current"` 注入当前页。`into="new"` 建的 context 以 profile 名为键（`profile::<名字>`），不随会话关闭；它那一页在没有会话把它当操作目标之后由页级空闲回收关闭 |
 | `has_profile` | `name` | 查询 profile 是否存在 |
 | `list_profiles` | — | 列出所有 profile 元数据（**绝不返回 token 内容**） |
 | `delete_profile` | `name` | 删除 profile |
 | `check_auth` | `name?` | 按 `auth.check` 判定登录态是否有效（不给 name 则查当前活跃 profile） |
-| `ensure_auth` | `name?`, `login_commands?`, `into?` | profile 有效则复用；否则执行 `login_commands`（任意命令序列）→ 再 check → 落盘 |
-| `new_isolated_session` | `name`, `profile?` | 建隔离 context；传 `profile` 则同时注入其登录态 |
+| `ensure_auth` | `name?`, `login_commands?` | `name` 是已有的 profile 时：按它的 `auth.check` 判定，有效就复用并把操作目标切到它的页上；失效就在 profile 自己的隔离 context 里执行 `login_commands`（任意命令序列）→ 再判定 → 通过则落盘。profile 不存在、文件读不出来、或没有 `auth.check` 时直接失败、什么都不执行（判不了登录态）：新登录态在登录后用 `save_profile` 存，判定规则写进 profile 文件的 `auth.check`。不给 `name` 时只在当前页上执行 `login_commands` |
 
 ### 站点经验（site-patterns）
 
@@ -148,7 +176,7 @@ profile 机制与项目接入写法见 [`SKILL.md`](../SKILL.md)「认证会话�
 
 | 命令 | 参数 | 说明 |
 | --- | --- | --- |
-| `search_local` | `keywords`, `only?`, `browser?`, `limit?`, `since?`, `sort?` | 多词 AND 匹配标题+URL；`only=bookmarks\|history`；`browser` 限定浏览器名；`since=1d\|7h\|30m\|YYYY-MM-DD`（仅历史）；`sort=recent\|visits`；`limit` 0=不限。书签无关键词时不检索 |
+| `search_local` | `keywords`（别名 `keyword`）, `only?`, `browser?`, `limit?`, `since?`, `sort?` | 多词 AND 匹配标题+URL；`only=bookmarks\|history`；`browser` 限定浏览器名；`since=1d\|7h\|30m\|YYYY-MM-DD`（仅历史）；`sort=recent\|visits`；`limit` 0=不限。书签无关键词时不检索 |
 
 CLI 等价：`browser-agent-client find-url [关键词…] [--only …] [--browser …] [--limit N] [--since …] [--sort …]`
 
@@ -157,30 +185,42 @@ CLI 等价：`browser-agent-client find-url [关键词…] [--only …] [--brows
 | 命令 | 参数 | 说明 |
 | --- | --- | --- |
 | `eval_js` | `script`, `selector`, `isolated?` | 执行 JS（底层万能工具）；`isolated: true` 在隔离环境执行——页面改写 DOM API（反自动化站点）不影响结果，代价是看不到页面 JS 全局变量、只作用于主文档 |
-| `hover` / `hover_submenu` | `selector` | 鼠标悬停 |
-| `scroll` / `scroll_to_element` / `scroll_until_found` | `scroll` 另有 `direction=top\|bottom` | 滚动操作；direction 直接滚到页面顶/底（scrollHeight，触发懒加载） |
-| `upload_file` | `selector`, `files`（路径或路径数组） | 给 file input 设置本地文件（绕过文件对话框）；多文件上传传数组 |
-| `drag_and_drop` / `drag_drop` | `source`, `target` | 拖拽操作 |
+| `hover` | `selector` | 鼠标悬停 |
+| `hover_submenu` | `hover_selector`, `click_selector?`, `wait_after_hover?=600` | 悬停以触发下拉菜单，再可选点击其中的子菜单项；子菜单项不可见时返回已出现的菜单文本清单 |
+| `scroll` | `selector?`, `x?=0`, `y?=500`, `direction?` | 滚动页面或某个元素；`direction=top\|bottom` 直接滚到页面顶/底（scrollHeight，触发懒加载），与 `selector` / `x` / `y` 互斥 |
+| `scroll_to_element` | `selector` | 把元素滚进视口 |
+| `scroll_until_found` | `selector`, `max_scrolls?=10`, `scroll_step?=800`, `timeout_per_scroll?=1000` | 向下逐屏滚动，直到元素出现 |
+| `upload_file` | `selector`, `files`（路径或路径数组） | 给 file input 设置本地文件（绕过文件对话框）；多文件上传传数组。单个文件也可以用 `file_path` 给 |
+| `drag_and_drop` | `source`, `target` | 把源元素拖到目标元素（两个都是选择器） |
+| `drag_drop` | `source_selector`, `target_selector` 或 `target_x` / `target_y`, `steps?=15` | 模拟人工拖拽（按下 → 分步移动 → 松开），目标可以是元素或坐标；源元素或目标元素不存在 / 不可见时返回错误与 `ai_hint` |
 | `detect_captcha` | — | 探测验证码 |
 | `get_page_health` | — | JS 错误/资源失败/性能指标 |
-| `assert_text` / `assert_url` / `assert_visible` / `assert_value` | — | 断言 |
+| `assert_text` / `assert_value` | `selector`, `expected` | 断言元素文本包含期望值 / 输入框的值等于期望值 |
+| `assert_url` / `assert_visible` | `expected` / `selector` | 断言当前地址包含期望值 / 元素可见 |
 
 ### 宏指令（批级）
 
 | 命令 | 参数 | 说明 |
 | --- | --- | --- |
-| `loop` | `selector`, `commands`, `limit` | 对 selector 匹配的每个元素循环执行命令（支持 `{{index}}`/`{{count}}` 占位） |
-| `multi_page_batch` | `urls`, `schema`, `limit`, `delay_ms` | 跨页批量提取 |
+| `loop` | `selector`, `commands`, `limit?=20`（至多 100） | 对 selector 匹配的每个元素循环执行一组命令；命令里的 `{{index}}`（从 0 数）/ `{{index_1based}}` / `{{count}}` 会换成本次迭代的值，每次迭代的子命令结果在 `data.results` 里 |
+| `multi_page_batch` | `urls`, `schema?`, `limit?=10`, `delay_ms?=800` | 依次导航到一批 URL，给了 `schema` 就每页提取一次；每个 URL 的结果在 `data.results` 里 |
+
+两个宏指令的子命令 / 某个 URL 失败时，这一步算失败（批的 `ok` 为 false，`stop_on_error` 与
+`if_error_then` 照常生效）。`/macro/save` 存的宏只在服务进程的内存里，服务重启即丢。
 
 ### 通用参数（任意命令可附加）
 
 | 参数 | 说明 |
 | --- | --- |
-| `stop_on_error` | 步骤失败时中止后续命令 |
+| `stop_on_error` | 这一步失败时中止后续命令（带 `if_error_then` 且降级命令全部成功时不中止） |
 | `comment` | 步骤备注 |
 | `max_response_chars` | 限制响应大小（防上下文爆炸） |
-| `if_error_then` | 失败时执行的备用命令链 |
-| `timeout` | 命令超时（ms） |
+| `if_error_then` | 步骤失败后执行的备用命令链（命令报失败、步骤超时都算），每个降级命令各限 30 秒；全部成功时原步骤的失败不计入批的 `errors`，批仍可 `ok`；没有全部成功时这一步算失败 |
+| `timeout` | 命令超时（毫秒）；不带 `timeout` 的普通命令限 30 秒（`wait_for` 60 秒，`wait_for` / `smart_wait` / `wait_for_change` / `wait_for_stable` 带 `timeout` 时是其值加 8 秒） |
+
+`stop_on_error`、`if_error_then`、`comment` 对两个批级宏指令同样生效；`timeout` 与
+`max_response_chars` 不作用于宏指令（子命令各限 30 秒）。`if_error_then` 链里的降级命令
+只认 `comment`，各限 30 秒；链里不能放宏指令。
 
 ## HTTP API
 
@@ -205,7 +245,7 @@ browser-agent-client run '[{"action":"get_title"}]' --port=7788       # 命令�
 [{"commands": […]}]`）会直接提示「不要再包一层」。
 
 ```text
-GET  /status          健康检查（含 browser_mode / site_patterns（域名+别名）/
+GET  /status          健康检查（`GET /` 与它相同）；含 browser_mode / site_patterns（域名+别名）/
                       browser_starting / browser_error / sandbox / config_file /
                       log_file / user_data_dir / instance_id / pid / started_at /
                       revision / maintenance / tab_idle_sec）
@@ -214,7 +254,6 @@ POST /session/start   登记会话 / 重新拉起浏览器（context: "isolated"
                       触发的浏览器冷启动，不改服务级配置；浏览器已在运行则不生效、
                       以 ignored + warning 列出没被采用的键）。不开标签页
 POST /session/reset   重置页面：在会话的 context 里新开一页替换当前操作目标
-                      （当前是收养的用户标签页时只取消注册，不动它）
 POST /session/refresh 清除当前会话 cookies + storage（共享用户上下文中拒绝执行；会话还没有
                       页面时没有可清的内容，返回无活跃页面）
 POST /session/stop    关闭单个会话（managed 最后一个会话关闭时关浏览器；attach 只断开连接）
@@ -233,7 +272,8 @@ POST /macro/save      保存宏 {name, commands}
 POST /macro/run       运行宏 {name}
 GET  /macro/list      列出宏
 GET  /auth/profiles   列出所有 profile 元数据（不含 token 内容；纯文件读，不拉浏览器）
-POST /auth/ensure     确保已登录：{profile, login_commands, into} — 失效则执行登录命令并落盘
+POST /auth/ensure     确保已登录：{profile, login_commands} — 有效则复用，失效则执行登录命令并落盘；profile 不存在、文件读不出来或没有判定规则时直接拒
+                      （不登记会话、不开页）
 GET  /stream          SSE 实时推送
 POST /shutdown        维护端点，实例门控：body 须带当前 instance_id（先 GET /status 取得）；
                       不匹配 409 + 回显当前 instance_id；受理即进入 maintenance——排水期间
@@ -245,26 +285,44 @@ POST /shutdown        维护端点，实例门控：body 须带当前 instance_i
                       回收残留后照常退出
 ```
 
-`/status` 的服务实例字段：`instance_id`（进程内 UUID）+ `pid` + `started_at` 用于确认
-连的是同一个实例；`revision` 是核心源码指纹——升级代码后旧服务仍在跑可被识别
-（升级需重启服务生效）；`browser_starting: true` 表示浏览器连接中（attach 时≈等待
-用户在浏览器点「允许」）；`browser_error` 是最近一次浏览器启动失败的原因（`null` =
-没有失败在身）；`sandbox` 是 Chromium 沙箱状态（`on` / `off` / `degraded`，attach
-模式为 `null`）；`log_file` 是全生命周期日志路径（排障先看）。`base_url` / `headless`
-报的是**当前生效**的值：浏览器在跑就是它启动时采用的那一套（请求带入的实例级配置只
-作用于那一次冷启动），否则是服务级配置。`current_url` 是当前页地址：浏览器没连、或
-连着但还没有会话开过页时为 `null`。
+`/status` 的字段：
+
+| 字段 | 含义 |
+| --- | --- |
+| `service` / `version` / `status` | 服务名（`browser_agent`）、版本、`running` |
+| `instance_id` / `pid` / `started_at` | 服务实例身份：进程内 UUID、进程号、启动时间——确认连的是同一个实例（关停要带 `instance_id`） |
+| `revision` | 核心源码指纹：升级代码后旧服务仍在跑可被识别（升级需重启服务生效） |
+| `port` | 这个实例监听的端口 |
+| `maintenance` | 关停维护态：排水期间拒绝变更类请求 |
+| `browser_active` / `browser_starting` / `browser_error` | 浏览器在不在跑；是否正在连接（attach 时≈等待用户在浏览器点「允许」）；最近一次浏览器启动失败的原因（`null` = 没有失败在身） |
+| `browser_mode` / `attach` | `managed` 或 `attach`；attach 连上后 `attach` 给出目标目录 / 端点 / 调试端口 |
+| `base_url` / `headless` / `headless_auto` | **当前生效**的实例级配置：浏览器在跑就是它启动时采用的那一套（请求带入的实例级配置只作用于那一次冷启动），否则是服务级配置；`headless_auto: true` 表示无头是无显示环境自动判定的，不是配置设的 |
+| `session_id` / `sessions` | 当前会话的 id（由 `/session/start`、`/session/refresh` 切换；会话关闭后换成剩下的任一个）；每个会话的 `session_id` / `owner` / `active_tab`（会话还没有页面时是它自己那一页的键）/ `context_mode` / `idle_sec` / `age_sec` |
+| `current_url` | 最近一个带页面的命令批所操作页面的地址；浏览器没连、或还没有任何会话开过页时为 `null` |
+| `active_batches` | 正在执行的命令批数 |
+| `queue_timeout_sec` / `idle_shutdown_sec` / `tab_idle_sec` | 三个运行时阈值的当前取值（秒；见 README 的环境变量表） |
+| `sandbox` | Chromium 沙箱状态：`on` / `off`（带 `reason`）/ `degraded`（带 `reason`），attach 模式为 `null` |
+| `site_patterns` | 已积累的站点经验（域名 + 前 5 个别名） |
+| `config_file` | 生效的配置文件路径（空串 = 全部默认值） |
+| `log_file` | 这个实例的全生命周期日志路径（排障先看） |
+| `user_data_dir` | 用户数据目录 |
 
 命令失败时，步骤记录除 `error` 外还带命令自己给出的细节（`data`：如 `adopt_tab` 的
 候选清单 `candidates` / `tabs`），`hint.suggestion` 用命令自己给的建议（有的话）。
 
-**CLI 退出码**：`0` 成功（浏览器真正可用）；`1` 硬失败（服务起不来——含端口被占 /
-资源预检未通过 / 浏览器启动失败）或命令行用法有误（不认识的参数 / 子命令、整数位不是
-整数，指明是哪一个）；`2` 需要用户动作（attach 等待授权弹窗、目标浏览器未开/未开调试
-开关）或配置有误（配置文件 / 环境变量 / 命令行参数的**取值**有错，指明哪一项）——
-处理完重试即可，agent 脚本可据此分支。服务进程启动即退出时，client 立刻带出退出码与
-服务日志末尾，不空等启动窗口。带 `-h` / `--help` 的命令行不算用法有误——三个入口都
-只打印用法并退出 0，什么都不做。
+**退出码**（agent 脚本可据此分支，不必解析输出文本）：
+
+- `browser-agent-client`：`0` 成功（浏览器真正可用）；`1` 硬失败（服务起不来——含端口
+  被占 / 资源预检未通过 / 浏览器启动失败）或命令行用法有误（不认识的参数 / 子命令、
+  整数位不是整数，指明是哪一个）；`2` 需要用户动作（attach 等待授权弹窗、目标浏览器
+  未开 / 未开调试开关）或配置有误（配置文件 / 环境变量 / 命令行参数的**取值**有错，
+  指明哪一项）——处理完重试即可。服务进程启动即退出时，client 立刻带出退出码与服务
+  日志末尾。
+- `browser-agent-server`：`0` 正常退出；`2` 配置有误、端口被占或不认识的参数（原因打到
+  stderr 与日志文件）；`1` 缺少依赖（aiohttp）。
+- `browser-agent-cleanup`：恒 `0`；只有命令行本身写错才是 `2`，且不执行任何清理。
+
+带 `-h` / `--help` 的命令行不算用法有误——三个入口都只打印用法并退出 0，什么都不做。
 
 CLI 补充：
 
@@ -283,8 +341,11 @@ browser-agent-server [--port 7788] [--url http://…] [--headless] [--slow-mo N]
                        # 裸地址 http://… 等同 --url；--no-storage 不加载登录态、--no-stealth 关 stealth、
                        # --no-sandbox 关 Chromium 沙箱。完整参数与端点清单：browser-agent-server --help
 browser-agent-cleanup [--port 端口] [--orphans-only]
-                       # 目标实例 = --port 指定的那台（没给则是配置端口上的那台，默认 7788）
-                       # 已死实例的残留一律回收；--orphans-only 绝不关停任何活服务
+                       # 不带 --port：看全部实例记录，目标 = 配置端口上的那台（默认 7788）；
+                       #   其余记录里已死实例的残留一并回收，在运行的原样不动
+                       # 带 --port N：只看端口 N 的那一条记录——在运行就关停它，已死就回收它的
+                       #   残留；别的端口的记录（在运行的、已死的）都不碰
+                       # --orphans-only：绝不关停任何在运行的服务，只回收已死实例的残留
                        # 清理结果恒退出 0；只有命令行本身写错才退出 2，且不执行任何清理
 ```
 
@@ -314,7 +375,8 @@ client 只把显式给出的参数下发给服务端；`--headless` 只管无头
 - **登记先过形状校验再采信**：浏览器按 `--user-data-dir=` 的取值整串相等核对，目录必须像
   Playwright 的一次性 profile；driver 按 pid + 启动时间 + 命令行特征核对——被手改的记录、
   被别的进程复用的 pid 都认不出来，也就不会误杀。
-- **清理工具**只认这些记录：在运行的实例只动明确指定的那一台（别的会话可能在用其他
-  端口上的实例），已死实例的残留一律回收；对目标实例做身份三重核对（实例记录 →
+- **清理工具**只认这些记录。不带 `--port`：看全部记录，只关停配置端口上的那台
+  （别的会话可能在用其他端口上的实例，它们原样不动），已死实例的残留一并回收；带
+  `--port N`：只看那一条记录。对要关停的实例做身份三重核对（实例记录 →
   HTTP /status 的 pid 与实例 id → 进程命令行）后再优雅关停 → 进程树终止 → 强杀。
   没有记录就不回收（宁可放过），绝不按进程名全局查杀。

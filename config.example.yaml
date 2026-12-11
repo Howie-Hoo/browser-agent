@@ -42,7 +42,9 @@ browser:
   # 交给一个被攻破的渲染进程——仅在环境确实不支持沙箱时才设 true（以 root 运行时
   # 会自动关闭并在 /status 里如实记录）
   no_sandbox: false
-  # 录制（留空 = 不录制）：视频输出目录 / HAR 文件路径
+  # 录制（留空 = 不录制）：视频输出目录 / HAR 文件路径。
+  # HAR 只在批内 new_isolated_session（不带 profile）建的 context 上录，那个 context 关闭时
+  # 才写文件；启动时的 default context 不录
   record_video_dir: ""
   record_har_path: ""
 

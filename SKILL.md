@@ -84,7 +84,7 @@ GUI 式还是**探测手段**：一次真实交互能观察到站点的实际行
 **eval_js 提取要点**：大量数据用 `JSON.stringify(...)` 包裹后返回字符串（信息密度
 最高、序列化稳定）；DOM 节点不能直接返回，须提取属性；支持 async 表达式。反自动化
 页面改写了 `document.querySelectorAll` 等 DOM API 时，`eval_js` 传 `isolated: true`
-在隔离环境执行（干净 DOM 视图；代价是看不到页面自己的 JS 全局变量，且只作用于
+在隔离环境执行（读到的是未被页面脚本改写的 DOM；代价是看不到页面自己的 JS 全局变量，且只作用于
 主文档——已 switch_frame 进 iframe 时先 `switch_to_main_frame`）。
 
 ## 通道选择：先问要不要开浏览器
@@ -94,7 +94,7 @@ GUI 式还是**探测手段**：一次真实交互能观察到站点的实际行
 | 内容形态 | 通道 |
 |---|---|
 | URL 已知的静态公开内容（文章/文档/PDF） | 直接下载后读取，或转 Markdown 后读 |
-| 正文型页面想要省 token 的摘要 | 文本化代理服务（如 `https://r.jina.ai/<去掉协议的URL>`，20 RPM；第三方服务——**涉密/内网内容禁用**；数据面板/商品页等非正文结构可能提取错区块） |
+| 正文型页面想要省 token 的摘要 | 文本化代理服务（如 `https://r.jina.ai/<去掉协议的URL>`；第三方服务——**涉密/内网内容禁用**；数据面板/商品页等非正文结构可能提取错区块） |
 | 公网搜不到的目标（内部系统/之前看过的页面） | **本地浏览器资源检索**（见下节） |
 | 登录态 / 交互 / 动态渲染 / 反爬平台 | 本服务（浏览器通道） |
 
@@ -212,13 +212,16 @@ browser-agent-client run '[{"action":"adopt_tab","title":"Pull requests"},{"acti
 - 匹配到多个时命令失败，报文带 `candidates`（候选的 index / title / url）；一个都没
   匹配到时带 `tabs`（当前全部标签页）——据它换 `index` 或更具体的关键词重新指认
 - 没指认到时，同一批里后面用到页面的命令不执行（报「无可用页面」），也不另开标签页
-  ——不会落到别的标签页上。先看 `adopt_tab` 那一步的候选清单，重新指认后再发下一批；
-  命令自带的 `if_error_then` 降级命令照常执行
+  ——不会落到别的标签页上。先看 `adopt_tab` 那一步的候选清单，重新指认后再发下一批。
+  命令自带的 `if_error_then` 降级命令照常执行，用到页面时只用会话自己开的一页；降级链里
+  又有成功的 `adopt_tab`、或全部成功并在会话自己的一页上跑过时，后面的命令在那一页上继续
 - 收养缺省把那一页切到前台（`activate: true`）：后台标签页的定时器与渲染会被浏览器
   节流，在它上面操作结果不可靠。不想动用户正在看的页时传 `activate: false`
-- 每个命令批（CLI 的每次 `run`）各属一个会话：用已有标签页的批都要在批首先
-  `adopt_tab`；同一会话内后面的批不用再指认
-- 收养页不再有会话用它时，服务只取消注册（撤下端口防护），**绝不关闭该页**
+- **收养只管它所在的这一批**：批一结束，那一页就不再属于会话（只取消注册，页原样
+  留着）。每个要用用户已打开标签页的命令批——CLI 的每次 `run`、HTTP 同一会话的每个
+  请求——都在批首先 `adopt_tab`；没有指认的批（含 `/check`）用的是会话自己开的一页，
+  不会落在之前收养的页上
+- 服务对收养的页只取消注册（撤下端口防护），**绝不关闭该页**
 
 **连接授权与空闲回收**：Chrome 新式开关（chrome://inspect 勾选）下，**每条新调试连接
 都要用户在浏览器里点一次允许**——因此服务采用长驻单连接：附着时点一次，之后所有操作
@@ -236,7 +239,7 @@ browser-agent-client run '[{"action":"adopt_tab","title":"Pull requests"},{"acti
 浏览器后偏好改成另一台，重连会硬错（先 shutdown 再切），不静默改连。
 
 **清单外浏览器的发现**：`attach --discover` 除列出已知清单内的浏览器外，还会输出
-应用数据根目录的最外层文件夹名；从文件夹名认出候选（如 Dia、BraveSoftware）后用
+应用数据根目录的最外层文件夹名；从文件夹名认出候选后用
 `attach --probe <文件夹>` 受控探测（只在根目录内、以 Local State 为标志、限定深度
 与数量），确认数据目录与远程调试状态后再 attach。
 
@@ -273,12 +276,17 @@ browser-agent-client attach --forget          # 清除记住的选择（下次�
   `user` 会话与 default 会话 = 共享的 default context）。只用得到文件的命令（站点经验、
   本地检索、profile 清单、`list_user_tabs`…）和批里自己建页的命令（`new_tab`、
   `adopt_tab`、`load_profile`…）不开页。刚开出来的是空白页而本批没有 `navigate` 时，
-  服务先导航到 `base_url`（在报告里记为一步）；批里自带 `navigate`、或用的是收养的页时
-  不导航
+  服务先导航到 `base_url`（在报告里记为一步，带 `auto: true`）；批里自带 `navigate`、或
+  用的是收养的页时不导航。这一步只等到页面的 load 事件，最多等 8 秒；`base_url` 打不开时
+  页面停在空白页，这一步记为失败但不计入批的 `errors`——批的 `ok` 只看调用方的命令，
+  命令行也不把它当失败打印
 - **并行模型**：命令批**按会话**加锁——不同会话的批真并行（contextvar 标签上下文
   保证各批路由到各自的页，互不串扰），同一会话内串行保序（页面状态有序变更）；
   同会话排队等待超过 `BROWSER_AGENT_QUEUE_TIMEOUT`（默认 600s，0=不限）返回明确超时。
   会话忙时 stop/reset/refresh 等控制操作 10s 内拿不到锁即拒绝（不被长批卡死）
+- **单次请求的超时**：Python API 与 CLI 每个请求最多等 120 秒（`BrowserAgentClient(timeout=…)`
+  可改）；超过就返回「客户端执行超时 (120s)」。单个命令的长等待（`watch_for_change`
+  之类）要留在 120 秒之内，或者分几次发
 - **会话关闭**：`/session/stop` 只关自己的页面/context；最后一个会话关闭时 managed
   关浏览器、attach 断开连接（用户浏览器保持运行）。多任务场景用它代替 `/shutdown`
 - **空闲回收**：所有会话超过 `BROWSER_AGENT_IDLE_SHUTDOWN_SEC`（默认 900s，0=禁用，
@@ -290,8 +298,9 @@ browser-agent-client attach --forget          # 清除记住的选择（下次�
   管）；收养页在还有会话把它当操作目标时不回收，没有会话再用时到点只取消注册、不关
   页；批完成后事件驱动扫描（节流）+ 心跳兜底
 
-会话自检：`GET /status` 返回 `sessions` 列表（sid/owner/active_tab/context_mode/idle）
-与阈值配置。
+会话自检：`GET /status` 返回 `sessions` 列表（每项 `session_id` / `owner` / `active_tab` /
+`context_mode` / `idle_sec` / `age_sec`）与三个阈值的当前取值；字段全表见
+[`docs/command-reference.md`](docs/command-reference.md)。
 
 ## 启动服务
 
@@ -323,7 +332,7 @@ browser-agent-server --help
 `1` 硬失败（服务起不来 / 端口被占 / 资源预检未通过 / managed 浏览器启动失败）；
 `2` 需要用户动作（attach 等授权弹窗、目标浏览器未开调试开关）或配置有误。原因都
 打在输出里：服务进程启动即退出（端口被占、配置有误）时**立刻**带出退出码与服务日志
-末尾，不空等 30 秒再报一句「启动超时」。
+末尾。
 
 没显式给的参数一律按配置解析（端口、地址、模式都是）：client 只把你**显式给出**的
 参数下发给服务端，其余由服务端用同一套配置规则决定——所以用不着为了「不覆盖配置」
@@ -352,7 +361,7 @@ client 只把显式给出的参数下发给服务端，没给的就按这里解�
 **写错了直接报错**：只认下面这些键，键名与类型严格校验；YAML 语法错、不认识的键、
 类型不对、取值越界，server 与 client 启动即退出码 2 并指出是哪一项，不会悄悄退回
 默认值让你以为生效了。`base_url` 必须是带协议头的完整地址（`localhost:3000` 这种
-漏写协议的会被拒——它不会在启动时报错，只会在之后每次导航时报一个像「网络不通」的错）。
+漏写协议的在启动时就被拒，并指出地址要以什么开头）。
 下面的取值就是代码默认值（与 `config.example.yaml` 一致）：
 
 ```yaml
@@ -385,8 +394,9 @@ storage:
 变，只走环境变量（见 README 的环境变量表）。
 
 **用户数据目录**：profiles / 站点经验 / state.json / downloads 全在
-`~/.browser-agent/`（`BROWSER_AGENT_HOME` 可覆盖），pip 升级重装不丢；旧版落在包目录
-里的数据首次运行自动迁移（只复制不覆盖）。
+`~/.browser-agent/`（`BROWSER_AGENT_HOME` 可覆盖），pip 升级重装不丢；还留在旧位置
+（包目录的 `storage/`）的数据在服务第一次访问数据目录时自动搬过来（只复制、不覆盖）。
+数据位置与手动搬运见 [`docs/data-migration.md`](docs/data-migration.md)。
 
 ---
 
@@ -427,7 +437,7 @@ storage:
 ## 命令与 HTTP API
 
 全部命令表（导航 / 点击 / 输入与表单 / 等待 / DOM 读取 / 高级感知 / 截图 / 多标签页 /
-iframe / 状态持久化 / 认证会话 profile / 站点经验 / 宏指令 / 通用参数）与 HTTP 端点
+网络拦截与下载 / iframe / 状态持久化 / 认证会话 profile / 站点经验 / 宏指令 / 通用参数）与 HTTP 端点
 清单见 [`docs/command-reference.md`](docs/command-reference.md)——查询型参考，按需 Ctrl+F。
 
 **HTTP 调用约束**（本机 API 的来源校验，curl 示例须带 JSON 头）：
@@ -448,7 +458,7 @@ browser-agent-client run '[{"action":"get_title"}]' --port=7788      # 命令行
 - 请求体按端点校验字段：顶层必须是 JSON 对象；不认识的字段、类型不对、缺必填字段
   一律 400，报错里写明是哪个字段、应为哪种类型（可用字段也一并列出）——拼错的字段名
   不会被当成没传。例：`/run` 的 `commands` 必须是非空命令对象数组，每项带字符串
-  `action`（直接发 `[{...}]` 或用已下线的 `steps` 都会被拒）；
+  `action`（顶层直接给数组 `[{...}]`、或用不认识的字段名如 `steps` 都会被拒）；
 - 带浏览器 `Origin` 头的请求一律 403——浏览器页面不是本服务的客户端（防任意网页
   跨站驱动本机服务，attach 模式下那等于交出用户登录态）；
 - `Host` 必须是本机回环主机名（防 DNS rebinding 读走响应）；
@@ -472,11 +482,11 @@ browser-agent-client run '[{"action":"get_title"}]' --port=7788      # 命令行
 | Stealth 防指纹 | 自动注入 playwright-stealth（attach 模式自动禁用） |
 | 调试端口防护 | attach 模式下自建页/收养页（页级）与自建 context（context 级，覆盖弹窗）自动拦截页面脚本对本机 CDP 调试端口的 **http** 探测——常见自动化检测面，反风控；WebSocket 握手不在拦截范围 |
 | HTTP 来源校验 | 绑 127.0.0.1 之外再加三道门：回环 Host 白名单、拒绝一切带 Origin 的请求、带 body 必须 application/json——任意网页无法跨站驱动本机服务（防 CSRF / DNS rebinding），拦截记录进服务日志 |
-| 全生命周期日志 | `~/.browser-agent/logs/server-<端口>.log`（每个实例一份，2MB×7 滚动）：启动/浏览器连接/会话/命令批/空闲回收/关停/来源拦截全链路；`/status` 的 `log_file` 字段带路径；命令批意外崩溃时完整 traceback 以 ERROR 级落在这里 |
+| 全生命周期日志 | `~/.browser-agent/logs/server-<端口>.log`（每个实例一份，2MB×7 滚动）：启动、浏览器连接、会话、命令批、空闲回收、关停、来源拦截都记在这里；`/status` 的 `log_file` 字段带路径；命令批意外崩溃时完整 traceback 以 ERROR 级落在这里 |
 | Chromium 沙箱 | managed 模式默认开启；以 root 运行或配置 `no_sandbox` 时关闭；环境不支持时降级并记入 `/status` 的 `sandbox` |
 | 下载落点安全 | 页面给的文件名不可信：清洗后落在 `~/.browser-agent/downloads/` 内，同名不覆盖（加 `(2)`、`(3)`…），路径不可能越出该目录 |
 | 请求体字段校验 | 入口按端点校验字段（未知字段 / 类型不对 / 缺必填 → 400 并指明字段），坏请求体到不了业务层 |
-| AI 自愈 Selector | 点击 Timeout 时自动尝试文字模糊匹配 |
+| AI 自愈 Selector | 点击 `text=` / `has-text=` 选择器超时时，自动改用其中的文字做模糊匹配重试一次 |
 | 失败诊断截图 | 失败步骤自动附加截图 + possible_cause |
 | navigate 自动摘要 | 导航成功自动附加 page_summary；已积累域名附 site_experience |
 | 强制 200 响应 | 业务端点恒返 200（成败看 ok 字段）；协议级拒绝（请求体 400、来源校验 403/415、关停实例门 409）用真实状态码 |
@@ -506,8 +516,8 @@ browser-agent-client run '[{"action":"get_title"}]' --port=7788      # 命令行
 - **速度**：并行执行，总耗时≈单个子任务时长
 - **上下文保护**：抓取内容不进主 Agent 上下文，主 Agent 只接收摘要
 
-**会话分治**：每个子 Agent 独立 `session_id`（context 隔离 + 会话级并行，多子 Agent
-  的浏览器操作真正同时执行），
+**会话分治**：每个子 Agent 独立 `session_id`（context 隔离 + 会话级并行，不同会话的
+  命令批并发执行），
 任务结束各自 `/session/stop`。需要登录态时（attach 模式）用 `context: "user"` 共享
 用户 profile。
 
@@ -528,9 +538,8 @@ browser-agent-client run '[{"action":"get_title"}]' --port=7788      # 命令行
 
 ## 认证会话管理（多项目接入）
 
-browser_agent 的认证会话层是**通用、零项目知识**的——它只懂「storage_state 快照 +
-登录态判定规则」，不懂 JWT、不懂 localStorage 键名、不懂任何登录端点。接入一个新
-项目只需两步：
+认证会话层不含任何项目知识：它只懂「storage_state 快照 + 登录态判定规则」，JWT、
+localStorage 键名、登录端点都由项目侧写进 profile 文件。接入一个新项目只需两步：
 
 ### 1. 写项目侧适配器，生成 profile 文件
 
@@ -573,9 +582,11 @@ POST /run {"commands":[
 ]}
 ```
 
-或用复合端点 `POST /auth/ensure {profile, login_commands, into}`：profile 仍有效就
-复用，失效就执行 `login_commands`（任意命令序列，如 `navigate` 登录页 → `fill_form`
-→ `click`）重新登录并落盘。profile 相关命令（`save_profile` / `load_profile` /
+或用复合端点 `POST /auth/ensure {profile, login_commands}`：profile 仍有效就
+复用，失效就在它自己的隔离 context 里执行 `login_commands`（任意命令序列，如 `navigate`
+登录页 → `fill_form` → `click`）重新登录并落盘。profile 不存在、文件读不出来、或没有 `auth.check` 时请求直接被拒——
+先登录，再用 `save_profile` 存成 profile（判定规则写进它的 `auth.check`），之后才能复用。
+profile 相关命令（`save_profile` / `load_profile` /
 `check_auth` / `ensure_auth` / `list_profiles` 等）见命令参考。
 
 **登录判断哲学**：核心问题只有一个——**目标内容拿到了吗？** 打开页面先直接尝试获取
@@ -604,9 +615,10 @@ POST /run {"commands":[
 driver → Chromium），跨平台（macOS / Linux / Windows 同一入口）：
 
 ```bash
-browser-agent-cleanup                    # 目标 = 配置端口上的实例（默认 7788）；已死实例的残留一律回收
-browser-agent-cleanup --port 7810        # 目标 = 端口 7810 上的实例
-browser-agent-cleanup --orphans-only     # 兜底模式：绝不关停任何活服务，只回收已死实例的残留
+browser-agent-cleanup                    # 看全部实例记录：目标 = 配置端口上的实例（默认 7788），
+                                         #   其余已死实例的残留一并回收
+browser-agent-cleanup --port 7810        # 只看端口 7810 的那一条记录，别的端口都不碰
+browser-agent-cleanup --orphans-only     # 兜底模式：绝不关停任何在运行的服务，只回收已死实例的残留
 ```
 
 **不带参数的清理不是只读检查**：它会关停配置端口上的那台实例。只想看看 / 回收已死
@@ -620,10 +632,11 @@ browser-agent-cleanup --orphans-only     # 兜底模式：绝不关停任何活�
 user-data-dir）。同机多实例各写各的文件，互不覆盖。清理工具只认这些记录——没有记录
 就不回收（宁可放过）。
 
-**清理范围**：
-- **在运行的实例只动明确指定的那一台**（`--port` 给了就是它，没给就是配置端口）——
-  同机别的会话可能正在用其他端口上的实例，它们原样不动，只会提示 `--port` 怎么写；
-- **已死实例的残留一律回收**（它们确定无人认领），不管是不是清理目标；
+**清理范围**（按实例记录，一次只看记录里有的那些）：
+- **不带 `--port`**：看全部实例记录。目标 = 配置端口上的那台；其余记录里在运行的实例
+  原样不动（同机别的会话可能正在用，只提示 `--port` 怎么写），已死实例的残留一并回收
+- **带 `--port N`**：只看端口 N 的那一条记录——在运行就关停它，已死就回收它的残留；
+  别的端口的记录（在运行的、已死的）都不碰。要清别的端口，再带着那个端口跑一次
 - 对目标实例：身份三重核对（实例记录 → HTTP /status 的 pid 与实例 id → 进程命令行），
   防 PID 复用误杀无辜进程；顺序是优雅关停（带 instance_id 的 /shutdown）→ 等待退出 →
   进程树 SIGTERM → SIGKILL 兜底（Windows 为 `taskkill /T` → `/F`）。

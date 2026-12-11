@@ -14,7 +14,8 @@ Python ≥ 3.10；Windows / macOS / Linux 三平台同一套代码，
 - **配置解析**（唯一入口：默认值、配置文件严格校验、优先级、模式推导、无显示自动
   无头、服务端命令行解析、命令行取值 `flag_value` / `flag_int`、问用法判断 `wants_help`）→
   `browser_agent/config.py`
-- **实例身份**（实例 id / 启动时间 / 核心源码指纹；无项目内依赖，谁都可在最早期取用）→
+- **实例身份**（实例 id / 启动时间 / 核心源码指纹——参与指纹的是全部决定服务运行期
+  行为的模块，清单在 `running_revision`；无项目内依赖，谁都可在最早期取用）→
   `browser_agent/instance.py`
 - **实例记录**（每个端口一份 `~/.browser-agent/run/<端口>.json`：pid / 端口 / 实例 id /
   浏览器树登记；本进程浏览器树的登记 / 接管 / 刷新；旧版单例记录文件退场）→ `browser_agent/records.py`
@@ -35,9 +36,11 @@ Python ≥ 3.10；Windows / macOS / Linux 三平台同一套代码，
     （`AppState` 的 mixin；`app_state.Session` / `app_state.DEFAULT_SESSION` 从这里再导出）
   - HTTP 处理函数与维护态中间件（全部端点；只做「取请求体 → 调用 → 包报文」）→
     `browser_agent/routes.py`
-  - 命令批执行与报告（逐步执行 / 惰性建页闸 `_PageGate` / 批级宏指令 `loop` 与
-    `multi_page_batch` / 失败诊断与自愈 / token 预算 / 报告 / 事件广播 / 崩溃日志
-    `crash_report`）→ `browser_agent/executor.py`
+  - 命令批执行（逐步执行 / 惰性建页闸 `_PageGate` / 批级宏指令 `loop` 与
+    `multi_page_batch` / 失败诊断与自愈 / `if_error_then` 降级链 / token 预算 / 事件广播 /
+    崩溃日志 `crash_report`）→ `browser_agent/executor.py`
+  - 报告落盘（命令批的执行报告与检验报告，Markdown；目录里只留最新的一份定数）→
+    `browser_agent/reports.py`
   - 关停流程（实例门 → 排水 → 收尾 → SIGTERM；`exit_cleanup` 幂等）→ `browser_agent/shutdown.py`
   - 入口校验（来源校验 + 按路由的请求体字段 schema；判定都是纯函数）→ `browser_agent/http_guard.py`
 - 浏览器操作核心（两种模式的 start/stop、命令分发 `_dispatch`、Chromium 沙箱与降级；
@@ -55,7 +58,7 @@ Python ≥ 3.10；Windows / macOS / Linux 三平台同一套代码，
   `browser_agent/browser_attach.py`
 - 全生命周期日志（滚动文件，单写者=服务进程，每个实例一份 `server-<端口>.log`；`service` 一行日志、`tail` 读末尾）→ `browser_agent/logs.py`
 - 用户数据目录（~/.browser-agent/，一次性迁移）→ `browser_agent/user_data.py`
-- 通用底座（系统资源预检：三平台原生取可用内存 / 报告产物目录 `report_dir` /
+- 基础工具（系统资源预检：三平台原生取可用内存 / 报告产物目录 `report_dir` /
   下载文件名清洗 / 路径穿越谓词 / 命令批形状谓词 `command_shape_problem`（client 校验
   `run` 入参与服务端 400 报文共用）/ 哪些命令需要页面 `command_needs_page`
   （`PAGE_ACTIONS` / `PAGELESS_ACTIONS` 两张名单）与「无可用页面」报文 `no_page_result` /
@@ -74,14 +77,14 @@ Python ≥ 3.10；Windows / macOS / Linux 三平台同一套代码，
 
 依赖方向是单向的：`instance` / `session_pages` ← `app_state` ← `executor` ← `routes` ←
 `shutdown` ← `server`；`records` / `proc_tree` / `config` / `http_guard` / `logs` / `utils`
-各自只被下游引用。
+/ `reports` 各自只被下游引用。
 跨模块共用的名字不带下划线（`app_state.STATE`、`executor.execute_commands`、
 `shutdown.exit_cleanup`、`routes.json_response` / `read_body`），下划线留给模块内部。
 
 ## 回归验证
 
 ```bash
-pytest tests/ -q                            # 745 单测（macOS 上 741 通过，4 支 Windows 专属用例跳过）：
+pytest tests/ -q                            # 808 单测（macOS 上 804 通过，4 支 Windows 专属用例跳过）：
                                            #  会话模型/锁语义/dispatch 命名空间/守卫/维护态/页级空闲回收
                                            #  （含在途会话锁守卫/撕裂快照容错/越界 profile 拒绝）/用户数据迁移/
                                            #  惰性建页（启动 / 连接不开页、第一条用到页面的命令才开且只开一页、
@@ -90,6 +93,21 @@ pytest tests/ -q                            # 745 单测（macOS 上 741 通过�
                                            #   收养用户标签页（index / url / title / active 四种指认、多个匹配不猜、
                                            #   入参类型把关、卡住的页不耽误指认、并发收养只登记一次、只取消注册绝不关闭）/
                                            #   等锁期间会话被关的批不执行 / 存储清除的守卫看操作目标所在的 context /
+                                           #   命令报失败也走 if_error_then（降级链失败时 stop_on_error 照常、
+                                           #   收养没成功后的降级链只用会话自己的一页、开不出自建页则不执行、
+                                           #   只用页的链不解除拦阻、被拒的命令不读页）/ 宏指令的子命令失败算失败步骤 /
+                                           #   批里选定的页被关掉后恢复自动导航 / 回落页钉到本批路由 /
+                                           #   采标题期间用户开关页不越界且序号不留空洞 / 被拒的检验与登录请求不开页、
+                                           #   不登记会话 / ensure_auth 对不存在或没有判定规则的 profile 开工前否决 /
+                                           #   服务插入的空白页自动导航失败不计入批（主循环 / 降级链 / /check）/
+                                           #   收养只管这一批（下一个批不落在上一批收养的页上、/check 同理、
+                                           #   两个会话同时在用时留给还在用的那个、批结束回到批入口那一页、
+                                           #   指到别的会话的自建页同样只管一批、收尾被取消或卡住锁照放、
+                                           #   挂在用户页上的拦截随批撤掉、登记途中被打断也有人放开）/
+                                           #   服务插入的自动导航只等 load 事件、降级链里同一个上限、命令行不当失败打印 /
+                                           #   收养没成功后的降级命令留在批里自己选的页上、注销被切断不留半截登记、
+                                           #   带 profile 的 /auth/ensure 不开页 /
+                                           #   /session/refresh 等锁期间会话被关则不清 /
                                            #   需要页面的命令名单对着分发器的命令表核对 / 批级宏指令（模板替换、
                                            #   没有页面时的报文、导航失败计入失败）/
                                            #  站点经验（含自由文本匹配）/本地资源检索/attach 解析+pin+四分类+受控探测/
@@ -105,21 +123,25 @@ pytest tests/ -q                            # 745 单测（macOS 上 741 通过�
                                            #   配置文件按 BOM 判断编码（UTF-8 / UTF-16），解不了码是 ConfigError 而不是 traceback/
                                            #  Chromium 沙箱与降级/代理认证/下载落点安全/
                                            #  项目指令文件（CLAUDE.md 保持为指针 + 硬规则，点名的细节都在本文件里）/
+                                           #  文档与代码不漂移（每条命令都进了命令参考、README 的命令数、相对链接、本文件的用例数、
+                                           #   examples/ 的示例命令批）/
                                            #  实例记录（按端口分文件/归属删除/旧版退场/浏览器树登记）/
                                            #  服务生命周期（拉起失败收尾/关闭/退出收尾/启动预检/前任残留/
                                            #   启动钩子与心跳顺序）/
                                            #  进程树辨认与回收（身份形状校验 / 启动时间 / 纯函数 + 真进程链路）/
                                            #  精确清理决策 / 崩溃日志
-                                           #  （另有 84 个 E2E 用例默认跳过）
+                                           #  （另有 85 个 E2E 用例默认跳过）
 RUN_E2E=1 pytest tests/test_e2e_managed.py -v        # E2E 标的：managed 全命令面 + 并行证明（真并行/同会话保序/跨会话隔离）
                                                    #        + clip_screenshot 缺省落报告目录 + profile 默认加载路径的导航
                                                    #        + 惰性建页（启动不开标签页 / 第一条页面命令只开一页 / new_tab 排头不另开）
+                                                   #        + 命令报失败后的 if_error_then 降级链
 RUN_E2E=1 pytest tests/test_e2e_absorbed.py -v       # E2E：click_xy 真命中/scroll 方向/实例身份/maintenance 排水/页级回收
 RUN_E2E=1 pytest tests/test_e2e_attach.py -v         # E2E：attach 真机（CDP 附着 + 守卫 + 断开不杀浏览器 + 错误路径四分类 +
-                                                   #        CLI attach 成功全链路 + 挂死端点连接超时 + 连接不开标签页 +
-                                                   #        按关键词 / 序号 / active 收养已打开的页、多个匹配不猜且不另开页）
+                                                   #        CLI attach 成功路径 + 挂死端点连接超时 + 连接不开标签页 +
+                                                   #        按关键词 / 序号 / active 收养已打开的页、多个匹配不猜且不另开页、
+                                                   #        收养只管这一批——下一个批不指认就另开自己的一页）
 RUN_E2E=1 pytest tests/test_e2e_absorbed_attach.py -v  # E2E：调试端口防护真拦截 + 运行中 pin 拒切 + probe 真机
-RUN_E2E=1 pytest tests/test_e2e_lifecycle.py -v      # E2E 生命周期闭环：CLI 全链路（启动 + 关停日志链 + /status 字段）/
+RUN_E2E=1 pytest tests/test_e2e_lifecycle.py -v      # E2E 生命周期：CLI 从启动到关停（启动 + 关停日志链 + /status 字段）/
                                                    #   配置里的地址与端口经 client 启动生效、显式参数优先/
                                                    #   attach 就绪与退出码 2/精确清理真机（优雅 + 挂死强杀 +
                                                    #   冻结 driver 后硬杀 → 按登记回收）/driver 挂死时 /shutdown 不断链/
@@ -150,20 +172,28 @@ macOS runner 偶发容量不足：作业以 `cancelled` 结束并注明 `not acq
 要求时做，并且用临时的 `BROWSER_AGENT_HOME` 加测试端口**：`attach` 会把附着偏好写进
 HOME，并对该端口上的服务先关停、再以 attach 模式重启——对着真实的 HOME 与 7788 做，
 等于替用户改了配置、重启了他在用的服务。隔离之后，落到真实的日常浏览器上的只有授权
-弹框和服务自建的标签页：
+弹框、服务自建的标签页，以及按清单收养的用户标签页（只取消注册，不关闭）：
 
 - **新式授权链路**（chrome://inspect 开关，弹框只能人点）：`browser-agent-client
   attach <日常浏览器目录> --port=18870` → 浏览器弹授权框 → 点「允许」→ CLI 退出码 0 +
   “浏览器已附着 ✓”；**不点** → 触发连接的请求返回或超时后（约 5s）出现授权提示，
   窗口 `BROWSER_AGENT_ATTACH_READY_SEC`（默认 20s）超时 → 退出码 2 且服务
-  存活（`browser_active: false`）；重跑 attach → 再弹框 → 点允许 → 0。全程只操作
-  自建标签页。连接不在浏览器里开任何标签页：`/status` 的 `browser_active` 为 true 时
+  存活（`browser_active: false`）；重跑 attach → 再弹框 → 点允许 → 0。连接这一步不碰
+  用户的任何标签页，也不开标签页：`/status` 的 `browser_active` 为 true 时
   `current_url` 仍是 null，`list_user_tabs` 里只有用户自己的页；之后第一条用到页面的
   命令（不带 `navigate` 的 `get_title` 之类）才开一页并导航到 `base_url`（注意传
   `--url` 或知悉此行为）。
 - **授权点得慢**：CLI 在 20s 窗口放弃后（退出码 2），服务端仍会等到连接超时
   （`BROWSER_AGENT_CONNECT_TIMEOUT_MS`，默认 120s）——这段时间里点「允许」，连接
   自动完成（`/status` 的 `browser_active` 变为 true，不需要新请求），随后的命令照常执行。
+- **收养正在看的标签页**（`adopt_tab` 的 `active: true`）：无头浏览器里每个页都算在
+  前台，多窗口下靠焦点的区分只能人工验证。开两个浏览器窗口、各留一个页，把其中一个
+  窗口置前后执行下面这条：应回那个窗口里正在显示的页的地址，浏览器里没有多出标签页；
+  两个窗口都没有焦点时报「不猜是哪一个」并列出候选。
+
+  ```bash
+  browser-agent-client run '[{"action":"adopt_tab","active":true},{"action":"get_url"}]' --port=18870
+  ```
 - **用完即关**：attach 成功（退出 0）与等授权超时（退出 2，服务存活）两种结局都会把
   服务留在那个测试端口上——在同一个临时 HOME 下 `browser-agent-client shutdown
   --port=18870`。端口别用 18899：那是单测真实子进程的固定端口，上面留着一台服务会让
@@ -196,6 +226,10 @@ Chrome 实例（`--remote-debugging-port=0` 自管端口），不碰用户日常
   pytest 进程的 `BROWSER_AGENT_HOME`（没设就是用户的真实目录）。
 - E2E 起的服务一律显式清理；用例中途失败留下的监听要按实例身份（临时 HOME + 测试
   端口段）优雅关掉，不按名查杀。
+- **测试产物不落仓库**：E2E 起的服务进程与 CLI 子进程都带 `BROWSER_AGENT_REPORT_DIR`
+  （指向用例的临时 HOME，见 `e2e_helpers.Service` / `run_cli`）；单测里会写报告的入口
+  （`/check`）把 `routes.report_dir` 打桩到 `tmp_path`。不设的话，执行报告与截图会攒在
+  仓库的 `temp/` 里。
 - **手工探针 / 临时验证脚本与用例同一纪律**：pytest 之外起的服务同样要隔离——临时
   `BROWSER_AGENT_HOME` + 显式的非默认端口 + **无头** + 用完即关。会自动拉起服务的子命令
   （`start` / `run` / `check` …）同样要带 `--headless`：漏了它，自动拉起的服务会在桌面
@@ -228,8 +262,8 @@ scripts/release.sh          # 预检 → 版本一致性 → 单测 → tag → 
   默认值与规则，优先级为显式给出 > 环境变量 > 配置文件 > 已保存的 attach 偏好 >
   默认值。默认值不得在别处再抄一份（`AppState.config` 取自 `Config().as_dict()`）。
   配置文件只认嵌套格式，键与类型严格校验——写错了启动即报错并指出哪一项，
-  不许静默退回默认值；`base_url` 必须是带协议头的完整地址（漏写协议不会在启动时
-  报错，只会在之后每次导航时报一个像「网络不通」的错）。`config.example.yaml` 里不许
+  不许静默退回默认值；`base_url` 必须是带协议头的完整地址——启动时就校验并指出要以
+  什么开头。`config.example.yaml` 里不许
   有代码不读的键，取值必须等于代码默认值，`Config` 里不许有哪个来源都设不到的字段
   （三条守卫测试）。运行时旋钮只走环境变量。命令行取值只有一份实现
   （`config.flag_value` / `flag_int`）：`--flag=值` 与 `--flag 值` 都认，`--url --headless`
@@ -280,7 +314,7 @@ scripts/release.sh          # 预检 → 版本一致性 → 单测 → tag → 
   子命令与参数——守卫测试对着路由表 / 参数表核对，加路由或参数不更新说明会直接红。
 - **实例级配置只作用于它触发的那一次冷启动**：`/session/start` 请求体里的
   `INSTANCE_KEYS` 交给 `ensure_proxy(launch)`，只影响这次拉起的浏览器，不写服务级
-  配置（`AppState.config` 启动后不再变）；当前浏览器实际采用的记在
+  配置（`AppState.config` 启动后保持不变）；当前浏览器实际采用的记在
   `AppState.browser_config`，`effective_config()` 是「现在生效的是哪一套」的唯一口径
   （`/status`、自动导航、`ignored` 判定都走它）。浏览器已在运行时请求带的值不生效，
   响应以 `ignored` + `warning` 如实说明；值与运行中的浏览器本来就一致就不算被忽略。
@@ -301,21 +335,51 @@ scripts/release.sh          # 预检 → 版本一致性 → 单测 → tag → 
   name 是 profile 名**不在**其中）；按页隔离的运行态（frames/routes/健康缓冲/元素
   缓存/active profile）必须以 `_tab()` 为键存取。新增共享可变状态时先问：它按页隔离了吗？
 - **会话登记不建页**：`BrowserProxy.start()`、`AppState.initial_launch`、`ensure_session`
-  都不开标签页（连接 / 启动不在用户的浏览器里留下空白页）。开页只有两条路：
+  都不开标签页（连接 / 启动不在用户的浏览器里留下空白页）。服务自动开页只有两条路
+  （批里的 `new_tab` / `new_isolated_session` / `load_profile` 这类命令是自己建页）：
   `SessionPages.ensure_page`——命令批经 `executor._PageGate` 在本批第一条用到页面的命令
-  之前调用，`/check` 与 `/auth/ensure` 也调它；`/session/reset` 自己建替换页。
+  之前调用，`/check` 与 `/auth/ensure` 也调它（这两个入口先校验请求再开页：请求被拒
+  不多开一页）；`/session/reset` 自己建替换页。回落到名下别的存留页时要把本批的路由
+  切过去。
   - 哪条命令需要页面只有一份判定 `utils.command_needs_page`：分发器认识的每个命令都在
     `PAGE_ACTIONS` / `PAGELESS_ACTIONS` 两张名单之一（守卫测试对着分发器的命令表核对，
     新增命令不归类会直接红）；`load_profile` 的 `into="current"` 与两个批级宏指令也算。
-    名单之外的名字（拼错的命令）不开页，由 `BrowserProxy._dispatch` 报「未知命令」
+    名单之外的名字（拼错的命令）不开页，由 `BrowserProxy._dispatch` 报「未知命令」；
+    `ensure_auth` 带 `name` 时不需要页面（判定与登录命令都在 profile 自己的隔离
+    context 里，被否决的请求什么都不做）
   - 需要页面而没有页面时一律回「无可用页面」（`utils.no_page_result`），不许对着 None
     取属性。分发器的兜底盖不到两个宏指令（它们绕过分发器直接读 `proxy._page`），
     宏指令自己判
-  - 空白页的自动导航（到 `base_url`，记为一步）只在会话自己那一页刚开出来、本批没有
-    `navigate`、且本批里还没有命令自己选定操作目标（`new_tab` / `adopt_tab` /
-    `load_profile` / `switch_tab`…）时做；收养的页原样使用
+  - 空白页的自动导航（到 `base_url`，记为一步，步骤带 `auto: true`）只在会话自己那一页
+    刚开出来、本批没有 `navigate`、且当前操作目标不是本批里某条命令自己选定的页
+    （`new_tab` / `adopt_tab` / `load_profile` / `check_auth` / `switch_tab`…；选完又被
+    关掉就不算）时做；收养的页原样使用。这一步是服务插的，不是调用方的命令：只等到
+    页面的 load 事件（不等 networkidle——持续轮询的页面永远等不到），最多等
+    `utils.AUTO_NAV_TIMEOUT_MS`（8 秒——base_url 是个不通的主机时，不让每个新会话白等一个
+    完整的导航超时；降级链里的同一步同一个上限），打不开 `base_url` 时页面停在空白页，
+    步骤带 `auto: true`、照记失败但不计入批的 `errors`，命令行也不把它当失败打印
+    （`/check` 前的同一次导航同理，打不开就在空白页上检验）
+  - **收养只管它所在的这一批**：命令批结束（含中途出错，`session_batch` 的收尾）由
+    `SessionPages.release_adopted_tabs` 把本会话这一批用过的收养页取消注册（别的会话的批
+    还在用的留着；浏览器里的页原样不动，挂在它上面的 `mock_route` 拦截一并撤掉），会话的
+    操作目标挪回这一批入口所在的那一页（`_batch_entry_tab`；还活着且还是自己的才回去，
+    其次是名下自建页）。不做这一步，同一会话后面的批没有指认也会落在用户的那一页上。
+    `switch_tab` 切到收养页同样算用；`adopt_tab` 指到别的会话的自建页（已在服务注册）
+    同样只管这一批（`_foreign_tab`：收养页与别的会话名下的页都算别人的，`profile::` 页不算）。
+    收尾有三条硬要求：先同步挪回会话的操作目标再做任何 await；有时限
+    （`ADOPTED_RELEASE_TIMEOUT_SEC`）；出错不外抛——`finally` 里被取消或卡住，会话锁
+    也必须照常放开。使用登记（`_adopted_users`）排在收养流程里第一个 await 之前
   - 批里的 `adopt_tab` 没成功：后面用到页面的命令一律不执行（这个批是冲着那一页来的，
-    落到别的页上都不是用户要的），也不开页；`if_error_then` 的降级命令照常
+    落到别的页上都不是用户要的），也不开页，失败提示不去读任何页；后来又有一次成功的
+    收养才解除。`if_error_then` 降级链里的命令是唯一的例外，而且要落在会话自己的一页
+    上（`SessionPages.ensure_own_page`：回到批入口那一页或名下已有的自建页；开新页时
+    同一个键上已登记着页就不再开——再登记会把原来那一页顶出登记表，从此没人关得了
+    它）；开不出会话自己的页时照样不执行。链跑完拦阻恢复，除非链里又有成功的收养、
+    或降级链全部成功并且确实在会话自己的一页上跑过用到页面的命令
+    （`_PageGate.ran_on_own_page`）——只用页的链（`list_user_tabs`）不算；每一条
+    `adopt_tab`（成败不论）都把这个标志清掉，上一次降级链的足迹不能替后来的失败解围
+  - `list_user_tabs` 的 `index` 按出表那一刻的标签页列表编号：采标题期间用户开关了
+    标签页，关掉的不进表、新开的也列出，序号不留空洞
   - 会话还没有页的批照常钉会话归属（`_begin_batch(sid, None)`），`_tab()` 返回 None、
     不回落到别的会话的页；进程级回退值 `_active_tab` 只在有页时才改写
 - 命令批**按会话**加锁（跨会话并行、同会话串行）；`session_batch` 让出来的
@@ -413,7 +477,7 @@ scripts/release.sh          # 预检 → 版本一致性 → 单测 → tag → 
   就是已校验、已归一（丢掉 null 可选字段）的请求体；没经过中间件时它自己
   `request.read()`——不能先看 `can_read_body`（中间件读过之后流已到末尾，那个属性
   恒为 False）。协议级拒绝用真实状态码（400/403/415/409），**业务端点恒返 200** 的
-  契约不变。未写进文档的旧别名（/run 的 `steps`、命令里的 `type`）已下线，不要重新引入。
+  契约不变。未写进文档的旧别名（/run 的 `steps`、命令里的 `type`）不在契约里，不要重新引入。
 - **端点不越职**：`GET /auth/profiles` 是纯文件读，不许为了列清单去拉浏览器（attach
   模式下等于凭空触发一次授权请求）；业务逻辑在 `app_state` / `executor`，处理函数
   只做取请求体、调用、包报文。
@@ -456,9 +520,11 @@ scripts/release.sh          # 预检 → 版本一致性 → 单测 → tag → 
     清理工具。回收只报真收走的：终止失败的、列表与终止之间自己退出的都不算。
   - 删记录带实例 id 比对（`records.remove(port, instance_id)`）：从判定「已死」到收尾
     之间端口上可能已经起了新实例，它的记录不能被顺手删掉。
-  - 清理范围：**在运行的实例只动明确指定的那一台**（`--port`，或配置端口）——同机
-    别的会话可能正在用其他端口上的实例；已死实例的残留一律回收。`--orphans-only`
-    绝不关停活服务：服务在跑就什么都不动，服务已死才回收并清记录。没有记录不扫全机。
+  - 清理范围（按实例记录）：不带 `--port` 看全部记录，目标 = 配置端口上的实例——同机
+    别的会话可能正在用其他端口上的实例，在运行的原样不动，已死实例的残留一并回收；
+    带 `--port N` 只看那一条记录（在运行就关停、已死就回收），别的端口都不碰。
+    `--orphans-only` 绝不关停在运行的服务：服务在跑就什么都不动，服务已死才回收并清
+    记录。没有记录不扫全机。
   - 存活探测统一走 `proc_tree.is_alive`：存在但无权探测（EPERM / ACCESS_DENIED）
     算「活着」；Windows 的 `os.kill(pid,0)` 实为 CTRL_C_EVENT，禁止直接用。
   - client 拉起服务必须 `start_new_session`（POSIX）/ `DETACHED_PROCESS`（Windows），
@@ -477,12 +543,29 @@ scripts/release.sh          # 预检 → 版本一致性 → 单测 → tag → 
   节流）+ 心跳兜底；
   `--probe` 探测范围严格限定在应用数据根目录内
   （Local State 标志、深度/数量上限、软链接不越界）。
+- **批的成败口径**（`executor`）：批的 `ok` 只看 `errors`——任何一步失败都计入，批级
+  宏指令（`loop` / `multi_page_batch`）的子命令或单个 URL 失败也算这一步失败。
+  `if_error_then` 对命令报失败与步骤超时同样生效（降级链全部成功时抹掉原失败，
+  `executor._run_fallbacks`）；`stop_on_error` 在没有降级链、或降级链没有全部成功时生效。分发器把命令内部
+  的异常都包成结果字典返回、不抛——只在异常路径上做某件事，等于对普通的命令失败不做。
+  降级链里的命令与普通命令同一套记账：过 `_PageGate.note`（链里成功的 `adopt_tab` 解除
+  对后面命令的拦阻）、换了操作目标页同步回会话（`executor._sync_session_tab`，宏指令的
+  子命令同样算）、截图记进批的 `screenshots`。服务插入的空白页自动导航不计入 `errors`
+  （主循环认 `auto` 步，降级链里不计入成败）。宏指令只在批的主循环里执行：降级链里的
+  宏指令由分发器报「未知命令」，不为它开页。
+- **`ensure_auth` 只复用或续登带判定规则的已有 profile**（`proxy_auth.ensure_auth_blocker`）：
+  profile 不存在、文件读不出来、或没有 `auth.check` 时判不了登录态——复用不了，续登之后
+  也落不了盘，开工前就否决，不执行任何登录命令；HTTP 的 `/auth/ensure` 先问它，被否决的
+  请求不登记会话、不开页（带 profile 的请求都不为它开页：判定与登录命令在 profile 自己的
+  隔离 context 里）。新登录态在
+  登录后用 `save_profile` 存，判定规则写进 profile 文件。
 - 共享用户上下文中 `clear_storage` / `session/refresh` / `auto_save` 必须拒绝或跳过。
   守卫（`AppState.shared_context_refusal`）看的是**操作目标页实际所在的 context**，
   不只看会话声明的模式：isolated 会话收养或切到 default context 里的一页之后同样拒。
-  `/session/refresh` 的守卫在会话锁内做（拿到锁之前操作目标可能已被换掉）。会话还没有
-  页时 `clear_storage` 清的是它名下 context 的 cookie（不凭空建 context）。
-- **重启要等旧实例真正退出**（`client.restart_service`）：旧实例已在排水时不再发
+  `/session/refresh` 的守卫在会话锁内做，且先判会话还在不在（拿到锁之前操作目标可能
+  已被换掉、会话可能已被 `/session/stop` 关掉而路由还钉在用户的一个标签页上）。会话还
+  没有页时 `clear_storage` 清的是它名下 context 的 cookie（不凭空建 context）。
+- **重启要等旧实例真正退出**（`client.restart_service`）：旧实例已在排水时不重复发
   一次关停，但必须等它退出再起新的——直接报「正在关停」失败会让 shutdown 之后紧跟的
   重启落空。
 - **校验函数只说合格与否，不抛异常**：`config` 里的取值判定会被 cleanup、server、
