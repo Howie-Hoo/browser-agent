@@ -22,7 +22,7 @@ if hasattr(sys.stdout, "reconfigure"):
 if hasattr(sys.stderr, "reconfigure"):
     sys.stderr.reconfigure(encoding="utf-8")
 
-from .utils import BROWSER_STOP_SEC, log, emit
+from .utils import BROWSER_STOP_SEC, command_needs_page, log, emit, no_page_result
 from .proxy_ai import BrowserProxyAI
 from .proxy_input import BrowserProxyInput
 from .proxy_tabs import BrowserProxyTabs
@@ -95,6 +95,7 @@ class BrowserProxy(BrowserProxyAI, BrowserProxyTabs, BrowserProxyAuth,
         cdp_endpoint: str = "",
         stealth_enabled: bool = True,
         storage_guard=None,
+        context_resolver=None,
     ):
         self.base_url = base_url.rstrip("/")
         self.headless = headless
@@ -130,6 +131,9 @@ class BrowserProxy(BrowserProxyAI, BrowserProxyTabs, BrowserProxyAuth,
         self._active_tab = "default"
         # storage 清除类操作的服务器侧守卫（构造注入：按 sid 判共享上下文）
         self._storage_guard = storage_guard
+        # 批内没有活跃页时（会话还没建过页）新页该落在哪个 context：运行态注入，
+        # 按会话归属给出（isolated 会话用自己独占的 context，见 AppState.session_context）
+        self._context_resolver = context_resolver
         # adopt_tab 收养的用户标签页键集合：这些页属于用户，
         # 服务/会话关闭时只取消注册、绝不关闭它们
         self._adopted_tabs: set = set()
@@ -164,18 +168,29 @@ class BrowserProxy(BrowserProxyAI, BrowserProxyTabs, BrowserProxyAuth,
         return key.split("::", 1)[0] if "::" in key else None
 
     def _tab(self) -> Optional[str]:
-        """当前任务上下文的标签页键（router 优先，回退全局默认）。"""
+        """当前任务上下文的标签页键（router 优先，回退全局默认）。
+
+        router 在而 tab 为空 = 这个批所属的会话还没有页面：返回 None，不回落到别的
+        会话的页上——批内随后建的页才知道该落在会话自己的 context 里。
+        """
         router = self._current_tab.get(None)
         if router is not None:
-            return router.get("tab") or self._active_tab
+            return router.get("tab")
         return self._active_tab
 
-    def _begin_batch(self, sid: str, tab: str) -> None:
-        """命令批入口：为本任务装上带 sid 的路由上下文（唯一合法写入点）。"""
+    def _begin_batch(self, sid: str, tab: Optional[str]) -> None:
+        """命令批入口：为本任务装上带 sid 的路由上下文（唯一合法写入点）。
+
+        tab 为 None 表示会话还没有页面：会话归属照钉——批内的建页 / 收养命令靠它
+        知道页属于谁。进程级的回退值 `_active_tab` 只在有页时才改写：批外读它的地方
+        （/status 的 current_url、关浏览器前的 auto_save、心跳探测）在不开页的批跑过
+        之后，看到的仍然是最近一个有页的批所在的页。
+        """
         self._current_tab.set({"tab": tab, "sid": sid})
-        self._active_tab = tab
-        # 标签页空闲回收的活动信号：批到达即视为该页活跃
-        self._tab_last_used[tab] = time.monotonic()
+        if tab is not None:
+            self._active_tab = tab
+            # 标签页空闲回收的活动信号：批到达即视为该页活跃
+            self._tab_last_used[tab] = time.monotonic()
 
     def _router_sid(self) -> Optional[str]:
         """当前批所属会话（server 在批入口写入 router；守卫钩子用）。"""
@@ -327,11 +342,11 @@ class BrowserProxy(BrowserProxyAI, BrowserProxyTabs, BrowserProxyAuth,
         else:
             await self._start_managed()
 
-        context = self._contexts["default"]
+        # 这里不建页：连接 / 启动只把浏览器与 default context 备好，标签页等第一条
+        # 用到页面的命令再在会话自己的 context 里开（AppState.ensure_page）
         self._watch_disconnect()
-        await self._register_page(context, "default", label="default")
         if self.mode == "attach":
-            # 完整启动成功（默认页注册完毕）才落 pin：半启动失败不留幽灵 pin，
+            # 连接与 default context 都就绪才落 pin：半启动失败不留幽灵 pin，
             # 否则会把用户重试时换到正确浏览器的第一次连接也挡掉
             from .browser_attach import attach_identity, set_pinned_dir
             set_pinned_dir(attach_identity(self._attach_info))
@@ -481,33 +496,6 @@ class BrowserProxy(BrowserProxyAI, BrowserProxyTabs, BrowserProxyAuth,
             await self._browser.close()
         if self._playwright:
             await self._playwright.stop()
-
-    async def close_idle_tabs(self, idle_sec: float, protected: set) -> list:
-        """关闭超时无活动的**自建**标签页（收养页与 protected 集合除外）。
-
-        protected 由 server 传入各会话的 active_tab——活跃操作目标永不回收；
-        页面整体生命周期归 /session/stop 与全局空闲回收管，这里只做页级兜底
-        （长会话开一堆 tab 只用其一的场景）。
-        """
-        now = time.monotonic()
-        closed = []
-        for key in list(self._pages):
-            if key in self._adopted_tabs or key in protected:
-                continue
-            # 显式判空：monotonic 时间戳理论可为 0.0（falsy，不能用 or 链）
-            last = self._tab_last_used.get(key)
-            if last is None:
-                last = now
-            if now - last < idle_sec:
-                continue
-            try:
-                await self._unregister_page(key, close=True)
-                closed.append(key)
-            except Exception as e:
-                log(f"标签页空闲回收失败（{key}）: {e}")
-        if closed:
-            log(f"标签页空闲回收（>{int(idle_sec)}s 无活动）：{closed}")
-        return closed
 
     @property
     def current_url(self) -> str:
@@ -903,7 +891,8 @@ class BrowserProxy(BrowserProxyAI, BrowserProxyTabs, BrowserProxyAuth,
             "switch_tab":        lambda: self.switch_tab(p["name"]),
             "close_tab":         lambda: self.close_tab(p["name"]),
             "list_user_tabs":    lambda: self.list_user_tabs(),
-            "adopt_tab":         lambda: self.adopt_tab(p["index"], p.get("name", ""), p.get("activate", True)),
+            "adopt_tab":         lambda: self.adopt_tab(p.get("index"), p.get("name", ""), p.get("activate", True),
+                                                      p.get("url", ""), p.get("title", ""), p.get("active", False)),
             "mock_route":        lambda: self.mock_route(p["url_pattern"], p.get("response_data", {})),
             "clear_routes":      lambda: self.clear_routes(),
             "analyze_network":   lambda: self.analyze_network(),
@@ -963,6 +952,8 @@ class BrowserProxy(BrowserProxyAI, BrowserProxyTabs, BrowserProxyAuth,
 
         if action not in handlers:
             return {"success": False, "error": f"未知命令: '{action}'。支持: {sorted(handlers.keys())}"}
+        if self._page is None and command_needs_page(cmd):
+            return no_page_result()
 
         try:
             res = await handlers[action]()

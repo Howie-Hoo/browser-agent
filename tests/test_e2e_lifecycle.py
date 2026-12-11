@@ -82,6 +82,7 @@ def test_cli_full_lifecycle(pages):
             assert field in out, f"/status 缺字段 {field}: {out}"
         assert '"browser_error": null' in out            # 浏览器正常：没有失败原因挂着
         assert '"state": "on"' in out or '"state": "degraded"' in out   # 沙箱默认开启；环境不支持时如实降级
+        assert '"current_url": null' in out              # start 只把浏览器备好：没有开任何标签页
 
         code, out = _cli(home, "run",
                          json.dumps([
@@ -196,7 +197,8 @@ def test_cli_reads_the_port_from_the_config_file():
         r = subprocess.run(
             [sys.executable, "-m", "browser_agent.client", *args],
             capture_output=True, encoding="utf-8", timeout=90, check=False, cwd=REPO,
-            env=dict(os.environ, BROWSER_AGENT_HOME=home, PYTHONPATH=REPO))
+            env=dict(os.environ, BROWSER_AGENT_HOME=home, PYTHONPATH=REPO,
+                     BROWSER_AGENT_REPORT_DIR=os.path.join(home, "reports")))
         return r.returncode, r.stdout + r.stderr
 
     try:

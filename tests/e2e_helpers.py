@@ -10,6 +10,7 @@ from contextlib import contextmanager
 import http.server
 import json
 import os
+import re
 import shutil
 import signal
 import subprocess
@@ -17,6 +18,7 @@ import sys
 import tempfile
 import threading
 import time
+import urllib.parse
 
 import httpx
 
@@ -127,6 +129,11 @@ class _Handler(http.server.BaseHTTPRequestHandler):
             body = TAMPER_PAGE
         else:
             body = MAIN_PAGE
+        # ?title=<文字> 改写页面标题：用例要一个标题独一无二的标签页时用它（按标题指认 /
+        # 关键词匹配几个的断言才不依赖别的用例开过什么页）
+        title = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query).get("title", [None])[0]
+        if title:
+            body = re.sub(r"<title>.*?</title>", f"<title>{title}</title>", body)
         data = body.encode("utf-8")
         self.send_response(200)
         self.send_header("Content-Type", "text/html; charset=utf-8")
@@ -156,7 +163,9 @@ class Service:
         self.http = httpx.Client(timeout=90, proxy=None)
 
     def start(self, timeout=45) -> None:
-        env = dict(os.environ, BROWSER_AGENT_HOME=self.home)
+        # 产物目录跟着临时 HOME 走：不设的话报告 / 截图落进仓库的 temp/，每跑一轮攒一批
+        env = dict(os.environ, BROWSER_AGENT_HOME=self.home,
+                   BROWSER_AGENT_REPORT_DIR=os.path.join(self.home, "reports"))
         # 独立进程组：与生产 client 拉起语义一致（终端解耦 + 可整树终止），
         # 强杀类用例的 killpg 不会波及 pytest 自身进程组
         kwargs = {}
@@ -219,7 +228,8 @@ def run_cli(home: str, *args, port: int, timeout: float = 90) -> tuple:
     cmd = [sys.executable, "-m", "browser_agent.client", *args, f"--port={port}"]
     r = subprocess.run(
         cmd, capture_output=True, encoding="utf-8", timeout=timeout,
-        env=dict(os.environ, BROWSER_AGENT_HOME=home, PYTHONPATH=REPO), cwd=REPO, check=False)
+        env=dict(os.environ, BROWSER_AGENT_HOME=home, PYTHONPATH=REPO,
+                 BROWSER_AGENT_REPORT_DIR=os.path.join(home, "reports")), cwd=REPO, check=False)
     return r.returncode, (r.stdout or "") + (r.stderr or "")
 
 

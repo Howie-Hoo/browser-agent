@@ -37,7 +37,7 @@ browser-agent 服务（aiohttp 常驻：资源预检 / 会话级并行调度 / �
    └─ attach 模式：CDP 附着用户日常浏览器
         ├─ context=user 会话 ─ 真实 profile，登录态免费
         ├─ context=isolated 会话 ─ incognito 隔离
-        └─ 最小侵入：未经明确要求不碰用户标签页（明确要求可 adopt_tab 收养），只关自建标签页
+        └─ 最小侵入：连接不开标签页；未经明确要求不碰用户标签页（明确要求可 adopt_tab 收养），只关自建标签页
 ```
 
 **三层降级**——高层失败逐级回落，永远有路可走：
@@ -110,7 +110,7 @@ browser-agent-client find-url --since 7d --sort visits   # 最近一周高频访
 | --- | --- |
 | 三层感知降级 | 语义层 → 结构层 → 底层精准操作，失败自动建议降级路径 |
 | 单实例多会话·真并行 | 一个浏览器、N 个隔离 context；**跨会话命令批真并行**（contextvar 标签上下文隔离操作目标页），同会话内串行保序（`BROWSER_AGENT_QUEUE_TIMEOUT` 防堆积）；全空闲超时自动回收 |
-| attach 日常浏览器 | CDP 附着用户日常浏览器（任意 Chromium 内核）：登录态免费、指纹真实、自动禁用 stealth；最小侵入契约（永不碰用户标签页 / 不清用户 storage / 不抢焦点）；不扫固定端口、目标不可用硬错不静默换浏览器，运行中不换目标（进程级 pin，大小写不敏感卷归一）；失败四分类（未开启/端口不在监听/无权读/文件损坏）各配处理步骤，浏览器没开时 agent 先代开再重试；授权等待有可见提示；清单外浏览器经 `attach --probe` 受控探测 |
+| attach 日常浏览器 | CDP 附着用户日常浏览器（任意 Chromium 内核）：登录态免费、指纹真实、自动禁用 stealth；最小侵入契约（连接不开标签页；未经明确要求不碰用户标签页，明确要求可 `adopt_tab` 收养 / 不清用户 storage / 不抢焦点）；不扫固定端口、目标不可用硬错不静默换浏览器，运行中不换目标（进程级 pin，大小写不敏感卷归一）；失败四分类（未开启/端口不在监听/无权读/文件损坏）各配处理步骤，浏览器没开时 agent 先代开再重试；授权等待有可见提示；清单外浏览器经 `attach --probe` 受控探测 |
 | 认证会话 profile | 命名登录态落盘（Playwright storageState + 判定规则三型：`url_pattern` / `js` / `cookie_exists`）；`ensure_auth` 有效即复用、失效即按登录命令序列重登；多账号隔离；凭证只落文件不进日志 |
 | 站点经验积累 | 按域名存储操作经验（平台特征 / 有效模式 / 已知陷阱，带日期）；navigate 自动提示已有经验；`read_site` / `write_site` 命令内闭环；跨会话复用 |
 | 本地浏览器资源检索 | `find-url` / `search_local`：从本机浏览器**书签+历史**检索 URL（公网搜不到的内部系统、之前看过的页面）；多浏览器多 profile、时间窗/频度排序；纯本地只读 |
@@ -172,7 +172,7 @@ pip install git+https://github.com/Howie-Hoo/browser-agent && playwright install
 | `BROWSER_AGENT_MAX_LOAD` | 不检查 | 1min loadavg 上限，超过拒绝启动 |
 | `BROWSER_AGENT_QUEUE_TIMEOUT` | 600 | 同会话命令批排队等待上限（秒，0 = 不限；跨会话不排队，直接并行） |
 | `BROWSER_AGENT_IDLE_SHUTDOWN_SEC` | 900 | 全会话空闲多久回收（秒，0 = 禁用，改动即时生效）：managed 关浏览器；attach 只关自建标签页、**连接保持**（断连需用户重新授权） |
-| `BROWSER_AGENT_TAB_IDLE_SEC` | 1800 | 自建标签页空闲多久自动关闭（秒，0 = 禁用）；收养页、各会话 active 页、在途批会话名下的页除外；批完成后事件驱动扫描 + 心跳兜底 |
+| `BROWSER_AGENT_TAB_IDLE_SEC` | 1800 | 自建标签页空闲多久自动关闭（秒，0 = 禁用）；各会话 active 页、在途批会话名下的页除外；收养的用户标签页没有会话再用时只取消注册、不关页；批完成后事件驱动扫描 + 心跳兜底 |
 | `BROWSER_AGENT_REPORT_DIR` | 仓库 temp/（安装后为当前目录 temp/） | 执行报告 / 截图 / 元素截图的输出目录（一律返回绝对路径） |
 | `BROWSER_AGENT_LOG_LEVEL` | INFO | 服务全生命周期日志级别（DEBUG / INFO / WARNING / ERROR / CRITICAL；日志在 `~/.browser-agent/logs/server-<端口>.log`，每个实例一份） |
 | `BROWSER_AGENT_CONFIG` | — | 配置文件路径覆盖 |

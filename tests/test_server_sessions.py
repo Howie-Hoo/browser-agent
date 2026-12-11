@@ -53,7 +53,11 @@ class FakeContext:
 
 
 class FakeProxy:
-    """BrowserProxy 最小替身：只实现会话管理用到的接口。"""
+    """BrowserProxy 最小替身：只实现会话管理用到的接口。
+
+    与真实 BrowserProxy 同一套约定：登记会话不建页；new_isolated_context 只建
+    context；ensure_page 经 _register_page 建页并把当前操作目标切过去。
+    """
 
     def __init__(self):
         self._contexts = {}
@@ -68,6 +72,10 @@ class FakeProxy:
     def _tab(self):
         return self._active_tab
 
+    @property
+    def _page(self):
+        return self._pages.get(self._active_tab)   # 与真实 BrowserProxy 的回退一致：只认登记着的页
+
     def _set_current_tab(self, key):
         if key is not None:
             self._active_tab = key
@@ -81,13 +89,19 @@ class FakeProxy:
     def is_browser_open(self):
         return not self.stopped
 
-    async def new_isolated_session(self, name):
-        if name in self._contexts:
+    async def new_isolated_context(self, name, profile=None):
+        if name in self._contexts or name in self._pages:
             return {"ok": False, "error": f"名称 '{name}' 已被占用"}
         ctx = FakeContext(name)
         self._contexts[name] = ctx
+        return {"ok": True, "name": name, "context": ctx, "profile": profile}
+
+    async def new_isolated_session(self, name):
+        res = await self.new_isolated_context(name)
+        if not res.get("ok", True):
+            return res
         # 与真实 proxy 一致：隔离会话初始页用裸会话名做键（后续 tab 才带 :: 前缀）
-        self._pages[name] = FakePage(ctx)
+        self._pages[name] = FakePage(res["context"])
         self._active_tab = name
         return {"ok": True, "name": name}
 
@@ -103,6 +117,12 @@ class FakeProxy:
         self._active_tab = key
         return page
 
+    async def _unregister_page(self, key, close):
+        page = self._pages.pop(key, None)
+        if page is not None and close:
+            await page.close()
+        self._adopted_tabs.discard(key)
+
     def _setup_health_listeners(self, page):
         pass
 
@@ -112,7 +132,11 @@ class FakeProxy:
 
 
 def _make_state(monkeypatch=None):
-    """已启动浏览器（FakeProxy + default 会话）的 AppState。"""
+    """已启动浏览器（FakeProxy + default 会话）的 AppState。
+
+    default 会话带一页：模拟「这个会话已经用过页面」的常见起点；其余会话照真实
+    行为——只登记，到第一条用到页面的命令才建页。
+    """
     s = AppState()
     proxy = FakeProxy()
     default_ctx = FakeContext("default")
@@ -140,19 +164,64 @@ def run(coro):
 # ── 会话注册与切换 ───────────────────────────────────────
 
 
-def test_new_session_gets_isolated_context():
+def test_new_session_is_registered_without_a_context_or_a_page():
+    """登记会话只登记：不建 context、不建页——连接 / 启动浏览器不会顺手留下空白
+    标签页。到第一条用到页面的命令（ensure_page）才在会话自己独占的 context 里开。"""
     state = _make_state()
     sess, created, applied = run(state.ensure_session("task-a", owner="pytest-a"))
     assert created and sess.sid == "task-a" and applied is False
-    assert "task-a" in state.proxy._contexts
+    assert state.has_session("task-a") and not state.has_live_page("task-a")
+    assert "task-a" not in state.proxy._contexts and "task-a" not in state.proxy._pages
+
+    assert run(state.ensure_page(sess)) == "task-a"            # 第一次用到：开页
+    assert "task-a" in state.proxy._contexts and state.has_live_page("task-a")
     # default 会话 page 与 task-a 的 page 分属不同 context
     assert state.proxy._pages["default"].context is not state.proxy._pages["task-a"].context
+    assert run(state.ensure_page(sess)) == "task-a"            # 已有页：原样返回，不再开
+    assert len([k for k in state.proxy._pages if k == "task-a" or k.startswith("task-a::")]) == 1
+
+
+def test_user_and_default_sessions_open_their_page_in_the_shared_context():
+    state = _make_state()
+    sess, _, _ = run(state.ensure_session("shared-1", context_mode="user"))
+    assert run(state.ensure_page(sess)) == "shared-1"
+    assert state.proxy._pages["shared-1"].context is state.proxy._contexts["default"]
+    assert "shared-1" not in state.proxy._contexts            # user 会话不建自己的 context
+    # default 会话自己的那一页沿用历史键 "default"，同样落在 default context
+    fresh = AppState()
+    fresh.proxy = FakeProxy()
+    fresh.proxy._contexts["default"] = FakeContext("default")
+    fresh._register_session(DEFAULT_SESSION, context_mode="user")
+    assert fresh.sessions[DEFAULT_SESSION].home_tab == "default"
+    assert run(fresh.ensure_page(fresh.sessions[DEFAULT_SESSION])) == "default"
+    assert fresh.proxy._pages["default"].context is fresh.proxy._contexts["default"]
+
+
+def test_a_session_whose_pages_are_all_closed_gets_a_fresh_one_on_next_use():
+    """页被用户关掉 / 批里 close_tab 之后，下一条用到页面的命令重新开一页——
+    不再是「无可用页面」死在那里。"""
+    state = _make_state()
+    sess, _, _ = run(state.ensure_session("task-a"))
+    run(state.ensure_page(sess))
+    state.proxy._pages.pop("task-a")                            # 页没了
+    assert not state.has_live_page("task-a")
+    assert run(state.ensure_page(sess)) == "task-a"
+    assert state.has_live_page("task-a") and sess.active_tab == "task-a"
+
+
+def test_ensure_page_reports_none_when_the_browser_is_gone():
+    state = _make_state()
+    sess, _, _ = run(state.ensure_session("task-a"))
+    state.proxy.stopped = True                                  # 浏览器已断开
+    assert run(state.ensure_page(sess)) is None
+    assert state.proxy._pages.keys() == {"default"}              # 什么都没建
 
 
 def test_switch_routes_active_tab_per_session():
     state = _make_state()
-    run(state.ensure_session("task-a"))
-    run(state.ensure_session("task-b"))
+    for sid in ("task-a", "task-b"):
+        run(state.ensure_session(sid))
+        run(state.ensure_page(state.sessions[sid]))
     assert state.switch_to_session("task-a")
     assert state.proxy._active_tab == "task-a"
     assert state.switch_to_session("task-b")
@@ -161,9 +230,19 @@ def test_switch_routes_active_tab_per_session():
     assert state.proxy._active_tab == "default"
 
 
+def test_switch_to_a_session_without_a_page_installs_no_route():
+    """会话还没有页：装不上路由（返回 False），也不去动别的会话的页。"""
+    state = _make_state()
+    run(state.ensure_session("task-b"))
+    state.proxy._active_tab = "default"
+    assert not state.switch_to_session("task-b")
+    assert state.proxy._active_tab == "default"
+
+
 def test_switch_falls_back_within_same_context():
     state = _make_state()
-    run(state.ensure_session("task-a"))
+    sess, _, _ = run(state.ensure_session("task-a"))
+    run(state.ensure_page(sess))
     # 模拟会话 active tab 被外部关闭：同 context 再开一个 tab，旧键移除
     state.proxy._pages["task-a::tab2"] = FakePage(state.proxy._contexts["task-a"])
     del state.proxy._pages["task-a"]
@@ -181,8 +260,9 @@ def test_switch_unknown_session_fails():
 
 def test_close_session_keeps_browser_for_others():
     state = _make_state()
-    run(state.ensure_session("task-a"))
-    run(state.ensure_session("task-b"))
+    for sid in ("task-a", "task-b"):
+        sess, _, _ = run(state.ensure_session(sid))
+        run(state.ensure_page(sess))
     res = run(state.close_session("task-a"))
     assert res["ok"] and "browser_shutdown" not in res
     assert state.proxy is not None and state.proxy.is_browser_open()
@@ -192,9 +272,26 @@ def test_close_session_keeps_browser_for_others():
     assert state.switch_to_session("task-b")
 
 
+def _record_calls(sink: list, what: str):
+    async def _record(self):
+        sink.append(what)
+    return _record
+
+
+def test_closing_a_session_that_never_opened_a_page_closes_nothing(monkeypatch):
+    state = _make_state()
+    run(state.ensure_session("quiet"))                          # 只跑过不用页的命令
+    closed = []
+    monkeypatch.setattr(FakePage, "close", _record_calls(closed, "page"))
+    monkeypatch.setattr(FakeContext, "close", _record_calls(closed, "context"))
+    assert run(state.close_session("quiet"))["ok"]
+    assert closed == [] and "quiet" not in state.sessions
+
+
 def test_close_last_session_shuts_down_browser():
     state = _make_state()
-    run(state.ensure_session("task-a"))
+    sess, _, _ = run(state.ensure_session("task-a"))
+    run(state.ensure_page(sess))
     # 关 task-a 时 default 会话仍在 → 浏览器保持运行
     res = run(state.close_session("task-a"))
     assert res["ok"] and "browser_shutdown" not in res
@@ -206,7 +303,8 @@ def test_close_last_session_shuts_down_browser():
 
 def test_close_default_session_only_clears_own_pages():
     state = _make_state()
-    run(state.ensure_session("task-a"))
+    sess, _, _ = run(state.ensure_session("task-a"))
+    run(state.ensure_page(sess))
     res = run(state.close_session(DEFAULT_SESSION))
     assert res["ok"] and "browser_shutdown" not in res
     # default 是 user 模式会话：只关自建页面，共享 context 保留（他人可能仍在用）
@@ -229,7 +327,8 @@ def test_attach_idle_sweep_keeps_connection(monkeypatch):
     state = _make_state()
     state.config["mode"] = "attach"
     state.proxy.mode = "attach"
-    run(state.ensure_session("task-a"))
+    sess, _, _ = run(state.ensure_session("task-a"))
+    run(state.ensure_page(sess))
     state.proxy._pages["task-a::tab1"] = FakePage(state.proxy._contexts["task-a"])
     old = time.time() - app_state.IDLE_SHUTDOWN_SEC - 1
     for s in state.sessions.values():
@@ -394,8 +493,16 @@ def test_batch_isolated_context_reclaimed_on_session_close():
 
 def test_shared_context_refusal_rules():
     state = _make_state()
-    run(state.ensure_session("task-a"))  # isolated
+    sess, _, _ = run(state.ensure_session("task-a"))  # isolated
+    run(state.ensure_page(sess))
+    state.proxy._begin_batch("task-a", "task-a")      # 它的批：操作目标在自己的 context 里
     # isolated 会话：独占 context，允许
+    assert state.shared_context_refusal("task-a") is None
+    # isolated 会话却操作着 default context 里的一页（收养 / 切过去的）：那不是它独占的，拒绝
+    state.proxy._begin_batch("task-a", "default")
+    refusal = state.shared_context_refusal("task-a")
+    assert refusal is not None and "共享的 default context" in refusal
+    state.proxy._begin_batch("task-a", None)          # 会话还没有页：只按声明的模式判
     assert state.shared_context_refusal("task-a") is None
     # default 会话（user 模式）单占 default context：legacy 行为，允许
     assert state.shared_context_refusal(DEFAULT_SESSION) is None
@@ -423,7 +530,8 @@ def test_tab_key_convention_single_owner():
 
 def test_session_pages_ownership():
     state = _make_state()
-    run(state.ensure_session("task-a"))
+    sess, _, _ = run(state.ensure_session("task-a"))
+    run(state.ensure_page(sess))
     pages = state.proxy._pages
     pages["task-a::tab1"] = FakePage(state.proxy._contexts["task-a"])
     pages["other::tab1"] = FakePage(state.proxy._contexts["default"])
@@ -438,9 +546,11 @@ def test_session_pages_ownership():
 def test_close_user_session_closes_own_pages_only():
     state = _make_state()
     state.proxy._shared_default_context = True  # 模拟 attach
-    run(state.ensure_session("shared-1", context_mode="user"))
+    sess, _, _ = run(state.ensure_session("shared-1", context_mode="user"))
+    assert "shared-1" not in state.proxy._pages            # 登记不建页
+    run(state.ensure_page(sess))
     pages = state.proxy._pages
-    assert "shared-1" in pages  # 初始页（裸键）
+    assert "shared-1" in pages  # 自己的那一页（裸键）
     pages["shared-1::tab1"] = FakePage(state.proxy._contexts["default"])
     res = run(state.close_session("shared-1"))
     assert res["ok"]
@@ -753,7 +863,8 @@ def test_ensure_proxy_forwards_the_whole_config_to_the_browser(monkeypatch, isol
                     "record_video_dir": "/tmp/v", "record_har_path": "/tmp/v/a.har",
                     "no_storage": True, "no_sandbox": True, "ignore_https_errors": True,
                     "mode": "managed", "attach_dir": "", "cdp_endpoint": "",
-                    "stealth_enabled": False, "storage_guard": state.shared_context_refusal}
+                    "stealth_enabled": False, "storage_guard": state.shared_context_refusal,
+                    "context_resolver": state.session_context}
     assert state.browser_error and "browser_error" not in seen   # 失败原因留在运行态
     assert state.browser_starting is False                        # 失败也要复位「启动中」
 
@@ -766,10 +877,7 @@ def test_browser_error_is_cleared_after_a_successful_launch(monkeypatch):
     class _Working(FakeProxy):
         def __init__(self, **kwargs):
             super().__init__()
-            default_ctx = FakeContext("default")
-            self._contexts["default"] = default_ctx
-            self._pages["default"] = FakePage(default_ctx)
-            self._active_tab = "default"
+            self._contexts["default"] = FakeContext("default")   # 与真实 proxy 一致：启动后只有 context，没有页
 
         async def start(self):
             pass
@@ -778,17 +886,15 @@ def test_browser_error_is_cleared_after_a_successful_launch(monkeypatch):
     monkeypatch.setattr(app_state, "BrowserProxy", _Working)
     asyncio.run(state.ensure_proxy())
     assert state.proxy is not None and state.browser_error is None
+    assert state.has_session("default") and not state.has_live_page("default")   # 启动本身不开页
 
 
 class _LaunchedProxy(FakeProxy):
-    """ensure_proxy 成功路径需要的最小替身：带 start()，且已有 default context 与初始页。"""
+    """ensure_proxy 成功路径需要的最小替身：带 start()，启动后只有 default context。"""
 
     def __init__(self, **kwargs):
         super().__init__()
-        default_ctx = FakeContext("default")
-        self._contexts["default"] = default_ctx
-        self._pages["default"] = FakePage(default_ctx)
-        self._active_tab = "default"
+        self._contexts["default"] = FakeContext("default")
 
     async def start(self):
         pass

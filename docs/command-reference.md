@@ -76,14 +76,26 @@
 
 ### 多标签页与会话
 
+标签页到用的时候才开：连接 / 启动浏览器、登记会话都不开标签页；命令批里第一条用到
+页面的命令执行之前，服务才在会话自己的 context 里开一页（isolated 会话 = 它独占的
+context；`user` 会话与 default 会话 = 共享的 default context）。只用得到文件的命令和
+下表里自己建页的命令不开页。刚开出来的是空白页而本批没有 `navigate` 时，服务先导航到
+`base_url`（在报告里记为一步）；批里自带 `navigate`、或用的是收养的页时不导航。
+
 | 命令 | 参数 | 说明 |
 | --- | --- | --- |
-| `new_tab` | `name` | 同 context 新标签（共享 cookie）；多会话下名称自动按会话隔离 |
+| `new_tab` | `name` | 同 context 新标签（共享 cookie）；多会话下名称自动按会话隔离；会话还没有页时落在会话自己的 context |
 | `new_isolated_session` | `name`, `profile?` | 隔离 context（独立 cookie；传 `profile` 同时注入登录态） |
 | `new_shared_session` | `name` | 共享 default context 建会话页（attach 模式=用户真实 profile；关闭只关自建标签页） |
-| `list_user_tabs` | — | 列出 default context 全部标签页（含用户已打开的；attach 模式定位用户 tab） |
-| `adopt_tab` | `index`, `name?`, `activate?=true` | 收养用户已有标签页纳入操作——**仅限用户明确要求时**；收养页只注销绝不关闭 |
+| `list_user_tabs` | — | 列出 default context 全部标签页（含用户已打开的；attach 模式定位用户 tab）：每项 `index` / `title` / `url` / `managed`（是否已在服务注册）/ `key` |
+| `adopt_tab` | `index?`, `url?`, `title?`, `active?`, `name?`, `activate?=true` | 用用户已打开的标签页——**仅限用户明确要求时**。指认方式给一种：`index`（`list_user_tabs` 的序号）、`url` / `title`（子串，不分大小写，可同时给）、`active: true`（正在看的那个）。匹配到多个时失败并带 `candidates`，没匹配到时带 `tabs`。收养页原样使用（不替它导航）；不再有会话用它时只取消注册，绝不关闭。`activate` 缺省把这一页切到前台——后台标签页的定时器与渲染会被浏览器节流，操作结果不可靠；不想动用户正在看的页时传 `activate: false` |
 | `switch_tab` / `close_tab` | `name` | 切换/关闭标签（attach 模式自建页切换不抢焦点；收养页激活、close 仅注销） |
+
+`adopt_tab` 的 `active: true`：每个浏览器窗口各有一个正在显示的页，其中恰好一个拿到焦点、
+或者只有一个在显示时才算指认成功；其余情况失败并列出候选（`candidates`），换 `index`
+或关键词重新指认。`adopt_tab` 没成功时，同一批里后面用到页面的命令不执行（以
+「无可用页面」失败），也不另开标签页——不会落到别的标签页上；`if_error_then` 的降级
+命令照常执行。
 
 ### iframe
 
@@ -98,7 +110,7 @@
 | 命令 | 参数 | 说明 |
 | --- | --- | --- |
 | `save_storage` | `path` | 保存完整会话状态（单一 state.json） |
-| `clear_storage` | — | 清除磁盘+内存状态（全新测试起点；不影响 profiles/） |
+| `clear_storage` | — | 清除当前页所在 context 的 cookie 与页面 localStorage + 磁盘上的 cookies.json / state.json（不影响 profiles/）；会话还没有页时清它名下 context 的 cookie，`scope` 说明清在哪里（`page` / `context` / `none`） |
 | `save_cookies` / `load_cookies` | `path` | Cookie 持久化 |
 
 ### 认证会话（命名 profile）
@@ -197,15 +209,19 @@ GET  /status          健康检查（含 browser_mode / site_patterns（域名+�
                       browser_starting / browser_error / sandbox / config_file /
                       log_file / user_data_dir / instance_id / pid / started_at /
                       revision / maintenance / tab_idle_sec）
-POST /session/start   启动/重配会话（context: "isolated" | "user"；可带实例级配置
-                      base_url / headless / slow_mo / viewport_w / viewport_h——只作用于它
+POST /session/start   登记会话 / 重新拉起浏览器（context: "isolated" | "user"；可带实例级
+                      配置 base_url / headless / slow_mo / viewport_w / viewport_h——只作用于它
                       触发的浏览器冷启动，不改服务级配置；浏览器已在运行则不生效、
-                      以 ignored + warning 列出没被采用的键）
-POST /session/reset   重置页面
-POST /session/refresh 清除当前会话 cookies + storage（共享用户上下文中拒绝执行）
+                      以 ignored + warning 列出没被采用的键）。不开标签页
+POST /session/reset   重置页面：在会话的 context 里新开一页替换当前操作目标
+                      （当前是收养的用户标签页时只取消注册，不动它）
+POST /session/refresh 清除当前会话 cookies + storage（共享用户上下文中拒绝执行；会话还没有
+                      页面时没有可清的内容，返回无活跃页面）
 POST /session/stop    关闭单个会话（managed 最后一个会话关闭时关浏览器；attach 只断开连接）
-POST /run             执行命令批次 {commands: [{action, ...}], compact?, report?}
-POST /check           预设检验套件 {type: full|panels|dom|perf|a11y|interact|all}
+POST /run             执行命令批次 {commands: [{action, ...}], compact?, report?}；第一条用到
+                      页面的命令之前为会话开页（见「多标签页与会话」）
+POST /check           预设检验套件 {type: full|panels|dom|perf|a11y|interact|all}；会话还没有
+                      页时先开一页
 GET  /sites           站点经验列表
 GET  /site            读取站点经验（?domain= / ?url= / 用户原话，支持自由文本匹配）
 POST /site            追加站点经验 {domain, aliases?, platform?, patterns?, pitfalls?}
@@ -236,7 +252,11 @@ POST /shutdown        维护端点，实例门控：body 须带当前 instance_i
 没有失败在身）；`sandbox` 是 Chromium 沙箱状态（`on` / `off` / `degraded`，attach
 模式为 `null`）；`log_file` 是全生命周期日志路径（排障先看）。`base_url` / `headless`
 报的是**当前生效**的值：浏览器在跑就是它启动时采用的那一套（请求带入的实例级配置只
-作用于那一次冷启动），否则是服务级配置。
+作用于那一次冷启动），否则是服务级配置。`current_url` 是当前页地址：浏览器没连、或
+连着但还没有会话开过页时为 `null`。
+
+命令失败时，步骤记录除 `error` 外还带命令自己给出的细节（`data`：如 `adopt_tab` 的
+候选清单 `candidates` / `tabs`），`hint.suggestion` 用命令自己给的建议（有的话）。
 
 **CLI 退出码**：`0` 成功（浏览器真正可用）；`1` 硬失败（服务起不来——含端口被占 /
 资源预检未通过 / 浏览器启动失败）或命令行用法有误（不认识的参数 / 子命令、整数位不是

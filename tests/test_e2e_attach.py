@@ -14,7 +14,9 @@ import sys
 import tempfile
 import time
 
+import httpx
 import pytest
+import re
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
@@ -52,6 +54,51 @@ def svc(chrome, pages):
 
 
 # ── 连接与状态 ────────────────────────────────────────────
+
+def _devtools(chrome: dict, method: str, path: str) -> list:
+    """测试自己的观测 / 造景手段：直接走 Chrome 的 DevTools HTTP 接口，不经服务。"""
+    c = httpx.Client(timeout=10, proxy=None)
+    try:
+        return getattr(c, method)(f"http://127.0.0.1:{chrome['port']}{path}").json()
+    finally:
+        c.close()
+
+
+def _browser_tabs(chrome: dict) -> list:
+    """这台浏览器里此刻开着的全部标签页（DevTools 的 /json/list，各个 context 的都算，
+    只要 page 类目标）——「有没有多开出一页」以它为准。"""
+    return [t for t in _devtools(chrome, "get", "/json/list") if t.get("type") == "page"]
+
+
+def _open_user_tab(chrome: dict, pages: str, name: str) -> str:
+    """在用户浏览器里开一个标题独一无二的标签页，返回它的地址。它是「用户自己打开的
+    页」——不经服务，也不在服务注册；用例自己开自己要的页，不依赖同模块别的用例留下
+    过什么。等它的标题出来再返回（按标题指认要读得到标题）。"""
+    url = f"{pages}/second?title={name}"
+    _devtools(chrome, "put", f"/json/new?{url}")
+    deadline = time.time() + 20
+    while time.time() < deadline:
+        if [t for t in _browser_tabs(chrome) if t.get("url") == url and t.get("title") == name]:
+            return url
+        time.sleep(0.2)
+    raise AssertionError(f"标签页 {url} 未在 20s 内带上标题")
+
+
+# ── 连接与状态 ────────────────────────────────────────────
+
+def test_connecting_leaves_the_users_tabs_untouched(svc, chrome):
+    """attach：连接（= browser-agent-client start 做的事）只多出一条 CDP 连接，不在
+    用户的浏览器里开标签页。本用例必须排在本模块所有会开页的用例之前。"""
+    before = _browser_tabs(chrome)
+    assert svc.get("/status")["browser_active"] is False          # 惰性连接：还没连
+    assert svc.post("/session/start", {"session_id": "default", "context": "user"})["ok"]
+    st = svc.get("/status")
+    assert st["browser_active"] is True and st["current_url"] is None
+    r = svc.run([{"action": "list_user_tabs"}])                    # 不用页的命令批
+    assert r["ok"] and len(_browser_tabs(chrome)) == len(before)
+    tabs = _step_by_action(r, "list_user_tabs")["data"]["tabs"]
+    assert len(tabs) == len(before) and not any(t["managed"] for t in tabs)
+
 
 def test_attach_mode_status(svc, chrome, pages):
     # attach 惰性连接：首个请求才真正连浏览器
@@ -182,6 +229,73 @@ def test_adopt_user_tab_flow(svc, chrome, pages):
     assert any(u.startswith("about:blank") for u in urls), "用户标签页不应被关闭"
 
 
+def test_adopting_an_existing_tab_opens_nothing_and_navigates_nowhere(svc, chrome, pages):
+    """用户已经打开目标页：按地址 / 标题关键词指认后直接在它上面干活——不开新标签页，
+    也不替它导航。同一会话后面的批继续落在这一页上。"""
+    second = _open_user_tab(chrome, pages, "adopt-me")
+    before = len(_browser_tabs(chrome))
+    r = svc.run([
+        {"action": "adopt_tab", "title": "adopt-me"},
+        {"action": "get_url"},
+        {"action": "get_title"},
+    ], sid="adopt-keyword")
+    assert r["ok"], [s.get("error") for s in r["steps"] if not s["ok"]]
+    assert [s["action"] for s in r["steps"]] == ["adopt_tab", "get_url", "get_title"]   # 没有自动导航
+    assert ok_step(r, 1)["url"] == second and ok_step(r, 2)["title"] == "adopt-me"
+    assert len(_browser_tabs(chrome)) == before                            # 一个新标签页都没开
+    r2 = svc.run([{"action": "get_url"}], sid="adopt-keyword")          # 下一个批：还在这一页上
+    assert [s["action"] for s in r2["steps"]] == ["get_url"]
+    assert ok_step(r2, 0)["url"] == second
+    assert len(_browser_tabs(chrome)) == before
+
+
+def test_adopt_by_url_and_by_index(svc, chrome, pages):
+    target = _open_user_tab(chrome, pages, "by-url")
+    r = svc.run([{"action": "adopt_tab", "url": "?title=by-url"}, {"action": "get_url"}], sid="adopt-url")
+    assert r["ok"], [s.get("error") for s in r["steps"] if not s["ok"]]
+    assert ok_step(r, 1)["url"] == target
+    listed = ok_step(svc.run([{"action": "list_user_tabs"}]), 0)["tabs"]
+    idx = next(t["index"] for t in listed if t["url"] == target)
+    r2 = svc.run([{"action": "adopt_tab", "index": idx}, {"action": "get_title"}], sid="adopt-index")
+    assert r2["ok"] and ok_step(r2, 1)["title"] == "by-url"
+
+
+def test_a_keyword_matching_several_tabs_is_refused_with_the_candidates(svc, chrome, pages):
+    """匹配到多个不猜：失败报文点名有几个、是哪几个，让调用方换 index 或更具体的关键词。
+    没指认到时后面的命令不另开标签页——开出来的不是用户要的那一页。"""
+    _open_user_tab(chrome, pages, "multi-1")
+    _open_user_tab(chrome, pages, "multi-2")
+    before = len(_browser_tabs(chrome))
+    r = svc.run([{"action": "adopt_tab", "url": "?title=multi-"}, {"action": "get_url"}], sid="adopt-many")
+    step = _step_by_action(r, "adopt_tab")
+    assert not step["ok"] and "不猜" in step["error"]
+    assert len(step["data"]["candidates"]) >= 2                   # 候选清单随失败报文一起回去
+    assert "index" in step["hint"]["suggestion"]                  # 建议用的是命令自己给的那句
+    assert "无可用页面" in _step_by_action(r, "get_url")["error"]
+    assert r["ok"] is False and len(_browser_tabs(chrome)) == before  # 一个标签页都没开
+
+
+def test_the_tab_in_front_is_adopted_with_active(pages):
+    """active=true：用户正在看的那个标签页。无头 Chrome 里每个页都算在前台，所以这里
+    用一台只有一个标签页的浏览器——多个窗口时靠焦点区分、分不出就列候选，由单测覆盖。"""
+    if not find_chrome():
+        pytest.skip("本机无可用 Chromium 系浏览器")
+    chrome = spawn_chrome("ba-attach-active-")
+    home = fresh_home("ba-attach-active-home-")
+    s = Service(18718, home,
+                extra_args=["--attach", f"--attach-dir={chrome['dir']}", f"--url={pages}"])
+    try:
+        s.start()
+        r = s.run([{"action": "adopt_tab", "active": True}, {"action": "get_url"}], sid="adopt-front")
+        assert r["ok"], [x.get("error") for x in r["steps"] if not x["ok"]]
+        assert ok_step(r, 1)["url"] == "about:blank"                   # Chrome 自己的初始页，原样
+        assert len(_browser_tabs(chrome)) == 1                            # 没有开新标签页
+    finally:
+        s.shutdown()
+        cleanup_home(home)
+        stop_chrome(chrome)
+
+
 # ── 断开连接不杀用户浏览器 + 自动重连 ─────────────────────
 
 def test_disconnect_keeps_browser_and_reconnects(svc, chrome, pages):
@@ -272,6 +386,7 @@ def test_cli_attach_success_full_chain(chrome, pages):
     if not find_chrome():
         pytest.skip("本机无可用 Chromium 系浏览器")
     home = fresh_home("ba-attach-cli-ok-")
+    tabs_before = len(_browser_tabs(chrome))
     try:
         # 1) attach 命令：保存偏好 + 启动 + 等就绪
         code, out = _cli(home, "attach", chrome["dir"], timeout=120)
@@ -288,13 +403,36 @@ def test_cli_attach_success_full_chain(chrome, pages):
         assert st["browser_mode"] == "attach" and st["browser_active"] is True
         assert (st.get("attach") or {}).get("browser_dir") == chrome["dir"]
         c.close()
+        # attach 做的只有连接：用户的浏览器里没有多出任何标签页
+        assert len(_browser_tabs(chrome)) == tabs_before
 
-        # 3) CLI 真实操作（附着浏览器上导航本地页）
+        # 3) CLI 真实操作（附着浏览器上导航本地页）：为目标地址开一个标签页，只开一个
         code, out = _cli(home, "run", json.dumps([
             {"action": "navigate", "url": pages},
             {"action": "get_title"},
         ]), timeout=120)
         assert code == 0 and "执行了 2 步" in out, out
+        assert len(_browser_tabs(chrome)) == tabs_before + 1
+
+        # 3b) 用已打开的标签页：批首用 adopt_tab 指认（按地址关键词），不再开新标签页
+        _open_user_tab(chrome, pages, "cli-adopt")
+        code, out = _cli(home, "run", json.dumps([
+            {"action": "adopt_tab", "url": "?title=cli-adopt"},
+            {"action": "get_title"},
+        ]), timeout=120)
+        assert code == 0 and "执行了 2 步，2 步成功" in out, out
+        assert len(_browser_tabs(chrome)) == tabs_before + 2      # 只有第 3b 步用户自己开的那一页
+        # 那个会话的操作目标就是用户这一页：在同一会话里读到的标题是它的
+        sid = re.search(r"report_(cli-[0-9a-f]+)_", out).group(1)
+        c = httpx.Client(timeout=30, proxy=None)
+        try:
+            r = c.post(f"http://127.0.0.1:{CLI_ATTACH_PORT}/run",
+                       json={"commands": [{"action": "get_title"}], "report": False,
+                             "session_id": sid}).json()
+        finally:
+            c.close()
+        assert r["ok"] and r["steps"][0]["data"]["title"] == "cli-adopt", r
+        assert len(_browser_tabs(chrome)) == tabs_before + 2      # 仍然没有多开
 
         # 4) shutdown（实例门）→ 退出码 0；Chrome 不受影响
         code, out = _cli(home, "shutdown")

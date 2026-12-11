@@ -136,8 +136,9 @@ async def _on_startup(app: web.Application, cfg: Config, port: int, log_path: st
         # 不在启动时自动导航（attach 模式不在用户浏览器里凭空开标签页）
         _log("attach 模式：等待首个请求时连接用户浏览器")
     else:
-        # HTTP 先开始应答，浏览器在后台拉起（任务挂在 app 上，不被垃圾回收）
-        app["initial_launch"] = asyncio.create_task(app_state.STATE.initial_launch(cfg.base_url))
+        # HTTP 先开始应答，浏览器在后台拉起（任务挂在 app 上，不被垃圾回收）。
+        # 只拉起、不开标签页：第一条用到页面的命令才在它自己的会话里开
+        app["initial_launch"] = asyncio.create_task(app_state.STATE.initial_launch())
 
     _log(f"服务已启动 → http://127.0.0.1:{port}")
     _log(f"目标地址: {cfg.base_url} | 模式: "

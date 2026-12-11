@@ -12,6 +12,9 @@
   关闭没关干净、服务退出时都按登记回收——登记在案才回收，绝不按名全局查杀。
 - 并发模型：命令批按会话加锁（跨会话并行、同会话串行）；操作目标页由 proxy 的
   contextvar router 决定，这里只做会话与页键的登记。
+- 会话登记不建页：连接 / 启动只把浏览器备好，第一条用到页面的命令才在会话自己的
+  context 里开标签页（ensure_page）。用户指定了已有标签页（adopt_tab）就直接用它，
+  一个新页都不开。
 """
 from __future__ import annotations
 
@@ -28,7 +31,10 @@ from . import user_data
 from .config import ATTACH, Config, displayless_reason
 from .logs import service as _log   # 服务日志：stdout + 全生命周期日志文件（单点实现在 logs）
 from .proxy import BrowserProxy
-from .utils import BROWSER_STOP_SEC, SHUTDOWN_LOCK_WAIT_SEC
+# Session / DEFAULT_SESSION / SessionPages 定义在 session_pages：这里原样再导出，
+# app_state.Session、app_state.DEFAULT_SESSION 仍是它们的正式入口
+from .session_pages import DEFAULT_SESSION, Session, SessionPages  # noqa: F401
+from .utils import BROWSER_STOP_SEC, SHUTDOWN_LOCK_WAIT_SEC, failure_reason
 
 
 def _env_int(name: str, default: int) -> int:
@@ -47,36 +53,19 @@ IDLE_SHUTDOWN_SEC = _env_int("BROWSER_AGENT_IDLE_SHUTDOWN_SEC", 900)
 # /session/stop 与全局空闲回收管）。批完成后事件驱动扫描（节流），心跳兜底。
 TAB_IDLE_SEC = _env_int("BROWSER_AGENT_TAB_IDLE_SEC", 1800)
 
-DEFAULT_SESSION = "default"
+
+class BatchPermit:
+    """session_batch 的结果：真值 = 持有会话锁、可以执行；假值带一句原因
+    （`error`），调用方原样回给请求方。"""
+
+    def __init__(self, error: str = ""):
+        self.error = error
+
+    def __bool__(self) -> bool:
+        return not self.error
 
 
-class Session:
-    """一个会话 = page 集 + 自己的 active tab + context 归属模式。
-
-    context_mode：
-    - "isolated"：独占一个 browser context（cookie/storage 与他人互不干扰）
-    - "user"：落在共享 default context（managed=启动 context；attach=用户真实
-      profile——登录态免费）。关闭时只关自建标签页，绝不 close 共享 context。
-
-    多任务共享同一浏览器实例：命令批**按会话加锁**——不同会话的批真并行
-    （proxy 的 contextvar 标签上下文保证各批路由到各自的页），同一会话内
-    串行（页面状态有序变更）。
-    """
-
-    def __init__(self, sid: str, owner: str = "", tab: str = "default",
-                 context_mode: str = "isolated"):
-        self.sid = sid
-        self.owner = owner
-        self.active_tab = tab      # proxy._pages 中的键（含 sid 前缀）
-        self.context_mode = context_mode
-        self.created_at = time.time()
-        self.last_active = time.time()
-
-    def touch(self):
-        self.last_active = time.time()
-
-
-class AppState:
+class AppState(SessionPages):
     def __init__(self):
         self.proxy: Optional[BrowserProxy] = None
         self.session_id: Optional[str] = None
@@ -132,50 +121,42 @@ class AppState:
         except asyncio.TimeoutError:
             return None
 
-    def resolve_active_tab(self, sess: Session) -> Optional[str]:
-        """会话当前应操作的页键：active_tab 有效则用之，否则回落到名下任一存留页。"""
-        if sess.active_tab in self.proxy._pages:
-            return sess.active_tab
-        return next(iter(self._session_pages(sess.sid)), None)
-
-    def _session_pages(self, sid: str) -> list:
-        """会话名下的页面键：sid 前缀键 + 初始页（default 会话的 'default' / 其余会话的裸 sid 键）。"""
-        if not self.proxy:
-            return []
-        own = [k for k in self.proxy._pages if k.startswith(f"{sid}::")]
-        if sid in self.proxy._pages and sid not in own:
-            own.append(sid)
-        return own
-
     @asynccontextmanager
     async def session_batch(self, sid: str, control: bool = False):
         """命令批/控制操作的会话锁协议：获取 → 锁内重钉 → 保证释放。
 
         control=True 用短时限（忙时拒绝，不被长批卡死）；否则用 QUEUE_TIMEOUT。
-        yield True（持锁）或 False（忙/超时，调用方返回自己的错误报文）。
+        yield BatchPermit：真值 = 持锁、可以执行；假值带一句原因（忙 / 排队超时 / 等锁
+        期间会话被关掉），调用方把 `permit.error` 原样回给请求方。控制操作不因会话
+        已关而拒绝——stop / reset 自己会回「会话不存在或已关闭」。
         """
         timeout = CONTROL_LOCK_TIMEOUT_SEC if control else None
         acquired = await self._acquire_session_lock(sid, timeout_sec=timeout)
         try:
-            if acquired and sid in self.sessions:
-                # 锁内重钉：同会话的前一批可能换了页（new_tab 等），必须以拿锁后
-                # 的会话 active_tab 为准；router 带 sid → dispatch 命名空间生效
-                tab = self.resolve_active_tab(self.sessions[sid])
-                if tab is not None:
+            if acquired is None:
+                yield BatchPermit(self._batch_refusal(sid, control))
+            elif not control and sid not in self.sessions:
+                # 排在 /session/stop 后面拿到锁：会话已经不在了。不放行——没有会话归属的
+                # 命令批会经全局回退值落到别的会话的页上
+                yield BatchPermit(f"会话 '{sid}' 已关闭：等锁期间被 /session/stop 关掉，命令没有执行")
+            else:
+                if sid in self.sessions and self.proxy is not None:
+                    # 锁内重钉：同会话的前一批可能换了页（new_tab 等），必须以拿锁后
+                    # 的会话 active_tab 为准；router 带 sid → dispatch 命名空间生效。
+                    # 会话还没有页也钉上归属：批内随后建的页才知道属于哪个会话
+                    tab = self.resolve_active_tab(self.sessions[sid])
                     self.proxy._begin_batch(sid, tab)
-            yield acquired is not None
+                yield BatchPermit()
         finally:
             if acquired is not None:
                 acquired.release()
 
-    def _session_context(self, sid: str):
-        """会话对应的 browser context（user 模式 / default 会话 = 共享 default context）。"""
-        if not self.proxy:
-            return None
-        sess = self.sessions.get(sid)
-        if sid == DEFAULT_SESSION or (sess and sess.context_mode == "user"):
-            return self.proxy._contexts.get("default")
-        return self.proxy._contexts.get(sid)
+    @staticmethod
+    def _batch_refusal(sid: str, control: bool) -> str:
+        if control:
+            return f"会话 '{sid}' 忙（有命令批在执行），稍后重试"
+        return (f"排队超时：等待会话 '{sid}' 的前一个命令批完成超过 {QUEUE_TIMEOUT_SEC}s"
+                f"（同一会话串行执行；可用 BROWSER_AGENT_QUEUE_TIMEOUT 调整）")
 
     def effective_config(self) -> dict:
         """当前生效的实例级配置：浏览器在跑就是它启动时采用的那一份，否则是服务级
@@ -235,12 +216,13 @@ class AppState:
                         cdp_endpoint=c["cdp_endpoint"],
                         stealth_enabled=c["stealth_enabled"],
                         storage_guard=self.shared_context_refusal,
+                        context_resolver=self.session_context,
                     )
                     await self.proxy.start()
                 except BaseException as e:
                     # 启动失败（附着被拒/端点死/资源不足…）：原因留在运行态，client 的
                     # start 据此如实报告，不必去翻服务日志
-                    self.browser_error = _launch_failure_reason(e)
+                    self.browser_error = failure_reason(e)
                     _log(f"浏览器启动失败: {self.browser_error}")
                     await self._abandon_launch()
                     raise
@@ -275,54 +257,42 @@ class AppState:
 
     def _register_session(self, sid: str, owner: str = "", tab: Optional[str] = None,
                           context_mode: str = "isolated") -> Session:
-        """登记会话。tab 缺省按 context 归属自动探测（歧义场景务必显式传入）。"""
-        ctx = self._session_context(sid)
-        if tab is None:
-            tab = next((k for k, p in self.proxy._pages.items()
-                        if p.context is ctx and self._page_owner(k) in (None, sid)), "default")
+        """登记会话。只登记、不建页：tab 缺省是会话自己那一页的键，页面到第一条用到
+        它的命令才建（ensure_page）。"""
         sess = Session(sid, owner, tab=tab, context_mode=context_mode)
         self.sessions[sid] = sess
         if not self.session_id:
             self.session_id = sid
         return sess
 
-    def _page_owner(self, page_key: str) -> Optional[str]:
-        """页面键归属的会话：'sid::tab' → sid；裸键（default / 会话初始页）→ None（歧义）。"""
-        if "::" in page_key:
-            return page_key.split("::", 1)[0]
-        return None
-
     def shared_context_refusal(self, sid: str) -> Optional[str]:
         """storage 清除类操作（session/refresh、clear_storage）的共享上下文守卫。
 
-        返回拒绝原因；None = 允许。规则：
-        - isolated 会话独占 context → 允许
-        - user 模式（default context）在 attach 下 = 用户真实浏览器 → 拒绝
-        - user 模式在 managed 下与他人（default 会话或其他 user 会话）共享 → 拒绝
-        - user 模式独占（仅 default 会话自身，legacy 单会话用法）→ 允许
+        返回拒绝原因；None = 允许。看的是两件事：会话声明的模式，和这一批的操作目标页
+        实际落在哪个 context——isolated 会话收养或切到 default context 里的一页之后，
+        清的同样是共享上下文。
+        - isolated 会话在自己的 context 里操作 → 允许
+        - 操作目标在 default context 里，attach 下 = 用户真实浏览器 → 拒绝
+        - isolated 会话却操作着 default context 里的一页 → 拒绝（那不是它独占的）
+        - user 会话在 managed 下与他人（default 会话或其他 user 会话）共享 → 拒绝
+        - user 会话独占（仅 default 会话自身，legacy 单会话用法）→ 允许
         """
         sess = self.sessions.get(sid)
-        if not sess or sess.context_mode != "user":
+        if not sess:
             return None
+        declared_shared = sess.context_mode == "user"
+        if not declared_shared and not self.page_in_default_context():
+            return None                 # isolated 会话在自己的 context 里：允许
         if self.proxy is not None and self.proxy._shared_default_context:
             return ("当前会话运行在用户日常浏览器上下文（attach/user），拒绝清除——"
                     "会波及用户真实登录态")
+        if not declared_shared:
+            return ("当前操作目标在共享的 default context 里（收养或切入的页），拒绝清除——"
+                    "会波及同一上下文里的其他会话")
         sharers = sorted(s.sid for s in self.sessions.values() if s.context_mode == "user")
         if len(sharers) > 1:
             return f"default context 由多个会话共享 {sharers}，清除会波及他人"
         return None
-
-    async def _heal_session_page(self, sess: Session) -> None:
-        """user 模式会话的初始页已被关闭时，在共享 default context 内重开（无断点自愈）。"""
-        if sess.context_mode != "user" or not self.proxy:
-            return
-        if sess.active_tab in self.proxy._pages:
-            return
-        ctx = self.proxy._contexts.get("default")
-        if not ctx:
-            return
-        await self.proxy._register_page(ctx, sess.active_tab, label=f"session:{sess.sid}")
-        _log(f"会话 {sess.sid} 初始页已失效，已在 default context 重开")
 
     async def ensure_session(self, sid: str, owner: str = "",
                              context_mode: str = "isolated",
@@ -339,6 +309,7 @@ class AppState:
 
         整个 ensure 阶段计入 inflight：CDP 授权等待可达 120s，关停排水必须看得见
         （所有调用方——run/check/session_start/macro/auth_ensure——由此统一覆盖）。
+        这里只登记会话，不建页：页面到第一条用到它的命令才开（SessionPages.ensure_page）。
         """
         self.inflight += 1
         try:
@@ -350,19 +321,12 @@ class AppState:
         """浏览器此刻在跑（可能随时会变：调用方要么在同一把锁内使用，要么自己容错）。"""
         return self.proxy is not None and self.proxy.is_browser_open()
 
-    def has_live_page(self, sid: str) -> bool:
-        """会话的当前页还在不在。浏览器刚被回收 / 页面已关时为 False——调用方按
-        「无可用页面」如实返回，而不是对着 None 取属性砸成 500。"""
-        sess = self.sessions.get(sid)
-        return bool(sess and self.browser_usable() and sess.active_tab in self.proxy._pages)
-
     async def _ensure_session_inner(self, sid: str, owner: str = "",
                                     context_mode: str = "isolated",
                                     launch: Optional[dict] = None) -> tuple:
-        # 快路径：浏览器在跑、会话已在。绝大多数请求到这里就返回，不进登记锁
-        if self.has_live_page(sid):
-            sess = self.sessions[sid]
-            await self._heal_session_page(sess)
+        # 快路径：浏览器在跑、会话已登记。绝大多数请求到这里就返回，不进登记锁
+        sess = self.sessions.get(sid)
+        if sess and self.browser_usable():
             sess.touch()
             return sess, False, False
 
@@ -371,8 +335,8 @@ class AppState:
         # 会话被 /session/stop 关掉、空闲回收）——拿到的就是一个已被丢弃的实例。
         # 同 sid 并发首请求也由此只建一次会话。
         async with self._registry_lock:
-            if self.has_live_page(sid):  # 双检：等锁期间可能已被并发请求建好
-                sess = self.sessions[sid]
+            sess = self.sessions.get(sid)
+            if sess and self.browser_usable():  # 双检：等锁期间可能已被并发请求建好
                 sess.touch()
                 return sess, True, False
             # 「传入的实例级配置是否生效」在拉起浏览器的地方（锁内）判定，不看调用前的快照：
@@ -382,54 +346,43 @@ class AppState:
                 # 冷启动成功时 default 会话已由 ensure_proxy 登记好；此时会话表一定与
                 # 当前这个浏览器实例一致——之后不会再有别的请求能把它换掉（锁内）
                 sess = self.sessions[sid]
-                await self._heal_session_page(sess)
                 sess.touch()
                 return sess, False, applied
 
-            if sid == DEFAULT_SESSION:
-                # default 的 context 由浏览器启动时创建，这里只补登记（浏览器刚重启等场景）
-                sess = self._register_session(sid, owner, context_mode="user")
-                await self._heal_session_page(sess)
-                return sess, True, applied
-
-            if context_mode == "user":
-                res = await self.proxy.new_shared_session(sid)
-                if not res.get("ok", True):
-                    return None, False, applied
-                sess = self._register_session(sid, owner, tab=sid, context_mode="user")
-                return sess, True, applied
-
-            # 新会话：在共享浏览器上开隔离 context（独立 cookie/storage）
-            res = await self.proxy.new_isolated_session(sid)
-            if not res.get("ok", True):
-                return None, False, applied
-            sess = self._register_session(sid, owner, tab=sid, context_mode="isolated")
+            # 登记会话不建页、不建 context：第一条用到页面的命令才开（ensure_page）。
+            # default 会话恒为 user 模式（落在浏览器自带的 default context 上）
+            sess = self._register_session(
+                sid, owner, context_mode="user" if context_mode == "user" or sid == DEFAULT_SESSION
+                else "isolated")
             return sess, True, applied
 
     def switch_to_session(self, sid: str) -> bool:
-        """把本任务上下文的操作目标切到该会话的 tab（命令执行前调用）。
+        """把会话设为当前会话（session_id、活跃时间），有页的话同时把本任务上下文的
+        操作目标切到它的页（命令执行前调用）。
 
-        实际页路由由 proxy 的 contextvar 完成（每个命令批任务独立），这里只做
-        校验与会话回落；并发批互不影响。
+        实际页路由由 proxy 的 contextvar 完成（每个命令批任务独立），这里只做校验与
+        会话回落；并发批互不影响。返回值只说明路由装没装上：会话还没有页面时为 False
+        ——不是错误，页面由命令批在用到时再开（见 ensure_page）。
         """
         sess = self.sessions.get(sid)
         if not sess or not self.proxy:
             return False
+        self.session_id = sid
+        sess.touch()
         tab = self.resolve_active_tab(sess)
         if tab is None:
             return False
         sess.active_tab = tab
         self.proxy._begin_batch(sid, tab)
-        sess.touch()
-        self.session_id = sid
         return True
 
     async def close_session(self, sid: str, shutdown_if_last: bool = True) -> dict:
         """关闭单个会话（只关自己名下的页面/context，不动其他会话）。
 
-        - isolated 会话：close 自己的 context（其下页面随之关闭）
-        - user 会话 / default 会话：只关自建标签页，绝不 close 共享 default context；
-          attach 模式下它就是用户的日常浏览器 profile
+        - 名下的自建页全部关闭，不论它开在哪个 context；isolated 会话的 context 与批内
+          建的 context 随之 close
+        - 收养的用户标签页只取消注册（别的会话还在用则留着），绝不关闭；共享的 default
+          context 绝不 close——attach 模式下它就是用户的日常浏览器 profile
         - 最后一个会话关闭且 shutdown_if_last：managed 关浏览器；attach 断开连接
           （用户浏览器保持运行）。attach 的空闲回收传 False——清标签页但连接永驻
         """
@@ -439,40 +392,31 @@ class AppState:
             return {"ok": True, "closed": sid, "note": "会话不存在或已关闭"}
         # 只操作进入时捕获的那个浏览器实例：中途浏览器被别的路径回收，下面这些关闭
         # 最多是无害的空操作，不会对着已丢弃的实例取属性
-        shared = sess.context_mode == "user"
-        pages = proxy._pages
-        adopted = proxy._adopted_tabs
-        if shared:
-            for key in self._session_pages(sid):
-                if key in adopted:
-                    # 用户收养的标签页：只取消注册，绝不当用户的页关掉
-                    pages.pop(key, None)
-                    adopted.discard(key)
-                    proxy._purge_tab_state(key)
-                    continue
-                page = pages.pop(key, None)
-                proxy._purge_tab_state(key)
-                if page is not None:
-                    try:
-                        await page.close()
-                    except Exception:
-                        pass
-        else:
-            ctx = proxy._contexts.get(sid)
-            if ctx:
-                # context.close() 自动关闭其下全部 page；注册表按 context 归属清理
-                for key in [k for k, p in list(pages.items()) if p.context is ctx]:
-                    pages.pop(key, None)
-                    proxy._purge_tab_state(key)
+        pages, adopted = proxy._pages, proxy._adopted_tabs
+        # 收养的用户标签页：只取消注册（撤下端口防护），绝不当用户的页关掉。别的会话
+        # 还把它当操作目标（跨会话收养了同一个页）时留着，由最后一个用它的会话来放
+        for key in set(self._session_pages(sid)) | {sess.active_tab}:
+            if key in adopted and not any(s.active_tab == key for s in self.sessions.values()):
+                await proxy._unregister_page(key, close=False)
+        # 自建页：名下每一页都关，不管它开在哪个 context——收养了用户标签页之后 new_tab
+        # 开出来的页落在共享 default context 里，只关自己 context 的话它会留在用户的浏览器里
+        for key in self._session_pages(sid):
+            if key in adopted:
+                continue            # 别的会话还在用的收养页：原样留着
+            page = pages.pop(key, None)
+            proxy._purge_tab_state(key)
+            if page is not None:
                 try:
-                    await ctx.close()
+                    await page.close()
                 except Exception:
                     pass
-                proxy._contexts.pop(sid, None)
-        # 批内 new_isolated_session 建的 context（键为 sid::name）一并回收，防泄漏
-        for ck in [k for k in list(proxy._contexts)
-                   if k.startswith(BrowserProxy.tab_key(sid, ""))]:
-            ctx = proxy._contexts.pop(ck)
+        # 自己的 context（isolated 会话）与批内 new_isolated_session 建的 context（键为
+        # sid::name）一并回收，防泄漏；共享的 default context 绝不 close
+        own = [proxy._contexts.pop(sid, None)] if sess.context_mode == "isolated" else []
+        own += [proxy._contexts.pop(ck) for ck in list(proxy._contexts)
+                if ck.startswith(BrowserProxy.tab_key(sid, ""))]
+        for ctx in filter(None, own):
+            # context.close() 自动关闭其下全部页面；注册表按 context 归属清理
             for key in [k for k, p in list(pages.items()) if p.context is ctx]:
                 pages.pop(key, None)
                 proxy._purge_tab_state(key)
@@ -487,21 +431,30 @@ class AppState:
         return {"ok": True, "closed": sid}
 
     async def reset_session_page(self, sid: str) -> str:
-        """重置会话页面：当前会话 context 内新开 page（替换 active tab）。"""
+        """重置会话页面：在会话的 context 里新开一页替换当前操作目标（旧的自建页关掉）。"""
         sess = self.sessions.get(sid)
         if not self.proxy or not sess:
             return "会话不存在"
-        ctx = self.proxy._contexts.get(
-            "default" if sess.context_mode == "user" else sid)
+        ctx = await self.session_context(sid)
         if not ctx:
             return "会话上下文不存在"
-        old = self.proxy._pages.get(sess.active_tab)
-        await self.proxy._register_page(ctx, sess.active_tab, label=f"session:{sid}")
-        if old:
+        current = self.resolve_active_tab(sess)
+        if current is not None and current in self.proxy._adopted_tabs:
+            # 当前操作的是收养的用户标签页：不关它。别的会话还在用它时连注册都留着
+            # （撤掉的话对方脚下的页就没了）；没人用了才取消注册。重置落在会话自己
+            # 新开的一页上
+            if not any(s.active_tab == current for s in self.sessions.values() if s.sid != sid):
+                await self.proxy._unregister_page(current, close=False)
+            current = None
+        key = current or sess.home_tab
+        old = self.proxy._pages.get(key)
+        await self.proxy._register_page(ctx, key, label=f"session:{sid}")
+        if old is not None:
             try:
                 await old.close()
             except Exception:
                 pass
+        sess.active_tab = key
         sess.touch()
         _log(f"会话 {sid} 页面已重置")
         return ""
@@ -570,13 +523,16 @@ class AppState:
         """
         if TAB_IDLE_SEC <= 0 or not self.proxy or not self.proxy.is_browser_open():
             return []
-        protected = {s.active_tab for s in self.sessions.values()}
+        active_tabs = {s.active_tab for s in self.sessions.values()}
+        protected = set(active_tabs)
         for sid, lock in self._session_locks.items():
             if sid != exclude_sid and lock.locked():
                 # 裸 sid 键（会话初始页）与 sid:: 前缀键都算该会话名下
                 protected.update(k for k in self.proxy._pages
                                  if k == sid or self.proxy.tab_owner(k) == sid)
-        return await self.proxy.close_idle_tabs(TAB_IDLE_SEC, protected)
+        # 收养页只要没有会话再把它当操作目标，就是没人用了：到点只取消注册（不关页）
+        releasable = self.proxy._adopted_tabs - active_tabs
+        return await self.proxy.close_idle_tabs(TAB_IDLE_SEC, protected, releasable)
 
     async def _auto_save_state(self) -> None:
         """关浏览器前保存活跃会话（storage_state 需活跃 context）。安全边界：活跃页位于
@@ -588,24 +544,21 @@ class AppState:
             await self.proxy.save_profile(active)
         _log(f"auto_save 已落盘 state.json{' + profile ' + active if active else ''}")
 
-    async def initial_launch(self, base_url: str) -> None:
-        """启动后自动拉起浏览器并导航到 base_url（避免首个请求白屏）。
+    async def initial_launch(self) -> None:
+        """启动后在后台拉起浏览器（只拉起，不开标签页）。
 
         在后台任务里跑：HTTP 服务先开始应答——浏览器冷启动慢（低配机器上好几秒）不该
         拖住 /status 与维护端点，两个会话同时冷启动时后到的 client 也才能立刻看见
         「已经在跑的那台」。拉起失败不阻断服务：资源允许后首个带会话的请求会自动重试。
         计入 inflight 并与建会话同在登记锁内：关停排水、空闲回收、启动途中来的
         /session/stop 都会等它结束再做决定，不会在半启动的浏览器上各走各的。
+        标签页与首屏导航留给第一条用到页面的命令（ensure_page）：这里替它开出来的
+        那一页，对每个自带会话的请求来说都是多余的一页。
         """
         self.inflight += 1
         try:
             async with self._registry_lock:
                 await self.ensure_proxy()
-                if self.proxy is not None:
-                    try:
-                        await self.proxy.navigate(base_url)
-                    except Exception as e:
-                        _log(f"初始导航失败: {e}")
         except Exception as e:
             if self.maintenance:
                 _log(f"启动拉起被关停中断：{e}")
@@ -694,12 +647,6 @@ async def _acquire_briefly(lock: asyncio.Lock, timeout: float) -> bool:
         return True
     except asyncio.TimeoutError:
         return False
-
-
-def _launch_failure_reason(error: BaseException) -> str:
-    """浏览器启动失败的原因（单行、限长）。空消息的异常以类名代之——原因会进运行态
-    供 client 的就绪等待判断「已经失败、不必再等」，不能是空串。"""
-    return " ".join(str(error).split())[:500] or type(error).__name__
 
 
 # ── 浏览器树的登记与回收（实例记录里的那一棵）──────────────

@@ -276,6 +276,91 @@ def commands_problem(items: list) -> str:
     return ""
 
 
+def failure_reason(error: BaseException) -> str:
+    """异常的单行原因（限长）。空消息的异常以类名代之——它会进运行态 / 日志，
+    供 client 的就绪等待与排障判断「已经失败、不必再等」，不能是空串。"""
+    return " ".join(str(error).split())[:500] or type(error).__name__
+
+
+# ── 哪些命令需要页面 ────────────────────────────────────────────────
+# 分发器认识的每个命令都在两张名单之一：PAGE_ACTIONS 执行之前会话必须有一页可操作
+# （命令批在第一条这样的命令之前为会话开页，见 SessionPages.ensure_page；开不出来就
+# 回「无可用页面」，见 BrowserProxy._dispatch），PAGELESS_ACTIONS 不需要。守卫测试
+# 对着分发器的命令表核对两张名单恰好分完它——新增命令不归类会直接红。
+PAGE_ACTIONS = frozenset({
+    # 导航与页面
+    "navigate", "reload", "go_back", "get_title", "get_url", "eval_js",
+    "screenshot", "clip_screenshot",
+    # 点击 / 输入 / 表单 / 滚动 / 拖拽
+    "click", "click_xy", "click_text", "click_nth", "click_by_id", "hover", "hover_submenu",
+    "type", "fill", "clear", "press_key", "fill_form", "form_analyze",
+    "select", "check", "uncheck", "upload_file", "drag_and_drop", "drag_drop",
+    "scroll", "scroll_to_element", "scroll_until_found",
+    # 等待与断言
+    "wait_for", "wait_for_text", "wait_for_stable", "smart_wait", "watch_for_change",
+    "assert_text", "assert_url", "assert_visible", "assert_value",
+    # DOM 读取
+    "get_text", "get_all_text", "get_attr", "get_count", "get_html", "get_style",
+    "get_bounding_box", "get_value", "is_visible", "is_enabled", "is_checked",
+    # 高级感知
+    "get_a11y_tree", "get_annotated_dom", "get_interactive_elements", "get_page_summary",
+    "get_page_health", "snapshot_dom", "get_dom_diff", "extract",
+    "find_and_act", "detect_captcha", "switch_frame", "list_frames",
+    # 作用在当前页所在 context 上的存储与网络
+    "save_cookies", "load_cookies", "save_storage", "mock_route", "clear_routes",
+    # 登录流程跑在会话自己的页上
+    "ensure_auth",
+})
+
+PAGELESS_ACTIONS = frozenset({
+    # 标签页 / 会话：只动注册表，或者自己建页
+    "new_tab", "new_isolated_session", "new_shared_session", "switch_tab", "close_tab",
+    "list_user_tabs", "adopt_tab",
+    # 只读写文件
+    "list_sites", "read_site", "write_site", "delete_site", "search_local",
+    "has_profile", "list_profiles", "delete_profile", "analyze_network",
+    "wait_for_download",
+    # 没有页面时自己给出明确结果，不值得为它开一个标签页
+    "check_auth", "save_profile", "clear_storage", "get_session_context",
+    "switch_to_main_frame", "wait_ms",
+    # 默认建自己的隔离 context；into="current" 例外，见 command_needs_page
+    "load_profile",
+})
+
+# 执行层的两个宏指令不在分发器里，但同样直接读当前页
+BATCH_MACROS = frozenset({"loop", "multi_page_batch"})
+
+
+def command_needs_page(cmd: dict) -> bool:
+    """这条命令执行之前，会话是否必须已有一页可操作。
+
+    两张名单之外的命令名（拼错的、不认识的）一律算不需要：让分发器去报「未知命令」，
+    不为一个不存在的命令开标签页。load_profile 默认建自己的隔离 context，into="current"
+    注入的却是当前页——这种写法需要页面。
+    """
+    action = cmd.get("action", "")
+    if action == "load_profile":
+        return cmd.get("into", "new") == "current"
+    return action in PAGE_ACTIONS or action in BATCH_MACROS
+
+
+_NO_PAGE_ERROR = "无可用页面：会话还没有可操作的页面（浏览器未连接、建页失败，或页面已被关闭）"
+_NO_PAGE_HINT = ("页面由命令批在第一条用到它的命令之前自动创建；反复出现时查看 /status 的 "
+                 "browser_active 与 browser_error")
+_ADOPT_FAILED_ERROR = ("无可用页面：本批的 adopt_tab 没有指认到标签页，同一批里后面用到页面的"
+                       "命令不执行，也不另开标签页")
+_ADOPT_FAILED_HINT = ("先看 adopt_tab 那一步的报文：candidates / tabs 里是可以指认的标签页；"
+                      "换 index 或更具体的关键词重新发一批")
+
+
+def no_page_result(adopt_failed: bool = False) -> dict:
+    """「无可用页面」的失败结果。分发器的兜底与执行层（宏指令、收养失败后的命令）共用
+    同一句话，调用方在任一路径上看到的都是同一种报文。"""
+    if adopt_failed:
+        return {"success": False, "error": _ADOPT_FAILED_ERROR, "ai_hint": _ADOPT_FAILED_HINT}
+    return {"success": False, "error": _NO_PAGE_ERROR, "ai_hint": _NO_PAGE_HINT}
+
+
 # ── 关停时限（服务 / client / cleanup 三处同源，杜绝"魔法余量"各自漂移）──────
 # 服务端关停排水上限：等在途命令批收尾的最长时间
 SERVER_DRAIN_SEC = 10

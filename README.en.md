@@ -37,7 +37,8 @@ browser-agent service (resident aiohttp: resource preflight / batch queueing / i
    └─ attach mode: CDP-attached to the user's daily browser
         ├─ context=user sessions — real profile, login state for free
         ├─ context=isolated sessions — incognito isolation
-        └─ minimal intrusion: never touches user tabs; closes only its own
+        └─ minimal intrusion: connecting opens no tab; user tabs stay untouched
+           unless the user asks for one (adopt_tab); closes only its own
 ```
 
 **Three-tier degradation** — fall back level by level, never a dead end:
@@ -110,7 +111,7 @@ browser-agent-client find-url --since 7d --sort visits # most-visited sites this
 | --- | --- |
 | Three-tier perception | Semantic → structural → precise primitives, with suggested fallbacks on failure |
 | One browser, many sessions | Single Chromium, N isolated contexts; **command batches from different sessions run in parallel** (a contextvar routes each batch to its own page), serialized within a session (`BROWSER_AGENT_QUEUE_TIMEOUT` caps waiting); reclaimed automatically once every session is idle |
-| Attach to the daily browser | CDP-attach the user's daily browser (any Chromium-based browser): login state for free, real fingerprint, stealth auto-disabled; minimal-intrusion contract (never touches user tabs, never clears user storage, no focus stealing); no fixed-port scanning, hard errors instead of silently switching browsers, never switches target mid-run (process-level pin, case-insensitive volume normalisation); failures sorted into four classes (switch off / port not listening / unreadable / corrupt file), each with its remedy — when the browser is not running, the agent opens it first and retries; a visible hint while waiting for authorization; off-list browsers via `attach --probe` (scoped discovery) |
+| Attach to the daily browser | CDP-attach the user's daily browser (any Chromium-based browser): login state for free, real fingerprint, stealth auto-disabled; minimal-intrusion contract (connecting opens no tab; user tabs stay untouched unless the user asks for one — `adopt_tab`; user storage is never cleared; no focus stealing); no fixed-port scanning, hard errors instead of silently switching browsers, never switches target mid-run (process-level pin, case-insensitive volume normalisation); failures sorted into four classes (switch off / port not listening / unreadable / corrupt file), each with its remedy — when the browser is not running, the agent opens it first and retries; a visible hint while waiting for authorization; off-list browsers via `attach --probe` (scoped discovery) |
 | Auth profiles | Named login state on disk (Playwright storageState + rule: `url_pattern` / `js` / `cookie_exists`); `ensure_auth` reuses when valid, re-runs your login commands when stale; credentials never leave files/logs |
 | Site experience | Per-domain operating knowledge (platform traits / proven patterns / known pitfalls, date-stamped); navigations hint at existing entries; `read_site` / `write_site` close the loop in-band; reused across sessions |
 | Local browser search | `find-url` / `search_local`: search local browser **bookmarks + history** (intranet systems, pages you visited before); multi-browser multi-profile, time windows / visit-count sorting; purely local and read-only |
@@ -172,7 +173,7 @@ Copy `config.example.yaml` to `browser_agent.yaml` in `~/.browser-agent/` (the g
 | `BROWSER_AGENT_MAX_LOAD` | unchecked | 1-min loadavg ceiling; refuse to start above it |
 | `BROWSER_AGENT_QUEUE_TIMEOUT` | 600 | Max seconds a command batch waits in queue (0 = unlimited) |
 | `BROWSER_AGENT_IDLE_SHUTDOWN_SEC` | 900 | Reclaim after all sessions idle this long (0 = disable, effective immediately): managed closes the browser; attach closes own tabs but **keeps the connection** (reconnecting needs user re-authorization) |
-| `BROWSER_AGENT_TAB_IDLE_SEC` | 1800 | Close self-created tabs idle this long (0 = disable); adopted tabs, each session's active tab, and pages of sessions with an in-flight batch are never reclaimed; swept event-driven after each batch (throttled) with a heartbeat backstop |
+| `BROWSER_AGENT_TAB_IDLE_SEC` | 1800 | Close self-created tabs idle this long (0 = disable); each session's active tab and pages of sessions with an in-flight batch are never reclaimed; an adopted user tab that no session uses any more is only unregistered, never closed; swept event-driven after each batch (throttled) with a heartbeat backstop |
 | `BROWSER_AGENT_REPORT_DIR` | repo temp/ (cwd temp/ once installed) | Output directory for reports / screenshots / clip screenshots (always returned as absolute paths) |
 | `BROWSER_AGENT_LOG_LEVEL` | INFO | Log level of the full-lifecycle service log (DEBUG / INFO / WARNING / ERROR / CRITICAL; logs live in `~/.browser-agent/logs/server-<PORT>.log`, one per instance) |
 | `BROWSER_AGENT_CONFIG` | — | Override config file path |

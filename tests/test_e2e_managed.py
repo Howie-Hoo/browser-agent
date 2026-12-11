@@ -9,6 +9,7 @@
 import json
 import os
 import sys
+import time
 
 import pytest
 
@@ -17,7 +18,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 pytestmark = pytest.mark.skipif(not os.getenv("RUN_E2E"), reason="需要 RUN_E2E=1（真实浏览器）")
 
 from e2e_helpers import (Service, fresh_home, cleanup_home, start_page_server,  # noqa: E402
-                         ok_step, wait_active_batches)
+                         ok_step, wait_active_batches, launched_service)
 
 PAGE_PORT = 18701
 SVC_PORT = 18702
@@ -265,8 +266,9 @@ def test_profile_roundtrip(svc, pages):
         {"action": "delete_profile", "name": "e2e-nav"},
     ], sid="prof-e2e-nav")
     assert r2["ok"], [s.get("error") for s in r2["steps"] if not s["ok"]]
-    # 步骤 0 是空白页触发的自动导航；1 = load_profile，2 = get_url（读的是 profile 那个新页）
-    assert ok_step(r2, 2)["url"].rstrip("/") == f"{pages}/second"
+    # get_url 读的是 load_profile 刚开的那个页（它已经导航到 origin，不是空白页，不触发自动导航）
+    assert [st["action"] for st in r2["steps"]] == ["load_profile", "get_url", "delete_profile"]
+    assert ok_step(r2, 1)["url"].rstrip("/") == f"{pages}/second"
     svc.post("/session/stop", {"session_id": "prof-e2e-nav"})
 
 
@@ -633,6 +635,61 @@ def test_concurrent_site_writes(svc, pages):
     content = next(s for s in r["steps"] if s["action"] == "read_site")["data"]["content"]
     assert content.count("并发条目") == 20, f"条目数 {content.count('并发条目')} ≠ 20（写入丢失/损坏）"
     assert svc.run([{"action": "delete_site", "domain": "parallel.test"}])["ok"]
+
+
+# ── 惰性建页：启动不开标签页，第一条用到页面的命令才开 ──────────────
+
+LAZY_SVC_PORT = 18703
+
+
+def _wait_browser_active(s: Service, timeout: float = 30.0) -> dict:
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        st = s.get("/status")
+        if st.get("browser_active"):
+            return st
+        time.sleep(0.2)
+    raise AssertionError(f"浏览器未在 {timeout:.0f}s 内就绪：{st}")
+
+
+def _open_tabs(s: Service, sid: str) -> list:
+    """服务此刻注册着的全部页面键（经不用页的 get_session_context 读，它自己不会开页）。"""
+    return ok_step(s.run([{"action": "get_session_context"}], sid=sid), 0)["open_tabs"]
+
+
+def test_starting_the_service_opens_no_tab(pages):
+    """managed 启动：浏览器起来了，但一个标签页都没有。只用得到文件的命令批照样不开。"""
+    with launched_service(LAZY_SVC_PORT, pages, prefix="ba-lazy-start-") as s:
+        st = _wait_browser_active(s)
+        assert st["current_url"] is None                     # 浏览器在跑，没有任何页面
+        assert s.run([{"action": "list_sites"}], sid="lazy-quiet")["ok"]
+        assert _open_tabs(s, "lazy-quiet") == []
+        listed = ok_step(s.run([{"action": "list_user_tabs"}]), 0)
+        assert listed["count"] == 0 and listed["tabs"] == []  # default context 里没有页
+
+
+def test_the_first_page_command_opens_exactly_one_tab(pages):
+    with launched_service(LAZY_SVC_PORT, pages, prefix="ba-lazy-first-") as s:
+        r = s.run([{"action": "get_title"}, {"action": "get_url"}], sid="lazy-work")
+        assert r["ok"], [st.get("error") for st in r["steps"] if not st["ok"]]
+        # 第一步是空白页的自动导航；整个浏览器里只有这一页
+        assert [st["action"] for st in r["steps"]] == ["navigate", "get_title", "get_url"]
+        assert ok_step(r, 2)["url"].rstrip("/") == pages
+        assert _open_tabs(s, "lazy-work") == ["lazy-work"]
+        # 同一会话的下一个批：接着用这一页，不再导航
+        again = s.run([{"action": "get_url"}], sid="lazy-work")
+        assert [st["action"] for st in again["steps"]] == ["get_url"]
+        assert ok_step(again, 0)["url"].rstrip("/") == pages
+        assert _open_tabs(s, "lazy-work") == ["lazy-work"]
+
+
+def test_new_tab_as_the_first_command_opens_that_tab_only(pages):
+    """批里自己开页的命令排在最前面时，会话不再另开「自己那一页」。"""
+    with launched_service(LAZY_SVC_PORT, pages, prefix="ba-lazy-tab-") as s:
+        r = s.run([{"action": "new_tab", "name": "work"},
+                   {"action": "navigate", "url": pages}], sid="lazy-tab")
+        assert r["ok"], [st.get("error") for st in r["steps"] if not st["ok"]]
+        assert _open_tabs(s, "lazy-tab") == ["lazy-tab::work"]
 
 
 def test_shutdown_drains_inflight_batch(pages):

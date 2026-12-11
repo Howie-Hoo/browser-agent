@@ -73,7 +73,7 @@ async def handle_macro_run(request: web.Request) -> web.Response:
         return json_response({"ok": False, "error": f"浏览器启动失败: {e}"})
     async with app_state.STATE.session_batch(sid) as ok:
         if not ok:
-            return json_response({"ok": False, "error": f"排队超时：等待会话 '{sid}' 的前一个命令批（{app_state.QUEUE_TIMEOUT_SEC}s）"})
+            return json_response({"ok": False, "error": ok.error})   # 排队超时 / 等锁期间会话被关掉
         try:
             report = await executor.execute_commands(app_state.STATE.macros[name], report_dir(), session_id=sid)
         except Exception:
@@ -82,7 +82,8 @@ async def handle_macro_run(request: web.Request) -> web.Response:
 
 async def handle_status(request: web.Request) -> web.Response:
     browser_active = app_state.STATE.proxy is not None and app_state.STATE.proxy.is_browser_open()
-    page_url = app_state.STATE.proxy.current_url if browser_active else None
+    # 浏览器连着但还没有任何会话开过页时为 null（标签页到用的时候才开）
+    page_url = (app_state.STATE.proxy.current_url or None) if browser_active else None
     try:
         sites = site_patterns.list_patterns()
     except Exception:
@@ -193,8 +194,7 @@ async def handle_session_reset(request: web.Request) -> web.Response:
     sid = str(body.get("session_id") or app_state.DEFAULT_SESSION)
     async with app_state.STATE.session_batch(sid, control=True) as ok:
         if not ok:
-            return json_response({"ok": False,
-                          "error": f"会话 '{sid}' 忙（有命令批在执行），稍后重试"})
+            return json_response({"ok": False, "error": ok.error})   # 会话忙
         try:
             err = await app_state.STATE.reset_session_page(sid)
             if err:
@@ -210,8 +210,7 @@ async def handle_session_stop(request: web.Request) -> web.Response:
     sid = str(body.get("session_id") or app_state.DEFAULT_SESSION)
     async with app_state.STATE.session_batch(sid, control=True) as ok:
         if not ok:
-            return json_response({"ok": False,
-                          "error": f"会话 '{sid}' 忙（有命令批在执行），稍后重试"})
+            return json_response({"ok": False, "error": ok.error})   # 会话忙
         try:
             res = await app_state.STATE.close_session(sid)
             res["message"] = "会话已关闭" + ("，浏览器随之关闭（最后一个会话）" if res.get("browser_shutdown") else "，浏览器仍在运行（其他会话活跃）")
@@ -228,17 +227,19 @@ async def handle_session_refresh(request: web.Request) -> web.Response:
         proxy = app_state.STATE.proxy
         if not proxy or sid not in app_state.STATE.sessions or not app_state.STATE.switch_to_session(sid):
             return json_response({"ok": False, "error": "无活跃页面"})
-        refusal = app_state.STATE.shared_context_refusal(sid)
-        if refusal:
-            return json_response({
-                "ok": False,
-                "error": refusal,
-                "ai_hint": "需要干净环境时改用隔离会话（session/start 传 context=isolated）",
-            })
         async with app_state.STATE.session_batch(sid, control=True) as ok:
             if not ok:
-                return json_response({"ok": False,
-                              "error": f"会话 '{sid}' 忙（有命令批在执行），稍后重试"})
+                return json_response({"ok": False, "error": ok.error})
+            # 守卫在锁内做：拿到锁之前，这个会话的操作目标可能已经被它自己的前一批换掉
+            # （比如换成了收养的用户标签页）——按换掉之后的页判，才拦得住对用户日常
+            # 浏览器上下文的清除
+            refusal = app_state.STATE.shared_context_refusal(sid)
+            if refusal:
+                return json_response({
+                    "ok": False,
+                    "error": refusal,
+                    "ai_hint": "需要干净环境时改用隔离会话（session/start 传 context=isolated）",
+                })
             await proxy._clear_live_storage()
             app_state.STATE.sessions[sid].touch()
             _log(f"会话 {sid} 已刷新（cookies + storage 已清除）")
@@ -277,21 +278,10 @@ async def handle_run(request: web.Request) -> web.Response:
         return json_response({"success": False, "ok": False, "error": f"浏览器启动失败: {e}"})
     async with app_state.STATE.session_batch(sid) as ok:
         if not ok:
-            return json_response({
-                "success": False, "ok": False,
-                "error": f"排队超时：等待会话 '{sid}' 的前一个命令批完成超过 {app_state.QUEUE_TIMEOUT_SEC}s"
-                         f"（同一会话串行执行；可用 BROWSER_AGENT_QUEUE_TIMEOUT 调整）",
-            })
-        # 锁内重钉已由 session_batch 完成（前一批可能换了页）；
-        # 页面全失效时报无可用页面
-        if not app_state.STATE.has_live_page(sid):
-            return json_response({"success": False, "ok": False, "error": f"会话 '{sid}' 无可用页面"})
-        # 若页面空白且无 navigate 指令则自动导航
+            return json_response({"success": False, "ok": False, "error": ok.error})   # 排队超时 / 等锁期间会话被关掉
+        # 锁内重钉已由 session_batch 完成（前一批可能换了页）。页面不在这里开：
+        # 执行层到第一条用到页面的命令才在会话里开页，空白页的自动导航也在那里做
         try:
-            has_nav = any(c.get("action") == "navigate" for c in commands)
-            if not has_nav and app_state.STATE.proxy.current_url in ("about:blank", ""):
-                commands = [{"action": "navigate", "url": app_state.STATE.effective_config()["base_url"]}] + commands
-
             report = await executor.execute_commands(
                 commands, report_dir(),
                 compact=body.get("compact", False),
@@ -317,12 +307,14 @@ async def handle_check(request: web.Request) -> web.Response:
         return json_response({"success": False, "ok": False, "error": f"浏览器启动失败: {e}"})
     async with app_state.STATE.session_batch(sid) as ok:
         if not ok:
-            return json_response({"success": False, "ok": False,
-                          "error": f"排队超时：等待会话 '{sid}' 的前一个命令批（{app_state.QUEUE_TIMEOUT_SEC}s）"})
-        if not app_state.STATE.has_live_page(sid):
-            return json_response({"success": False, "ok": False, "error": f"会话 '{sid}' 无可用页面"})
+            return json_response({"success": False, "ok": False, "error": ok.error})
         try:
-            if app_state.STATE.proxy.current_url in ("about:blank", ""):
+            # 检验要读页面：会话还没有页就在这里开（空白页先导航到 base_url）
+            sess = app_state.STATE.sessions.get(sid)
+            tab = await app_state.STATE.ensure_page(sess) if sess is not None else None
+            if tab is None:
+                return json_response({"success": False, "ok": False, "error": f"会话 '{sid}' 无可用页面"})
+            if app_state.STATE.page_is_blank(tab):
                 await app_state.STATE.proxy.navigate(app_state.STATE.effective_config()["base_url"])
             report = await executor.execute_check(check_type, report_dir(), session_id=sid)
             return json_response(report)
@@ -394,8 +386,11 @@ async def handle_auth_ensure(request: web.Request) -> web.Response:
         return json_response({"ok": False, "error": f"浏览器启动失败: {e}"})
     async with app_state.STATE.session_batch(sid) as ok:
         if not ok:
-            return json_response({"ok": False, "error": f"排队超时：等待会话 '{sid}' 的前一个命令批（{app_state.QUEUE_TIMEOUT_SEC}s）"})
-        if not app_state.STATE.has_live_page(sid):
+            return json_response({"ok": False, "error": ok.error})
+        # 登录流程在会话自己的页上跑：还没有页就在这里开
+        sess = app_state.STATE.sessions.get(sid)
+        tab = await app_state.STATE.ensure_page(sess) if sess is not None else None
+        if tab is None:
             return json_response({"ok": False, "error": f"会话 '{sid}' 无可用页面"})
         res = await app_state.STATE.proxy.ensure_auth(
             body.get("profile"), body.get("login_commands"), body.get("into", "new")

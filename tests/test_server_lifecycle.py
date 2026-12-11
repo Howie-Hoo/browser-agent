@@ -591,20 +591,6 @@ def test_status_reports_the_config_of_the_running_browser(monkeypatch, fresh_sta
     assert out["base_url"] == fresh_state.config["base_url"]
 
 
-def test_auto_navigation_follows_the_running_browser(monkeypatch, fresh_state):
-    """请求带入的地址只作用于那一次冷启动——之后的自动导航跟着当前这个浏览器走，
-    服务级配置不被改写。"""
-    fresh_state.proxy = _FakeProxy()
-    fresh_state.browser_config = {**fresh_state.config, "base_url": "http://launched.example"}
-    captured = []
-    monkeypatch.setattr(routes, "report_dir", lambda: "/tmp")
-    monkeypatch.setattr(executor, "execute_commands", _capture(captured))
-    asyncio.run(routes.handle_run(_FakeReq({"commands": [{"action": "get_title"}]})))
-    assert captured[0][0][0] == {"action": "navigate", "url": "http://launched.example"}
-    assert captured[0][0][1] == {"action": "get_title"}       # 原命令跟在自动导航之后
-    assert fresh_state.config["base_url"] != "http://launched.example"
-
-
 def _capture(sink):
     async def _execute(commands, *args, **kwargs):
         sink.append((list(commands), args, kwargs))
@@ -665,26 +651,26 @@ def test_shutdown_retry_while_draining_does_not_schedule_a_second_shutdown(monke
 
 # ── 关浏览器与会话创建的交错：同一把登记锁，不留「实例被丢掉、还有人拿着它」的窗口 ──
 
-class _SlowContextProxy(_FakeProxy):
-    """建隔离 context 很慢（真实场景几十到几百毫秒）：给别的任务留出插进来的时间。"""
-
-    async def new_isolated_session(self, name):
-        await asyncio.sleep(0.05)
-        self._contexts[name] = object()
-        return {"ok": True, "name": name}
+def _slow_ensure_proxy(monkeypatch, fresh_state, delay: float = 0.05) -> None:
+    """把冷启动换成一个慢动作：真实的冷启动（Chromium 起来 / attach 等用户点授权）会让出
+    事件循环几十毫秒到两分钟，别的任务正是在这段时间里插进来。"""
+    async def _slow(launch=None):
+        await asyncio.sleep(delay)
+        return True
+    monkeypatch.setattr(fresh_state, "ensure_proxy", _slow)
 
 
 def test_closing_the_last_session_while_another_one_is_being_created_keeps_the_browser(monkeypatch, fresh_state):
     """/session/stop 关掉最后一个会话的同一刻，另一个请求正在建新会话：不能把它脚下的
-    浏览器关掉，也不能让它拿着一个已被丢弃的实例（以前是 NoneType 取属性，被当成
-    「浏览器启动失败」报给调用方）。"""
-    proxy = _SlowContextProxy()
+    浏览器关掉，也不能让它拿着一个已被丢弃的实例。"""
+    proxy = _FakeProxy()
     fresh_state.proxy = proxy
     fresh_state._register_session("default", context_mode="user")
+    _slow_ensure_proxy(monkeypatch, fresh_state)
 
     async def _scenario():
         creating = asyncio.ensure_future(fresh_state.ensure_session("newcomer", context_mode="isolated"))
-        await asyncio.sleep(0.01)                      # 它已经进了登记锁、正等着建 context
+        await asyncio.sleep(0.01)                      # 它已经进了登记锁、正在「冷启动」
         closing = await fresh_state.close_session("default")
         sess, created, applied = await creating
         return closing, sess, created
@@ -698,9 +684,10 @@ def test_closing_the_last_session_while_another_one_is_being_created_keeps_the_b
 def test_browser_shutdown_waits_for_a_session_creation_in_progress(monkeypatch, fresh_state):
     """空闲回收 / 关停要关浏览器时，另一个请求正在建会话：等它建完再关——否则那个
     请求拿着的实例会被从脚下抽走。"""
-    proxy = _SlowContextProxy()
+    proxy = _FakeProxy()
     fresh_state.proxy = proxy
     fresh_state._register_session("default", context_mode="user")
+    _slow_ensure_proxy(monkeypatch, fresh_state)
 
     async def _scenario():
         creating = asyncio.ensure_future(fresh_state.ensure_session("newcomer", context_mode="isolated"))
@@ -792,7 +779,7 @@ def test_exit_keeps_the_record_while_a_leftover_is_still_alive(monkeypatch, fres
 
 def test_initial_launch_counts_as_inflight_and_shares_the_registry_lock(monkeypatch, fresh_state):
     """启动后的自动拉起在后台跑，但计入在途、与建会话同一把登记锁：关停排水与空闲回收
-    都看得见它，启动途中来的 /session/stop 会等它结束。"""
+    都看得见它，启动途中来的 /session/stop 会等它结束。只拉起、不开页。"""
     launched = []
 
     class _Navigable(_FakeProxy):
@@ -806,26 +793,27 @@ def test_initial_launch_counts_as_inflight_and_shares_the_registry_lock(monkeypa
         await asyncio.sleep(0.01)
         return True
     proxy = _Navigable()
+    proxy._pages.clear()                            # 与真实 proxy 一致：刚启动的浏览器里没有页
     fresh_state.proxy = proxy
     monkeypatch.setattr(fresh_state, "ensure_proxy", _slow_ensure_proxy)
     fresh_state._register_session("default", context_mode="user")
 
     async def _scenario():
-        starting = asyncio.ensure_future(fresh_state.initial_launch("http://base.example"))
+        starting = asyncio.ensure_future(fresh_state.initial_launch())
         await asyncio.sleep(0)                     # 它拿到了登记锁、正在拉起
         assert fresh_state.inflight == 1           # 关停排水、空闲回收都看得见它
         return await starting
 
     asyncio.run(_scenario())
     assert launched == ["launch"] and fresh_state.inflight == 0
-    assert proxy.navigated == ["http://base.example"]          # 拉起后自动导航到 base_url
+    assert proxy.navigated == [] and proxy._pages == {}        # 启动不开标签页，也不导航
 
 
 def test_initial_launch_failure_does_not_escape(monkeypatch, fresh_state, capsys):
     async def _boom(*args, **kwargs):
         raise RuntimeError("资源预检未通过：可用内存不足")
     monkeypatch.setattr(fresh_state, "ensure_proxy", _boom)
-    asyncio.run(fresh_state.initial_launch("http://base.example"))     # 不抛：服务照常监听
+    asyncio.run(fresh_state.initial_launch())     # 不抛：服务照常监听
     assert "浏览器暂不启动" in capsys.readouterr().out and fresh_state.inflight == 0
 
 
@@ -855,7 +843,7 @@ def test_startup_hook_in_attach_mode_records_the_instance_and_waits_for_a_reques
 
 def test_startup_hook_in_managed_mode_launches_the_browser_in_the_background(monkeypatch, fresh_state) -> None:
     """managed：浏览器在挂在 app 上的后台任务里拉起——钩子返回时它还没开始（HTTP 先
-    开始应答），随后导航到配置的 base_url。"""
+    开始应答）。只拉起：不开标签页、不导航，那些留给第一条用到页面的命令。"""
     fresh_state.config["port"] = _HOOK_PORT
     launched, navigated = [], []
 
@@ -876,7 +864,7 @@ def test_startup_hook_in_managed_mode_launches_the_browser_in_the_background(mon
         await app["initial_launch"]
 
     asyncio.run(_scenario())
-    assert launched == ["launch"] and navigated == ["http://base.example"]
+    assert launched == ["launch"] and navigated == []         # 启动只拉起，不导航
 
 
 def test_heartbeat_sweeps_recycles_then_probes_the_page(monkeypatch, fresh_state, capsys) -> None:
