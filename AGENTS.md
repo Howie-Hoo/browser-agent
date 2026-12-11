@@ -230,6 +230,11 @@ Chrome 实例（`--remote-debugging-port=0` 自管端口），不碰用户日常
   （指向用例的临时 HOME，见 `e2e_helpers.Service` / `run_cli`）；单测里会写报告的入口
   （`/check`）把 `routes.report_dir` 打桩到 `tmp_path`。不设的话，执行报告与截图会攒在
   仓库的 `temp/` 里。
+- **跨任务协作的用例用事件等对方真正到位**（`asyncio.Event`，或等任务进入要测的那个
+  状态之后再动它），不用几毫秒的 `asyncio.sleep` 猜时序：Windows 上 Python ≤ 3.12 的
+  单调时钟分辨率约 15.6 毫秒，短 sleep 一轮事件循环就醒，取消之类的动作会落在没料到的
+  一步上。单个用例跑过 `faulthandler_timeout`（`tests/pytest.ini`，300 秒）时 pytest 把
+  各线程的栈打到 stderr——用例卡住时据此看卡在哪。
 - **手工探针 / 临时验证脚本与用例同一纪律**：pytest 之外起的服务同样要隔离——临时
   `BROWSER_AGENT_HOME` + 显式的非默认端口 + **无头** + 用完即关。会自动拉起服务的子命令
   （`start` / `run` / `check` …）同样要带 `--headless`：漏了它，自动拉起的服务会在桌面

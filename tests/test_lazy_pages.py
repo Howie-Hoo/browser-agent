@@ -961,12 +961,15 @@ def test_the_session_lock_is_released_even_if_the_batch_exit_cleanup_is_cancelle
 
         monkeypatch.setattr(state, "release_adopted_tabs", _slow_release)
 
+        entered = asyncio.Event()
+
         async def _batch():
             async with state.session_batch("s"):
+                entered.set()
                 await asyncio.sleep(3600)       # 一个很长的批
 
         task = asyncio.ensure_future(_batch())
-        await asyncio.sleep(0.01)
+        await entered.wait()                    # 等它真进了批体再取消：取消落在「等会话锁」上会被吞掉
         task.cancel()                           # 批执行中来一次取消
         while not cleaning:
             await asyncio.sleep(0.001)
