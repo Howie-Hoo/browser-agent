@@ -184,7 +184,12 @@ JSON 对象，不认识的字段、类型不对、缺必填字段一律 400，�
 curl -s http://127.0.0.1:7788/status
 curl -s -X POST http://127.0.0.1:7788/run -H "Content-Type: application/json" \
      -d '{"commands":[{"action":"get_title"}]}'
+browser-agent-client run '[{"action":"get_title"}]' --port=7788       # 命令行等价写法（见下方 CLI 补充）
 ```
+
+命令数组里某一条不是命令对象（缺非空字符串 `action`）时，400 报文指明是第几条、哪里
+不对，且不回显请求内容——例如把请求体的形状照搬进了命令数组（`"commands":
+[{"commands": […]}]`）会直接提示「不要再包一层」。
 
 ```text
 GET  /status          健康检查（含 browser_mode / site_patterns（域名+别名）/
@@ -246,6 +251,11 @@ CLI 补充：
 browser-agent-client find-url [关键词…] [--only bookmarks|history] [--browser <名>]
                                [--limit N] [--since 1d|7h|YYYY-MM-DD] [--sort recent|visits]
 browser-agent-client attach --probe <应用数据根目录下的文件夹>   # 清单外浏览器受控探测
+browser-agent-client run '<命令数组的JSON | JSON文件路径>' --port 7788
+                       # 执行命令批：入参直接是 [{"action": …}, …]，或单条 {"action": …}
+                       # 不要包一层 {"commands": …}（那是 HTTP 请求体的形状）
+                       # 入参不对（多包一层 / 某条不合格 / 空批次 / 坏 JSON / 文件不存在）
+                       # 直接退出 1 并指明原因，不启动服务
 browser-agent-server [--port 7788] [--url http://…] [--headless] [--slow-mo N]
                       [--http-proxy http://…] [--no-storage] [--no-stealth] [--no-sandbox]
                       [--attach [--attach-dir <浏览器数据目录> | --cdp-endpoint <端点>]]

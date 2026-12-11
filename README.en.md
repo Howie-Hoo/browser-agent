@@ -81,7 +81,7 @@ with BrowserAgentClient(base_url="http://localhost:3000") as client:
     print(report["summary"])
 ```
 
-**CLI:** `status | start | run <json> | check <type> | reset | stop-session | sites [domain] | find-url [keywords…] | attach <dir|--discover|--probe folder|--forget> | shutdown`; plus `browser-agent-cleanup [--port PORT] [--orphans-only]` (precise cleanup of the instances and process trees this service has on record — never a pattern kill by name)
+**CLI:** `status | start | run '<command-array JSON or file>' | check <type> | reset | stop-session | sites [domain] | find-url [keywords…] | attach <dir|--discover|--probe folder|--forget> | shutdown`; plus `browser-agent-cleanup [--port PORT] [--orphans-only]` (precise cleanup of the instances and process trees this service has on record — never a pattern kill by name)
 
 Full command reference (47+ commands / 20 HTTP endpoints): [docs/command-reference.md](docs/command-reference.md). More install options (plugin channel, one line to your AI) under [Install](#install).
 
