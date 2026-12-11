@@ -177,7 +177,8 @@ CLI 等价：`browser-agent-client find-url [关键词…] [--only …] [--brows
 `Host` 必须为回环主机名（防 DNS rebinding）；请求体**按端点校验字段**：顶层必须是
 JSON 对象，不认识的字段、类型不对、缺必填字段一律 400，报错写明是哪个字段、应为
 哪种类型并列出可用字段（`rejected` 为 `json-not-object` / `json-invalid` /
-`unknown-field` / `bad-field` / `missing-field`）。业务端点恒返 200（成败看 `ok`
+`unknown-field` / `bad-field` / `missing-field`）；类型对、取值不对的（命令数组里某条
+不合格、枚举、取值范围、地址格式）再说明具体是哪里不对，且不回显请求内容。业务端点恒返 200（成败看 `ok`
 字段），协议级拒绝（400/403/415/409）用真实状态码。curl 示例：
 
 ```bash
@@ -253,7 +254,7 @@ browser-agent-client find-url [关键词…] [--only bookmarks|history] [--brows
 browser-agent-client attach --probe <应用数据根目录下的文件夹>   # 清单外浏览器受控探测
 browser-agent-client run '<命令数组的JSON | JSON文件路径>' --port 7788
                        # 执行命令批：入参直接是 [{"action": …}, …]，或单条 {"action": …}
-                       # 不要包一层 {"commands": …}（那是 HTTP 请求体的形状）
+                       # 不要包一层 {"commands": …}（那是 HTTP 请求体的形状）；JSON 文件带不带 BOM 都认
                        # 入参不对（多包一层 / 某条不合格 / 空批次 / 坏 JSON / 文件不存在）
                        # 直接退出 1 并指明原因，不启动服务
 browser-agent-server [--port 7788] [--url http://…] [--headless] [--slow-mo N]

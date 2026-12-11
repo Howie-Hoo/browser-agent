@@ -57,7 +57,7 @@
 - 客户端命令行界面（严格参数解析、输出格式化、退出码）→ `browser_agent/cli.py`
 - 进程清理（只认实例记录：身份三重核对 + 优雅关停优先 + 按登记回收浏览器树 +
   多实例下只动目标实例 + `--orphans-only` 兜底模式；绝不按进程名全局查杀）→
-  `browser_agent/cleanup.py`
+  `browser_agent/cleanup.py`（命令行入口 `browser-agent-cleanup`）
 
 依赖方向是单向的：`instance` ← `app_state` ← `executor` ← `routes` ← `shutdown` ← `server`；
 `records` / `proc_tree` / `config` / `http_guard` / `logs` / `utils` 各自只被下游引用。
@@ -67,7 +67,7 @@
 ## 回归验证
 
 ```bash
-pytest tests/ -q                            # 642 单测（macOS 上 638 通过，4 支 Windows 专属用例跳过）：
+pytest tests/ -q                            # 646 单测（macOS 上 642 通过，4 支 Windows 专属用例跳过）：
                                            #  会话模型/锁语义/dispatch 命名空间/守卫/维护态/页级空闲回收
                                            #  （含在途会话锁守卫/撕裂快照容错/越界 profile 拒绝）/用户数据迁移/
                                            #  站点经验（含自由文本匹配）/本地资源检索/attach 解析+pin+四分类+受控探测/
@@ -77,6 +77,7 @@ pytest tests/ -q                            # 642 单测（macOS 上 638 通过�
                                            #  三个入口 -h / --help 同一约定（任意位置/只打印用法/碰不到后续步骤）+ 用法不漂移/
                                            #  run 入参先校验（多包一层/第几条不合格/空批次/坏 JSON/文件不存在，均不启动服务）/
                                            #   服务端 400 报文指明第几条、不回显请求内容/
+                                           #   枚举 / 取值范围 / 地址格式：类型对、取值不对时说明具体哪里不对/
                                            #  Chromium 沙箱与降级/代理认证/下载落点安全/
                                            #  实例记录（按端口分文件/归属删除/旧版退场/浏览器树登记）/
                                            #  服务生命周期（拉起失败收尾/关闭/退出收尾/启动预检/前任残留/
@@ -198,7 +199,10 @@ scripts/release.sh          # 预检 → 版本一致性 → 单测 → tag → 
   HTTP 请求体的形状；静默拆包等于悄悄忽略同一层别的键）。命令对象的形状判定只有
   一份实现（`utils.command_shape_problem`）：服务端 `/run`、`/macro/save`、
   `/auth/ensure` 的 400 与客户端的报文说的是同一句话——第几条、哪里不对；报文只说
-  位置与形状，不回显请求内容。
+  位置与形状，不回显请求内容。「类型对、内容不对」的字段都按这个口径说完整（字段规格
+  上可选的 `detail`）：枚举说取值不在可选项里，配置项说超出了范围 / 地址要以什么开头
+  （那句提示取自 `config.FIELDS`，与判定同一份规格）；类型本身不对的仍是「应为 X，
+  收到 Y」。
 - **`start` 成功 = 浏览器真正可用**（两种模式一个口径）：managed 下 Chromium 起不来
   不许假成功；失败原因留在 `AppState.browser_error` 并经 `/status` 暴露，client 即时
   带原因返回。退出码：0 可用 / 1 硬失败或命令行用法有误 / 2 需要用户动作或配置有误。
