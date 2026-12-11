@@ -27,6 +27,7 @@ from .proxy_ai import BrowserProxyAI
 from .proxy_input import BrowserProxyInput
 from .proxy_tabs import BrowserProxyTabs
 from .proxy_auth import BrowserProxyAuth
+from .proxy_network import BrowserProxyNetwork
 from .site_patterns import BrowserProxySites
 from .local_search import BrowserProxyLocalSearch
 from . import user_data
@@ -63,7 +64,8 @@ def _first_line(error: BaseException) -> str:
 
 
 class BrowserProxy(BrowserProxyAI, BrowserProxyTabs, BrowserProxyAuth,
-                   BrowserProxySites, BrowserProxyLocalSearch, BrowserProxyInput):
+                   BrowserProxySites, BrowserProxyLocalSearch, BrowserProxyInput,
+                   BrowserProxyNetwork):
     """Playwright 浏览器操作封装，由服务端持久托管。
 
     两种模式：
@@ -148,6 +150,7 @@ class BrowserProxy(BrowserProxyAI, BrowserProxyTabs, BrowserProxyAuth,
         self._failed_requests: dict = {}             # tab_key -> 环形缓冲
         self._element_caches: dict = {}              # tab_key -> {url, time, data}
         self._active_profiles: dict = {}             # tab_key -> profile 名
+        self._network: dict = {}                     # tab_key -> 记到的接口调用（配置了 record_har_path 才有）
         # default context 是否与他人共享（attach 模式的用户 profile context）：
         # 共享则绝不 close 该 context、不抢焦点、不清 storage
         self._shared_default_context = False
@@ -228,6 +231,7 @@ class BrowserProxy(BrowserProxyAI, BrowserProxyTabs, BrowserProxyAuth,
         self._element_caches.pop(key, None)
         self._active_profiles.pop(key, None)
         self._tab_last_used.pop(key, None)
+        self._network.pop(key, None)
 
     def _cache_invalidate(self) -> None:
         """清除当前标签页的元素缓存（改变页面状态的操作后调用）。"""
@@ -323,7 +327,7 @@ class BrowserProxy(BrowserProxyAI, BrowserProxyTabs, BrowserProxyAuth,
     async def _register_existing_page(self, key: str, page,
                                       health_listeners: bool = False) -> None:
         """把已存在的页纳入服务管理——建页与 adopt_tab 收养的**唯一注册咽喉**：
-        注册、切换操作目标（顺带刷新活动时间）、健康监听、端口防护。
+        注册、切换操作目标（顺带刷新活动时间）、健康监听、网络记录、端口防护。
 
         端口防护挂页级，但所在 context 已整体挂过（自建 context）则跳过——
         同一套模式重复注册只是死代码加一次 CDP 往返。
@@ -331,10 +335,23 @@ class BrowserProxy(BrowserProxyAI, BrowserProxyTabs, BrowserProxyAuth,
         self._pages[key] = page
         if health_listeners:
             self._setup_health_listeners(page, key)
+        self._watch_network(page, key)
         self._set_current_tab(key)  # 切页即刷新 _tab_last_used（无需再显式 touch）
         if self._attached_port and \
                 getattr(page, "context", None) not in self._guarded_contexts:
             await self._guard_debug_port(page)
+
+    def _har_context_args(self) -> dict:
+        """服务自己建 default context 时的 HAR 录制参数。
+
+        HAR 文件只由 default context 用 Playwright 原生录制（这个 context 关闭时落盘）：
+        多个 context 写同一个文件会互相覆盖，别的 context 里的接口调用走实时记录
+        （proxy_network）。
+        """
+        if not self.record_har_path:
+            return {}
+        os.makedirs(os.path.dirname(os.path.abspath(self.record_har_path)) or ".", exist_ok=True)
+        return {"record_har_path": self.record_har_path}
 
     async def start(self) -> None:
         from playwright.async_api import async_playwright
@@ -411,8 +428,7 @@ class BrowserProxy(BrowserProxyAI, BrowserProxyTabs, BrowserProxyAuth,
         if self.record_video_dir:
             os.makedirs(self.record_video_dir, exist_ok=True)
             context_args["record_video_dir"] = self.record_video_dir
-        if self.record_har_path:
-            os.makedirs(os.path.dirname(os.path.abspath(self.record_har_path)) or ".", exist_ok=True)
+        context_args.update(self._har_context_args())
 
         state_path = user_data.state_file()
         if os.path.isfile(state_path) and not self.no_storage:
@@ -452,7 +468,10 @@ class BrowserProxy(BrowserProxyAI, BrowserProxyTabs, BrowserProxyAuth,
         contexts = self._browser.contexts
         # 有既有 context = 用户真实 profile（登录态即来自它）→ 共享，只加页不关它
         self._shared_default_context = bool(contexts)
-        self._contexts["default"] = contexts[0] if contexts else await self._browser.new_context()
+        if contexts:
+            self._contexts["default"] = contexts[0]     # 用户自己的 context：没法再给它加原生 HAR 录制
+        else:
+            self._contexts["default"] = await self._browser.new_context(**self._har_context_args())
         self._attached_port = endpoint_port(info["endpoint"])
         self._attach_info = {
             "endpoint": info["endpoint"],
@@ -497,6 +516,15 @@ class BrowserProxy(BrowserProxyAI, BrowserProxyTabs, BrowserProxyAuth,
                 self._pages.clear()
                 self._adopted_tabs.clear()
                 self._adopted_users.clear()
+            else:
+                # default context 是服务自己建的：显式关掉它。Playwright 只在 context.close()
+                # 时才把 HAR 落盘；连接型浏览器（attach）断开时也不会替我们关自建的 context
+                context = self._contexts.get("default")
+                if context is not None:
+                    try:
+                        await context.close()
+                    except Exception:
+                        pass
             await self._browser.close()
         if self._playwright:
             await self._playwright.stop()

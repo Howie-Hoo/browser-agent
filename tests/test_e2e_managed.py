@@ -703,6 +703,40 @@ def test_new_tab_as_the_first_command_opens_that_tab_only(pages):
         assert _open_tabs(s, "lazy-tab") == ["lazy-tab::work"]
 
 
+# ── 网络记录：接口调用实时可读；HAR 文件只由 default context 写 ──────────
+
+HAR_SVC_PORT = 18741
+
+
+def test_network_calls_are_readable_live_and_the_default_context_writes_the_har(pages):
+    """配置 record_har_path 之后：页面开着时 analyze_network 就能读到接口调用（default context
+    里的页也一样）；服务关闭、default context 关掉时 HAR 文件落盘。"""
+    home = fresh_home("ba-har-home-")
+    har = os.path.join(home, "rec", "net.har")
+    with open(os.path.join(home, "browser_agent.yaml"), "w", encoding="utf-8") as f:
+        f.write("browser:\n  record_har_path: " + json.dumps(har) + "\n")
+    s = Service(HAR_SVC_PORT, home, extra_args=[f"--url={pages}"])
+    try:
+        s.start()
+        r = s.run([{"action": "navigate", "url": pages},
+                   {"action": "eval_js", "script": "fetch('/api/ping').then(r => r.status)"},
+                   {"action": "wait_ms", "ms": 300},
+                   {"action": "analyze_network"}], sid="default")
+        assert r["ok"], [st.get("error") for st in r["steps"] if not st["ok"]]
+        assert ok_step(r, 1)["value"] == 200
+        live = ok_step(r, 3)
+        assert live["source"] == "live" and any(c["url"].endswith("/api/ping") for c in live["api_calls"]), live
+        assert not os.path.exists(har)                         # context 还开着：文件还没落盘
+    finally:
+        s.shutdown()
+    try:
+        with open(har, "r", encoding="utf-8") as f:
+            urls = [e["request"]["url"] for e in json.load(f)["log"]["entries"]]
+        assert any(url.endswith("/api/ping") for url in urls), urls
+    finally:
+        cleanup_home(home)
+
+
 def test_shutdown_drains_inflight_batch(pages):
     """关停排水：批执行中收到 shutdown → 批先完成（响应正常返回），服务随后退出。"""
     from e2e_helpers import Service, fresh_home, cleanup_home

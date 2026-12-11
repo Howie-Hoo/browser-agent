@@ -123,7 +123,7 @@ context；`user` 会话与 default 会话 = 共享的 default context）。只�
 | --- | --- | --- |
 | `mock_route` | `url_pattern`, `response_data?` | 拦截当前页上匹配 `url_pattern`（glob）的请求，直接返回给定的 JSON 响应（`response_data.status` 缺省 200、`response_data.body` 缺省 `{}`） |
 | `clear_routes` | — | 撤销当前页上由 `mock_route` 设的全部拦截 |
-| `analyze_network` | — | 解析 HAR 文件，列出其中的接口调用（地址、方法、状态码、请求体与响应体各截 500 字符）。只有批内 `new_isolated_session`（不带 `profile`）建的 context 才录 HAR（需配置 `record_har_path`），而且 Playwright 在那个 context 关闭时才写文件 |
+| `analyze_network` | — | 当前操作目标页记到的接口调用（地址、方法、状态码、请求体与响应体各截 500 字符）——页面开着就能读，报文带 `source: "live"`。需配置 `record_har_path`：服务登记过的页都记（隔离 context、收养的用户标签页也在内），只记地址像 API / JSON 或响应类型是 JSON 的请求，每个页留最近 500 条。没有操作目标页时退回读 HAR 文件（`source: "har"`）——那是服务自己建的 default context 关闭时落盘的那一份 |
 | `wait_for_download` | `filename` | 等待页面给出的文件名为 `filename` 的下载完成（最多 30 秒），返回落盘的绝对路径（`~/.browser-agent/downloads/`） |
 
 ### iframe

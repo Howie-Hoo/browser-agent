@@ -128,6 +128,8 @@ class BrowserProxyTabs:
         if getattr(self, "ignore_https_errors", False):
             context_args["ignore_https_errors"] = True
         if self.record_video_dir: context_args["record_video_dir"] = self.record_video_dir
+        # 不带 record_har_path：HAR 文件只由 default context 写（多个 context 写同一个文件会
+        # 互相覆盖）；这个 context 里的接口调用走实时记录（proxy_network）
         # 注入命名 profile 的登录态（cookies + localStorage，原子且含 httpOnly/Secure）
         if profile:
             from .proxy_auth import validate_profile_name, _read_profile
@@ -138,9 +140,6 @@ class BrowserProxyTabs:
             if data is None:
                 return {"ok": False, "error": f"profile '{profile}' 不存在"}
             context_args["storage_state"] = data.get("storage_state") or {"cookies": [], "origins": []}
-            # 不继承 record_har_path：多 context 抢同一 HAR 文件会损坏
-        elif self.record_har_path:
-            context_args["record_har_path"] = self.record_har_path
         context = await self._browser.new_context(**context_args)
         self._contexts[name] = context
         # attach 模式下自建 context 整体挂端口防护：弹窗（window.open）与
@@ -446,30 +445,6 @@ class BrowserProxyTabs:
                 pass
         emit({"type": "clear_routes", "ok": True})
         return {"ok": True}
-
-    async def analyze_network(self) -> dict:
-        if not self.record_har_path or not os.path.exists(self.record_har_path):
-            return {"ok": False, "error": "HAR 文件未配置或抓包尚未落盘生成"}
-        try:
-            with open(self.record_har_path, "r", encoding="utf-8") as f:
-                har_data = json.load(f)
-            api_calls = []
-            for entry in har_data.get("log", {}).get("entries", []):
-                req = entry.get("request", {})
-                res = entry.get("response", {})
-                url = req.get("url", "")
-                mime = res.get("content", {}).get("mimeType", "")
-                if "api" in url.lower() or "json" in url.lower() or mime.startswith("application/json"):
-                    api_calls.append({
-                        "url": url,
-                        "method": req.get("method"),
-                        "status": res.get("status"),
-                        "req_body": req.get("postData", {}).get("text", "")[:500],
-                        "res_body": res.get("content", {}).get("text", "")[:500]
-                    })
-            return {"ok": True, "api_calls": api_calls, "total_apis": len(api_calls)}
-        except Exception as e:
-            return {"ok": False, "error": f"解析 HAR 失败: {e}"}
 
     # ── 状态持久化 ──────────────────────────────────────────
     async def save_cookies(self, path: str) -> dict:

@@ -30,7 +30,7 @@ def running_revision() -> str:
     h = hashlib.sha256()
     pkg = os.path.dirname(os.path.abspath(__file__))
     for name in ("proxy.py", "proxy_ai.py", "proxy_tabs.py", "proxy_input.py",
-                 "proxy_auth.py", "site_patterns.py", "browser_attach.py",
+                 "proxy_auth.py", "proxy_network.py", "site_patterns.py", "browser_attach.py",
                  "local_search.py", "user_data.py", "config.py", "http_guard.py",
                  "records.py", "proc_tree.py", "session_pages.py", "app_state.py",
                  "executor.py", "reports.py", "run_check.py", "routes.py", "shutdown.py",

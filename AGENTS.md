@@ -50,6 +50,8 @@ Python ≥ 3.10；Windows / macOS / Linux 三平台同一套代码，
 - AI 高级感知（a11y 树 / find_and_act / form_analyze / watch_for_change…）→ `browser_agent/proxy_ai.py`（mixin）
 - 多标签页（含收养用户标签页 `list_user_tabs` / `adopt_tab`、空闲回收 `close_idle_tabs`）/
   iframe / 持久化 / 断言 / 下载落点 → `browser_agent/proxy_tabs.py`（mixin）
+- 网络记录（配了 `record_har_path` 之后，服务登记过的页的接口调用实时记录 + `analyze_network`；
+  HAR 文件只由服务自己建的 default context 原生录制）→ `browser_agent/proxy_network.py`（mixin）
 - 认证 profile（storage_state + 判定规则三型；`list_profiles` 是纯文件读）→ `browser_agent/proxy_auth.py`（mixin）
 - 站点经验（读写/匹配，纯文件操作 + 命令 mixin；解析缓存）→ `browser_agent/site_patterns.py`
 - 本地浏览器资源检索（书签/历史，纯文件操作 + 命令 mixin）→ `browser_agent/local_search.py`
@@ -77,14 +79,14 @@ Python ≥ 3.10；Windows / macOS / Linux 三平台同一套代码，
 
 依赖方向是单向的：`instance` / `session_pages` ← `app_state` ← `executor` ← `routes` ←
 `shutdown` ← `server`；`records` / `proc_tree` / `config` / `http_guard` / `logs` / `utils`
-/ `reports` 各自只被下游引用。
+/ `reports` / `proxy_network` 各自只被下游引用。
 跨模块共用的名字不带下划线（`app_state.STATE`、`executor.execute_commands`、
 `shutdown.exit_cleanup`、`routes.json_response` / `read_body`），下划线留给模块内部。
 
 ## 回归验证
 
 ```bash
-pytest tests/ -q                            # 808 单测（macOS 上 804 通过，4 支 Windows 专属用例跳过）：
+pytest tests/ -q                            # 822 单测（macOS 上 818 通过，4 支 Windows 专属用例跳过）：
                                            #  会话模型/锁语义/dispatch 命名空间/守卫/维护态/页级空闲回收
                                            #  （含在途会话锁守卫/撕裂快照容错/越界 profile 拒绝）/用户数据迁移/
                                            #  惰性建页（启动 / 连接不开页、第一条用到页面的命令才开且只开一页、
@@ -130,10 +132,14 @@ pytest tests/ -q                            # 808 单测（macOS 上 804 通过�
                                            #   启动钩子与心跳顺序）/
                                            #  进程树辨认与回收（身份形状校验 / 启动时间 / 纯函数 + 真进程链路）/
                                            #  精确清理决策 / 崩溃日志
-                                           #  （另有 85 个 E2E 用例默认跳过）
+                                           #  网络记录（没配置不监听 / 页面开着就能读到接口调用 /
+                                           #   页关了记录跟着清 / HAR 文件只由 default context 写、
+                                           #   关浏览器前显式关掉它、用户的 context 从不关）
+                                           #  （另有 86 个 E2E 用例默认跳过）
 RUN_E2E=1 pytest tests/test_e2e_managed.py -v        # E2E 标的：managed 全命令面 + 并行证明（真并行/同会话保序/跨会话隔离）
                                                    #        + clip_screenshot 缺省落报告目录 + profile 默认加载路径的导航
                                                    #        + 惰性建页（启动不开标签页 / 第一条页面命令只开一页 / new_tab 排头不另开）
+                                                   #        + 网络记录（接口调用实时可读 / default context 关闭时 HAR 落盘）
                                                    #        + 命令报失败后的 if_error_then 降级链
 RUN_E2E=1 pytest tests/test_e2e_absorbed.py -v       # E2E：click_xy 真命中/scroll 方向/实例身份/maintenance 排水/页级回收
 RUN_E2E=1 pytest tests/test_e2e_attach.py -v         # E2E：attach 真机（CDP 附着 + 守卫 + 断开不杀浏览器 + 错误路径四分类 +
@@ -338,7 +344,15 @@ scripts/release.sh          # 预检 → 版本一致性 → 单测 → tag → 
   的 context）；任何切换页的代码必须走 `_set_current_tab`；标签页命令的
   sid 命名空间化只在 `_dispatch` 咽喉点做（`_TAB_KEY_ACTIONS`，注意 load_profile 的
   name 是 profile 名**不在**其中）；按页隔离的运行态（frames/routes/健康缓冲/元素
-  缓存/active profile）必须以 `_tab()` 为键存取。新增共享可变状态时先问：它按页隔离了吗？
+  缓存/active profile/网络记录）必须以 `_tab()` 为键存取。新增共享可变状态时先问：它按页隔离了吗？
+- **网络记录**（`proxy_network`）：只有配置了 `record_har_path` 才在页注册的咽喉
+  （`_register_existing_page` → `_watch_network`）挂监听，不配置零开销；记下的接口调用按页键
+  隔离、页注销即清（`_purge_tab_state`）。`analyze_network` 读当前操作目标页的实时记录，
+  没有操作目标页才退回读 HAR 文件。HAR 文件只由服务自己建的 default context 用 Playwright
+  原生录制（`_har_context_args`）：Playwright 的原生录制只在 `context.close()` 时落盘
+  （`browser.close()` 不会替我们保存），所以关浏览器前先显式关掉服务自己建的 default context
+  （`_close_all`）；attach 模式下也没法给用户已有的 context 加录制；别的 context 不写文件
+  （多个 context 写同一个文件会互相覆盖）
 - **会话登记不建页**：`BrowserProxy.start()`、`AppState.initial_launch`、`ensure_session`
   都不开标签页（连接 / 启动不在用户的浏览器里留下空白页）。服务自动开页只有两条路
   （批里的 `new_tab` / `new_isolated_session` / `load_profile` 这类命令是自己建页）：

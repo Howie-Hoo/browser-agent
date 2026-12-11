@@ -74,6 +74,12 @@ class Page:
     def on(self, event, handler):
         self.handlers[event] = handler
 
+    def respond(self, url, **kwargs):
+        """页上来了一个响应：触发登记过的 response 监听器（网络记录用）。"""
+        handler = self.handlers.get("response")
+        if handler is not None:
+            handler(Response(url, **kwargs))
+
     def set_default_timeout(self, ms):
         self.timeout = ms
 
@@ -83,6 +89,30 @@ class Page:
     async def unroute(self, pattern):
         if pattern in self.routes:
             self.routes.remove(pattern)
+
+
+class Request:
+    """假请求：网络记录的监听器只读它的地址、方法与请求体。"""
+
+    def __init__(self, url, method="GET", post_data=None):
+        self.url, self.method, self.post_data = url, method, post_data
+
+
+class Response:
+    """假响应。body_error 给一个异常时，读正文会抛它（页面已关 / 重定向的情景）。"""
+
+    def __init__(self, url, method="GET", status=200, mime="application/json",
+                 req_body=None, res_body="{}", body_error=None):
+        self.url = url
+        self.status = status
+        self.headers = {"content-type": mime} if mime else {}
+        self.request = Request(url, method, req_body)
+        self._res_body, self._body_error = res_body, body_error
+
+    async def text(self):
+        if self._body_error is not None:
+            raise self._body_error
+        return self._res_body
 
 
 class Locator:
@@ -126,10 +156,14 @@ class Context:
     async def storage_state(self):
         return {"cookies": list(self.cookies), "origins": []}
 
+    async def close(self):
+        self.closed = True
+
 
 class Browser:
     def __init__(self, contexts=None):
         self.contexts = list(contexts or [])
+        self.context_args = []         # 每次 new_context 收到的参数：断言建 context 时带了什么
         self.connected = True
         self.handlers = {}
         self.version = "130.0"
@@ -141,6 +175,7 @@ class Browser:
         self.handlers[event] = handler
 
     async def new_context(self, **kwargs) -> Context:
+        self.context_args.append(kwargs)
         context = Context()
         self.contexts.append(context)
         return context

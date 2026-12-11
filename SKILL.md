@@ -377,7 +377,7 @@ browser:
   ignore_https_errors: false   # 自签名证书的测试环境可设 true
   no_sandbox: false      # Chromium 沙箱默认开启；仅在环境确实不支持时才设 true
   record_video_dir: ""   # 录制：留空 = 不录制
-  record_har_path: ""
+  record_har_path: ""    # 网络记录；配了之后 analyze_network 可用（接口调用实时可读，HAR 文件只由 default context 写）
 server:
   port: 7788             # 监听地址恒为 127.0.0.1，不可配置（仅本机可用是安全边界）
 proxy:
