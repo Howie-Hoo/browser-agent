@@ -254,7 +254,7 @@ browser-agent-client find-url [关键词…] [--only bookmarks|history] [--brows
 browser-agent-client attach --probe <应用数据根目录下的文件夹>   # 清单外浏览器受控探测
 browser-agent-client run '<命令数组的JSON | JSON文件路径>' --port 7788
                        # 执行命令批：入参直接是 [{"action": …}, …]，或单条 {"action": …}
-                       # 不要包一层 {"commands": …}（那是 HTTP 请求体的形状）；JSON 文件带不带 BOM 都认
+                       # 不要包一层 {"commands": …}（那是 HTTP 请求体的形状）；带 BOM 的 JSON 文件也认（UTF-8 / UTF-16）
                        # 入参不对（多包一层 / 某条不合格 / 空批次 / 坏 JSON / 文件不存在）
                        # 直接退出 1 并指明原因，不启动服务
 browser-agent-server [--port 7788] [--url http://…] [--headless] [--slow-mo N]

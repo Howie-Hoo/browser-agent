@@ -67,7 +67,7 @@
 ## 回归验证
 
 ```bash
-pytest tests/ -q                            # 648 单测（macOS 上 644 通过，4 支 Windows 专属用例跳过）：
+pytest tests/ -q                            # 655 单测（macOS 上 651 通过，4 支 Windows 专属用例跳过）：
                                            #  会话模型/锁语义/dispatch 命名空间/守卫/维护态/页级空闲回收
                                            #  （含在途会话锁守卫/撕裂快照容错/越界 profile 拒绝）/用户数据迁移/
                                            #  站点经验（含自由文本匹配）/本地资源检索/attach 解析+pin+四分类+受控探测/
@@ -78,6 +78,8 @@ pytest tests/ -q                            # 648 单测（macOS 上 644 通过�
                                            #  run 入参先校验（多包一层/第几条不合格/空批次/坏 JSON/文件不存在，均不启动服务）/
                                            #   服务端 400 报文指明第几条、不回显请求内容/
                                            #   枚举 / 取值范围 / 地址格式：类型对、取值不对时说明具体哪里不对/
+                                           #  run 入参的报错不回显写坏的命令批内容（可能有口令）/ 带 BOM 的 JSON（UTF-8 / UTF-16）/
+                                           #  配置校验的报错不回显口令类字段、YAML 语法错只说问题与行列/
                                            #  Chromium 沙箱与降级/代理认证/下载落点安全/
                                            #  项目指令文件（CLAUDE.md 保持为指针 + 硬规则，点名的细节都在本文件里）/
                                            #  实例记录（按端口分文件/归属删除/旧版退场/浏览器树登记）/
@@ -133,6 +135,12 @@ macOS runner 偶发容量不足：作业以 `cancelled` 结束并注明 `not acq
 目录（Local State + DevToolsActivePort 假文件）；attach E2E 用临时 profile 的独立
 Chrome 实例（`--remote-debugging-port=0` 自管端口），不碰用户日常 profile。
 
+- **在用户本人的机器上**：7788 是用户默认服务的端口，`~/.browser-agent` 是真实数据目录。测试、
+  探针、真实 CLI 子进程一律不碰 7788；手工确认用户的服务是否在跑，只做只读的 `GET /status`，
+  其余请求不发；用户没说停用之前，不替他重启或关停服务。清理进程只走 `browser-agent-cleanup`
+  （按实例记录核对身份），绝不 `pkill -f` 这类按进程名查杀——会杀掉用户的日常浏览器和别的
+  会话的服务。清理工具没有只读模式：不带参数会关停配置端口上的实例，`--orphans-only` 也会
+  回收已死实例的残留。
 - **不得访问真实服务端口**：conftest 把发往 7788 的 httpx / urllib 请求一律拦下
   （client 的就绪等待曾因替身没盖住而打到用户正在用的服务）。E2E 助手 `run_cli`
   的端口是必填关键字；**真实 CLI / 清理工具子进程一律显式指定测试端口**——哪怕是
@@ -164,6 +172,9 @@ Chrome 实例（`--remote-debugging-port=0` 自管端口），不碰用户日常
 scripts/release.sh          # 预检 → 版本一致性 → 单测 → tag → 推送 → GitHub Release
 ```
 
+- **提交与发版的前置**：提交前 `pytest tests/ -q` 全绿并做过一次独立评审（只读子代理；几次
+  评审的发现全是真的）；`release.sh` 会打 tag、推送并发布 GitHub Release，只在用户要求时跑，
+  此前先看三平台 CI 全绿
 - 版本号三处必须一致才能发：`browser_agent/__init__.py`、`.claude-plugin/plugin.json`
   （插件市场靠它识别更新）、版本提交（惯例 `feat: vX — 主题`，**正文会被原样用作
   release notes**）；脚本会逐一校验，不一致即中止
@@ -201,9 +212,11 @@ scripts/release.sh          # 预检 → 版本一致性 → 单测 → tag → 
   一份实现（`utils.command_shape_problem`）：服务端 `/run`、`/macro/save`、
   `/auth/ensure` 的 400 与客户端的报文说的是同一句话——第几条、哪里不对；报文只说
   位置与形状，不回显请求内容。「类型对、内容不对」的字段都按这个口径说完整（字段规格
-  上可选的 `detail`）：枚举说取值不在可选项里，配置项说超出了范围 / 地址要以什么开头
-  （那句提示取自 `config.FIELDS`，与判定同一份规格）；类型本身不对的仍是「应为 X，
-  收到 Y」。
+  上可选的 `detail`）：枚举说取值不在可选项里，配置项说超出了范围 / 地址哪里不对（没带
+  协议头、缺主机名、前后留空白；那句提示取自 `config.FIELDS`，与判定同一份规格）；类型
+  本身不对的仍是「应为 X，收到 Y」。配置文件这一侧同理不泄露：口令类字段（名字含
+  password / secret / token）校验失败只说哪一项不对、不回显取值，YAML 语法错只说问题与
+  行列、不带出错那一行的内容——报错会进 stderr 与日志文件。
 - **`start` 成功 = 浏览器真正可用**（两种模式一个口径）：managed 下 Chromium 起不来
   不许假成功；失败原因留在 `AppState.browser_error` 并经 `/status` 暴露，client 即时
   带原因返回。退出码：0 可用 / 1 硬失败或命令行用法有误 / 2 需要用户动作或配置有误。

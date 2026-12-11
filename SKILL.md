@@ -411,7 +411,7 @@ browser-agent-client run '[{"action":"get_title"}]' --port=7788      # 命令行
 命令行与 Python API（`client.run(...)`）执行命令批时，入参**直接就是命令数组**——或单条
 命令对象 `{"action": …}`、命令数组的 JSON 文本 / 文件路径。不要照搬请求体的形状再包一层
 `{"commands": […]}`：那是把整批命令当成了一条没有 action 的命令，会被直接报错（命令行
-退出码 1 并指明第几条不对，不会为此启动服务）。
+退出码 1 并说明原因，不会为此启动服务）。
 
 - 带 body 的请求必须 `Content-Type: application/json`（否则 415）；
 - 请求体按端点校验字段：顶层必须是 JSON 对象；不认识的字段、类型不对、缺必填字段
