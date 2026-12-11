@@ -81,9 +81,12 @@ def test_an_unexpected_disconnect_is_flagged_but_our_own_stop_is_not(monkeypatch
     assert "浏览器连接断开" not in out and out.count("浏览器已关闭") == 1
 
 
-def test_service_log_survives_a_broken_stdout(isolated_home, capsys):
+def test_service_log_survives_a_broken_stdout(monkeypatch, isolated_home, capsys):
     """stdout 只是给人看的副本：管道断了不该让日志函数抛异常砸穿调用方（关停收尾里到处在调）。"""
-    logs._LOGGER = None
+    # 两个全局量用完还原：这个用例会把「stdout 已坏」的标志置位，留在外面的话，之后所有
+    # 用例的 logs.service 都不再往 stdout 打
+    monkeypatch.setattr(logs, "_LOGGER", None)
+    monkeypatch.setattr(logs, "_STDOUT_BROKEN", False)
     path = logs.activate(7788)
 
     class _Broken:
@@ -102,3 +105,6 @@ def test_service_log_survives_a_broken_stdout(isolated_home, capsys):
         h.flush()
     content = open(path, encoding="utf-8").read()
     assert "第一条" in content and "第二条" in content and "stdout 不可写" in content
+    assert logs._STDOUT_BROKEN is True                  # 坏了之后的日志只写文件
+    for handler in logs._LOGGER.handlers:
+        handler.close()

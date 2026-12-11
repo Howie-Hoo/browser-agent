@@ -144,7 +144,6 @@ def fresh_state(monkeypatch, isolated_home):
     monkeypatch.setattr(app_state, "STATE", state)
     monkeypatch.setattr(records, "_tree", records.empty_tree())
     monkeypatch.setattr(shutdown, "_EXIT_DONE", False)
-    monkeypatch.setattr(logs, "_STDOUT_BROKEN", False)
     monkeypatch.setattr(logs, "activate", lambda port: str(isolated_home / "logs" / f"server-{port}.log"))
     return state
 
