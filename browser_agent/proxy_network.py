@@ -72,6 +72,14 @@ class BrowserProxyNetwork:
         self._network[key] = deque(maxlen=NETWORK_LOG_SIZE)
 
         def on_response(response) -> None:
+            # 先同步过滤非接口响应，避免为每张图片 / 样式 / 脚本创建后台任务
+            if key not in self._network:
+                return
+            try:
+                if not _looks_like_api(response.url, response.headers.get("content-type", "")):
+                    return
+            except Exception:
+                return
             # 事件回调是同步的，读响应体却要 await：挪到后台任务里
             asyncio.ensure_future(self._record_response(key, response))
 

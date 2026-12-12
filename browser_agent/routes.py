@@ -176,7 +176,7 @@ async def handle_session_start(request: web.Request) -> web.Response:
     多任务命令批按会话并行（同会话内串行保序）。
     """
     body = await read_body(request)
-    sid = str(body.get("session_id") or app_state.DEFAULT_SESSION)
+    sid = _sid_from_body(body)
     context_mode = body.get("context") or "isolated"
     requested = {k: body[k] for k in INSTANCE_KEYS if k in body}
     try:
@@ -212,7 +212,7 @@ async def handle_session_start(request: web.Request) -> web.Response:
 async def handle_session_reset(request: web.Request) -> web.Response:
     """重置会话页面（当前会话 context 内新开 page，cookie/storage 一并清空）。"""
     body = await read_body(request)
-    sid = str(body.get("session_id") or app_state.DEFAULT_SESSION)
+    sid = _sid_from_body(body)
     async with app_state.STATE.session_batch(sid, control=True) as ok:
         if not ok:
             return json_response({"ok": False, "error": ok.error})   # 会话忙
@@ -228,7 +228,7 @@ async def handle_session_reset(request: web.Request) -> web.Response:
 async def handle_session_stop(request: web.Request) -> web.Response:
     """关闭单个会话（只关自己的 context；最后一个会话关闭时顺带关浏览器，HTTP 服务保留）。"""
     body = await read_body(request)
-    sid = str(body.get("session_id") or app_state.DEFAULT_SESSION)
+    sid = _sid_from_body(body)
     async with app_state.STATE.session_batch(sid, control=True) as ok:
         if not ok:
             return json_response({"ok": False, "error": ok.error})   # 会话忙

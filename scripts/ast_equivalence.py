@@ -103,8 +103,8 @@ def _classify(base: dict, other: dict) -> tuple:
 def _added(base: dict, other: dict, moved: list) -> list:
     """对照里新出现的名字：不算搬过去的，也不算基准里有同末级名字的。"""
     paired = {n for n, _ in moved} | {twin for _, twin in moved}
-    return sorted(n for n in other if n not in base and n not in paired and _leaf(n) not in
-                  {_leaf(b) for b in base})
+    base_leaves = {_leaf(b) for b in base}
+    return sorted(n for n in other if n not in base and n not in paired and _leaf(n) not in base_leaves)
 
 
 def _print_report(same, moved, changed, missing, added) -> None:

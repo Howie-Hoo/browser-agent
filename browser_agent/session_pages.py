@@ -48,7 +48,7 @@ class Session:
     def home_tab(self) -> str:
         """会话自己那一页的键：default 会话沿用 'default'，其余会话用裸会话名
         （带 :: 前缀的键留给批内另开的页）。"""
-        return DEFAULT_SESSION if self.sid == DEFAULT_SESSION else self.sid
+        return self.sid
 
     def touch(self):
         self.last_active = time.time()

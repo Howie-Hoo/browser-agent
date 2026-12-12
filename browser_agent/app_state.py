@@ -631,7 +631,7 @@ class AppState(SessionPages):
             got_broker = await _acquire_briefly(
                 self._broker_lock, SHUTDOWN_LOCK_WAIT_SEC if got_registry else 0.0)
             try:
-                return await self._close_browser(when_idle, stuck=not (got_registry and got_broker))
+                return await self._close_browser(stuck=not (got_registry and got_broker))
             finally:
                 if got_broker:
                     self._broker_lock.release()
@@ -639,7 +639,7 @@ class AppState(SessionPages):
             if got_registry:
                 self._registry_lock.release()
 
-    async def _close_browser(self, stopping: bool, stuck: bool) -> bool:
+    async def _close_browser(self, stuck: bool) -> bool:
         if self.proxy is None:
             return True
         if self.config.get("auto_save_state") and self.proxy._page:
@@ -768,7 +768,7 @@ def reap_predecessor(port: int) -> None:
         if reaped:
             _log(f"回收了同端口前任实例（pid {stale.get('pid')}）遗留的 {len(reaped)} 个浏览器进程: "
                  f"{[pid for pid, _ in reaped]}")
-        left = records_leftovers_of(tree)
+        left = proc_tree.tree_leftovers(tree)
     except Exception as e:
         left = None
         _log(f"⚠️ 核对前任实例（pid {stale.get('pid')}）登记的残留时出错: {e}")
@@ -777,8 +777,3 @@ def reap_predecessor(port: int) -> None:
         _log(f"⚠️ 前任实例（pid {stale.get('pid')}）登记的浏览器树"
              + ("仍有残留" if left else "无法确认已全部回收（进程表拿不到）")
              + "：已接管这份登记，之后拉起浏览器 / 退出时会再回收，清理工具也还能按它认")
-
-
-def records_leftovers_of(tree: dict):
-    """登记在案的树里此刻还活着的成员（阻塞；None = 进程表拿不到）。"""
-    return proc_tree.tree_leftovers(tree)

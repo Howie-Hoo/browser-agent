@@ -124,10 +124,7 @@ class BrowserProxyTabs:
         """
         if name in self._contexts or name in self._pages:
             return {"ok": False, "error": f"名称 '{name}' 已被占用"}
-        context_args = {"viewport": self.viewport}
-        if getattr(self, "ignore_https_errors", False):
-            context_args["ignore_https_errors"] = True
-        if self.record_video_dir: context_args["record_video_dir"] = self.record_video_dir
+        context_args = self._base_context_args()
         # 不带 record_har_path：HAR 文件只由 default context 写（多个 context 写同一个文件会
         # 互相覆盖）；这个 context 里的接口调用走实时记录（proxy_network）
         # 注入命名 profile 的登录态（cookies + localStorage，原子且含 httpOnly/Secure）
@@ -307,11 +304,13 @@ class BrowserProxyTabs:
         # 等标题的那一会儿用户可能开关了标签页：以此刻的列表为准、按此刻的序号编——
         # 关掉的不进表，这期间新开的页也列出来（标题来不及采，记空串）。表里的 index
         # 紧接着交给 adopt_tab(index=…) 指认的就是这一页
-        return [self._tab_entry(p, i, title_of.get(p) or "") for i, p in enumerate(ctx.pages)]
-
-    def _tab_entry(self, page, index: int, title: str = "") -> dict:
-        """一个标签页的条目；managed / key 取的是此刻的登记表。"""
         known = {p: k for k, p in self._pages.items()}
+        return [self._tab_entry(p, i, title_of.get(p) or "", known) for i, p in enumerate(ctx.pages)]
+
+    def _tab_entry(self, page, index: int, title: str = "", known: Optional[dict] = None) -> dict:
+        """一个标签页的条目；managed / key 取的是此刻的登记表。"""
+        if known is None:
+            known = {p: k for k, p in self._pages.items()}
         return {"index": index, "page": page, "title": title, "url": page.url,
                 "managed": page in known,       # 是否已在服务注册（自建或已收养）
                 "key": known.get(page, "")}

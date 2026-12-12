@@ -134,6 +134,15 @@ class BrowserProxyLifecycle:
                 getattr(page, "context", None) not in self._guarded_contexts:
             await self._guard_debug_port(page)
 
+    def _base_context_args(self) -> dict:
+        """所有新建 context 共用的基础选项（viewport、HTTPS 忽略、录屏）。"""
+        args: dict = {"viewport": self.viewport}
+        if getattr(self, "ignore_https_errors", False):
+            args["ignore_https_errors"] = True
+        if self.record_video_dir:
+            args["record_video_dir"] = self.record_video_dir
+        return args
+
     def _har_context_args(self) -> dict:
         """服务自己建 default context 时的 HAR 录制参数。
 
@@ -215,13 +224,9 @@ class BrowserProxyLifecycle:
             launch_args["args"] = sorted(set(launch_args["args"]) | {"--no-sandbox"})
             self._browser = await self._playwright.chromium.launch(**launch_args)
 
-        context_args = {"viewport": self.viewport}
-        if self.ignore_https_errors:
-            context_args["ignore_https_errors"] = True
         if self.record_video_dir:
             os.makedirs(self.record_video_dir, exist_ok=True)
-            context_args["record_video_dir"] = self.record_video_dir
-        context_args.update(self._har_context_args())
+        context_args = {**self._base_context_args(), **self._har_context_args()}
 
         state_path = user_data.state_file()
         if os.path.isfile(state_path) and not self.no_storage:

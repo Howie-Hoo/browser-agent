@@ -222,11 +222,7 @@ class BrowserProxyAuth:
         ctx_name = f"profile::{name}"
         if ctx_name in self._contexts or ctx_name in self._pages:
             return {"ok": False, "error": f"已存在隔离 profile 会话 '{ctx_name}'，请先 close_tab 再加载"}
-        context_args = {"viewport": self.viewport, "storage_state": state}
-        if getattr(self, "ignore_https_errors", False):
-            context_args["ignore_https_errors"] = True
-        if self.record_video_dir:
-            context_args["record_video_dir"] = self.record_video_dir
+        context_args = {**self._base_context_args(), "storage_state": state}
         # 不带 record_har_path：HAR 文件只由 default context 写（见 proxy_network）
         try:
             context = await self._browser.new_context(**context_args)
