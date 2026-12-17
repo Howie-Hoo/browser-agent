@@ -115,7 +115,7 @@ Python ≥ 3.10；Windows / macOS / Linux 三平台同一套代码，
 ## 回归验证
 
 ```bash
-pytest tests/ -q                            # 958 单测（macOS 上 954 通过，4 支 Windows 专属用例跳过）。
+pytest tests/ -q                            # 963 单测（macOS 上 959 通过，4 支 Windows 专属用例跳过）。
                                            #  台架：fake_browser（假浏览器栈）+ browser_harness / server_harness /
                                            #  session_harness（各自领域共用的运行态与替身）；用例按关注点分文件：
                                            #  会话模型/锁语义/dispatch 命名空间/路由 ContextVar/标签页键归属/
@@ -166,7 +166,7 @@ pytest tests/ -q                            # 958 单测（macOS 上 954 通过�
                                            #  /shutdown 排水 / 关浏览器与建会话的交错（test_server_shutdown）；
                                            #  不该拉浏览器的端点 / 当前生效配置 / 崩溃日志 / 断连标志 / 日志出口
                                            #  （test_server_lifecycle）；进程树辨认与回收（身份形状校验 / 启动时间 /
-                                           #  纯函数 + 真进程链路）；精确清理决策 / 崩溃日志
+                                           #  纯函数 + 真进程链路 / 存活探测把僵尸算已退出）；精确清理决策 / 崩溃日志
                                            #  （另有 92 个 E2E 用例默认跳过）
 RUN_E2E=1 pytest tests/test_e2e_managed.py -v        # E2E 标的：managed 全命令面 + 并行证明（真并行/同会话保序/跨会话隔离）
                                                    #        + clip_screenshot 缺省落报告目录 + profile 默认加载路径的导航
@@ -618,7 +618,10 @@ scripts/release.sh          # 预检 → 版本一致性 → 单测 → tag → 
     `--orphans-only` 绝不关停在运行的服务：服务在跑就什么都不动，服务已死才回收并清
     记录。没有记录不扫全机。
   - 存活探测统一走 `proc_tree.is_alive`：存在但无权探测（EPERM / ACCESS_DENIED）
-    算「活着」；Windows 的 `os.kill(pid,0)` 实为 CTRL_C_EVENT，禁止直接用。
+    算「活着」；已经退出、只等父进程收尸的僵尸算「已退出」——`os.kill(pid, 0)` 对僵尸
+    同样成功，只凭它会把一台已经优雅退出的服务当成没退，清理工具干等满优雅窗口再误报
+    「升级为强杀」。状态从 Linux 的 `/proc/<pid>/stat`、其余类 Unix 的 `ps` stat 列读，
+    读不到时按「活着」算；Windows 的 `os.kill(pid,0)` 实为 CTRL_C_EVENT，禁止直接用。
   - client 拉起服务必须 `start_new_session`（POSIX）/ `DETACHED_PROCESS`（Windows），
     这是进程树清理与终端解耦的前提。本机 HTTP 探测绕过代理环境变量（ProxyHandler({})）。
 - attach 端口防护：自建页/收养页**页级** + 服务自建 context（isolated 会话）

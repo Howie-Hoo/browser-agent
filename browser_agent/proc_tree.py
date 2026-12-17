@@ -77,10 +77,55 @@ class Proc(NamedTuple):
 
 # ── 存活探测 ──────────────────────────────────────────────
 
+def _proc_stat_state(stat: bytes) -> Optional[str]:
+    """/proc/<pid>/stat 的状态字段（第 3 个字段）。comm 可能含空格与括号：从最后一个 ')'
+    之后开始数；形状不对返回 None。"""
+    try:
+        return stat[stat.rindex(b")") + 2:].split()[0].decode("ascii", "replace")
+    except (ValueError, IndexError):
+        return None
+
+
+def _exited_unreaped(pid: int) -> Optional[bool]:
+    """进程是否已经退出、只在等父进程收尸（POSIX 的僵尸）。读不到状态返回 None。
+
+    `os.kill(pid, 0)` 对僵尸同样成功，但它已经不在运行了。父进程还没收尸的时候（拉起
+    服务的进程活着，却没有去 wait 它），只凭 kill(0) 会把一台已经优雅退出的服务当成没退：
+    清理工具干等满优雅窗口，再误报「未在期限内完成，升级为强杀」。
+    Linux 读 /proc/<pid>/stat 的状态字段，其余类 Unix 看 ps 的 stat 列。
+    """
+    if os.path.isdir("/proc"):
+        return _proc_zombie(pid)
+    return _ps_zombie(pid)
+
+
+def _proc_zombie(pid: int, proc_root: str = "/proc") -> Optional[bool]:
+    """读 /proc/<pid>/stat 的状态字段：Z 是僵尸。读不到返回 None；形状不对算不是（按活着算）。"""
+    try:
+        with open(os.path.join(proc_root, str(int(pid)), "stat"), "rb") as f:
+            stat = f.read()
+    except OSError:
+        return None
+    return _proc_stat_state(stat) == "Z"
+
+
+def _ps_zombie(pid: int) -> Optional[bool]:
+    """看 ps 的 stat 列：以 Z 开头是僵尸。ps 起不来、超时，或什么都没打印返回 None。"""
+    try:
+        out = subprocess.run([_ps_binary(), "-o", "stat=", "-p", str(int(pid))], capture_output=True,
+                             text=True, timeout=5, check=False, env=_PS_ENV)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return None
+    state = (out.stdout or "").split()
+    return state[0].startswith("Z") if state else None
+
+
 def is_alive(pid: int) -> bool:
     """进程是否还活着。存在但无权探测（EPERM / ACCESS_DENIED）算「活着」。
 
     它确实在运行，只是不归我们查——当成已退出会让调用方清掉仍在用的 pid 文件。
+    已经退出、只等父进程收尸的僵尸算「已退出」（见 _exited_unreaped）；它的状态读不到时
+    仍按活着算。
     """
     if not isinstance(pid, int) or pid <= 0:
         return False
@@ -103,7 +148,7 @@ def is_alive(pid: int) -> bool:
         return False
     except PermissionError:
         return True
-    return True
+    return _exited_unreaped(pid) is not True
 
 
 def _kernel32():

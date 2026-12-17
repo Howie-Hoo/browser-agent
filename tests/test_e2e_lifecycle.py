@@ -216,6 +216,14 @@ def test_cli_reads_the_port_from_the_config_file():
         cleanup_home(home)
 
 
+def _assert_graceful_exit(stdout: str) -> None:
+    """清理走完的是优雅路径：请求关停之后就是「已退出 ✓」，没有升级。
+    只认「优雅关停」四个字不够——「已请求优雅关停」那一行也含它，等到干等满窗口再
+    强杀时同样能满足。"""
+    assert "已请求优雅关停" in stdout and "已退出 ✓" in stdout, stdout
+    assert "升级为" not in stdout and "强制终止" not in stdout, stdout
+
+
 def _log_file(home: str, port: int) -> str:
     """用例自己的临时 HOME 下、该端口实例的日志文件（每个实例一份：server-<端口>.log）。"""
     return os.path.join(home, "logs", f"server-{port}.log")
@@ -395,7 +403,7 @@ def test_cleanup_graceful_reaps_whole_tree(pages: str) -> None:
         server_pid = s.proc.pid
         r = _run_cleanup(home, "--port", str(CLEAN_PORT), timeout=60)
         assert r.returncode == 0, r.stdout + r.stderr
-        assert "优雅关停" in r.stdout
+        _assert_graceful_exit(r.stdout)
         assert wait_pid_gone(server_pid), "服务进程应退出"
         for p in chrome_kids:
             assert wait_pid_gone(p, 10), f"子进程 {p} 未随进程树退出（孤儿残留）"
@@ -658,7 +666,8 @@ def test_cleanup_only_stops_the_named_instance(pages: str) -> None:
         assert a.get("/status")["browser_active"] and b.get("/status")["browser_active"]
 
         r = _run_cleanup(home, "--port", str(MULTI_A))
-        assert r.returncode == 0 and "优雅关停" in r.stdout, r.stdout + r.stderr
+        assert r.returncode == 0, r.stdout + r.stderr
+        _assert_graceful_exit(r.stdout)
         assert wait_pid_gone(a.proc.pid), "被点名的实例应退出"
         a.proc = None
         assert not os.path.exists(_record(home, MULTI_A))

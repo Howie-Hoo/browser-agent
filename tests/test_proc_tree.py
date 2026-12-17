@@ -317,6 +317,74 @@ def test_existing_but_unqueriable_process_counts_as_alive(monkeypatch) -> None:
     assert pt.is_alive(4321) is False
 
 
+@pytest.mark.skipif(os.name == "nt", reason="POSIX 才有僵尸进程")
+def test_a_process_that_exited_but_was_not_reaped_counts_as_exited() -> None:
+    """僵尸（已经退出、只等父进程收尸）：os.kill(pid, 0) 对它同样成功，但它已经不在运行。
+    父进程没收尸时把它当成活着，清理工具会把一台已经优雅退出的服务当成没退，干等满
+    窗口再误报「升级为强杀」。"""
+    child = subprocess.Popen([sys.executable, "-c", "pass"],
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        deadline = time.monotonic() + 15                  # 等它真的退出、成了僵尸（这里不收尸）
+        while time.monotonic() < deadline and pt._exited_unreaped(child.pid) is not True:
+            time.sleep(0.05)
+        assert pt._exited_unreaped(child.pid) is True
+        os.kill(child.pid, 0)                             # 信号 0 仍然探得到它
+        assert pt.is_alive(child.pid) is False
+    finally:
+        child.wait(timeout=15)                            # 收尸
+    assert pt.is_alive(child.pid) is False
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX 信号语义")
+def test_unreadable_process_state_falls_back_to_alive(monkeypatch) -> None:
+    """状态读不到时按活着算：宁可多等，不能把在跑的进程当成已退出。"""
+    monkeypatch.setattr(pt, "_exited_unreaped", lambda pid: None)
+    assert pt.is_alive(os.getpid()) is True
+    monkeypatch.setattr(pt, "_exited_unreaped", lambda pid: True)
+    assert pt.is_alive(os.getpid()) is False
+
+
+def test_ps_state_decides_whether_a_process_is_a_zombie(monkeypatch) -> None:
+    """ps 的 stat 列以 Z 开头是僵尸；别的状态不是。ps 什么都没打印（起不来、查不到）是
+    「不知道」而不是「已退出」——后者会让清理工具把在跑的服务当成死的。"""
+    def ps_says(stdout, returncode=0):
+        monkeypatch.setattr(pt.subprocess, "run",
+                            lambda *a, **k: SimpleNamespace(stdout=stdout, returncode=returncode))
+    ps_says("Z\n")
+    assert pt._ps_zombie(4321) is True
+    ps_says("Zs+\n")                     # 状态字母后还带标志（会话领导 s、前台 +）：只看首字母
+    assert pt._ps_zombie(4321) is True
+    ps_says("S\n")
+    assert pt._ps_zombie(4321) is False
+    ps_says("Is+\n")
+    assert pt._ps_zombie(4321) is False
+    ps_says("", returncode=1)
+    assert pt._ps_zombie(4321) is None
+    monkeypatch.setattr(pt.subprocess, "run", lambda *a, **k: (_ for _ in ()).throw(OSError("no ps")))
+    assert pt._ps_zombie(4321) is None
+
+
+def test_proc_stat_decides_whether_a_process_is_a_zombie(tmp_path) -> None:
+    """Linux 的 /proc/<pid>/stat：状态字段是 Z 才算僵尸；文件读不到是「不知道」，形状不对
+    算不是（都按活着算）。"""
+    stat_file = tmp_path / "4321" / "stat"
+    stat_file.parent.mkdir()
+    assert pt._proc_zombie(4321, str(tmp_path)) is None          # 没有这个文件
+    for content, expected in [(b"4321 (chrome (helper) ) Z 1 4321 0", True), (b"4321 (node x) S 1 4321 0", False),
+                              (b"garbage", False), (b"4321 (x)", False)]:
+        stat_file.write_bytes(content)
+        assert pt._proc_zombie(4321, str(tmp_path)) is expected, content
+
+
+def test_proc_stat_state_is_read_after_the_last_parenthesis() -> None:
+    """comm 可能含空格与括号：状态字段从最后一个 ')' 之后开始数；形状不对返回 None。"""
+    assert pt._proc_stat_state(b"123 (chrome (helper) ) S 1 123 0") == "S"
+    assert pt._proc_stat_state(b"7 (node x) Z 1 7 0") == "Z"
+    assert pt._proc_stat_state(b"garbage without parens") is None
+    assert pt._proc_stat_state(b"1 (x)") is None
+
+
 # ── 命令行与身份 ──────────────────────────────────────────
 
 def test_service_cmdline_marks() -> None:
