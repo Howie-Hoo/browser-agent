@@ -480,3 +480,102 @@ def launched_service(port: int, url: str, prefix: str = "ba-e2e-svc-", env: dict
                 os.environ.pop(k, None)
             else:
                 os.environ[k] = v
+
+
+# ── 生命周期类 E2E 的公共助手（lifecycle / cleanup / shutdown 三套共用）────
+# 这三套都直接起服务进程，读它落在临时 HOME 里的日志与实例记录，用 HTTP 与清理工具收尾。
+
+def wait_port_closed(port: int, timeout: float = 25.0) -> None:
+    """等服务真正退出（关停响应先于排水返回，期间 /status 仍应答）。"""
+    import httpx
+    c = httpx.Client(timeout=2, proxy=None)
+    try:
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            try:
+                c.get(f"http://127.0.0.1:{port}/status")
+            except Exception:
+                return
+            time.sleep(0.3)
+        raise AssertionError(f"端口 {port} 的服务未在 {timeout}s 内退出")
+    finally:
+        c.close()
+
+
+def log_file(home: str, port: int) -> str:
+    """用例自己的临时 HOME 下、该端口实例的日志文件（每个实例一份：server-<端口>.log）。"""
+    return os.path.join(home, "logs", f"server-{port}.log")
+
+
+def record_file(home: str, port: int) -> str:
+    """用例自己的临时 HOME 下的实例记录路径（records.path_for 解析的是 pytest 进程的
+    BROWSER_AGENT_HOME——那里可能是用户的真实目录，绝不能拿它去读写）。"""
+    from browser_agent import records      # 实例记录目录名与被测代码取同一处
+    return os.path.join(home, records.DIR_NAME, f"{port}.json")
+
+
+def wait_browser_active(s: Service, timeout: float = 30.0) -> None:
+    deadline = time.time() + timeout
+    while time.time() < deadline:   # managed 启动即拉浏览器
+        if s.get("/status").get("browser_active"):
+            return
+        time.sleep(0.3)
+    raise AssertionError("浏览器未在期限内就绪")
+
+
+def wait_tree_recorded(home: str, port: int, timeout: float = 40.0) -> dict:
+    """等服务把浏览器树记进实例记录 run/<端口>.json（拉起浏览器之后在工作线程里记）。"""
+    path = record_file(home, port)
+    deadline = time.time() + timeout
+    tree = {}
+    while time.time() < deadline:
+        try:
+            with open(path, encoding="utf-8") as f:
+                tree = (json.load(f) or {}).get("tree") or {}
+        except (OSError, ValueError):
+            tree = {}
+        if tree.get("driver_pid") and tree.get("profile_dir"):
+            return tree
+        time.sleep(0.2)
+    raise AssertionError(f"pid 文件里没有浏览器树记录: {tree}")
+
+
+def kill_tree_quietly(s: Service, tree: dict) -> None:
+    """用例中途失败时的兜底：只结束本用例起的进程（服务进程组 + 记录在案的那一棵）。"""
+    import signal
+    import shutil
+    if s.proc is not None and s.proc.poll() is None:
+        try:
+            if os.name != "nt":
+                os.killpg(s.proc.pid, signal.SIGKILL)
+            else:
+                s.proc.kill()
+        except OSError:
+            pass
+    for key in ("driver_pid", "browser_pid"):
+        pid = (tree or {}).get(key) or 0
+        if pid and pid_alive(pid):
+            try:
+                resume_process(pid)      # 被冻结的进程先放行，才处理得了信号
+            except OSError:
+                pass
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except OSError:
+                pass
+    if os.path.isdir(s.home):
+        shutil.rmtree(s.home, ignore_errors=True)
+
+
+def shutdown_by_http(port: int) -> None:
+    import httpx
+    from browser_agent import utils as ba_utils
+    c = httpx.Client(timeout=15, proxy=None)
+    try:
+        st = c.get(f"http://127.0.0.1:{port}/status").json()
+        c.post(f"http://127.0.0.1:{port}/shutdown", json={"instance_id": st["instance_id"]})
+        wait_port_closed(port, timeout=ba_utils.SERVICE_EXIT_STUCK_SEC + 10)
+    except Exception:
+        pass
+    finally:
+        c.close()

@@ -189,12 +189,14 @@ RUN_E2E=1 pytest tests/test_e2e_attach.py -v         # E2E：attach 真机（CDP
 RUN_E2E=1 pytest tests/test_e2e_absorbed_attach.py -v  # E2E：调试端口防护真拦截 + 运行中 pin 拒切 + probe 真机
 RUN_E2E=1 pytest tests/test_e2e_lifecycle.py -v      # E2E 生命周期：CLI 从启动到关停（启动 + 关停日志链 + /status 字段）/
                                                    #   配置里的地址与端口经 client 启动生效、显式参数优先/
-                                                   #   attach 就绪与退出码 2/精确清理真机（优雅 + 挂死强杀 +
-                                                   #   冻结 driver 后硬杀 → 按登记回收）/driver 挂死时 /shutdown 不断链/
+                                                   #   attach 就绪窗口走完后退出码 2/经验前置闭环/go_back/JPEG/
+                                                   #   多文件上传/list_frames/隔离求值
+RUN_E2E=1 pytest tests/test_e2e_cleanup.py -v       # E2E 进程清理真机：优雅关停整树退出 + 挂死强杀 +
+                                                   #   冻结 driver 后硬杀 → 按登记回收/--orphans-only 不动在跑的服务/
+                                                   #   新实例回收前任孤儿/多实例下清理只动点名的那台
+RUN_E2E=1 pytest tests/test_e2e_shutdown.py -v      # E2E 关停与端口：driver 挂死时 /shutdown 不断链/
                                                    #   端口被占不启动且不动在跑实例/CLI 对早退的服务即时报原因/
-                                                   #   新实例回收前任孤儿/多实例下清理只动点名的那台/
-                                                   #   两个会话同时冷启动复用同一台/旧实例排水时重启等它退出/
-                                                   #   经验前置闭环/go_back/JPEG/多文件上传/list_frames/隔离求值/日志链完整性
+                                                   #   两个会话同时冷启动复用同一台/旧实例排水时重启等它退出
 ```
 
 **三平台真实执行（CI）**：`.github/workflows/ci.yml` 在分支推送与手动触发时跑。tag 推送
@@ -204,7 +206,7 @@ RUN_E2E=1 pytest tests/test_e2e_lifecycle.py -v      # E2E 生命周期：CLI �
   提交还没在别的分支上成功过的作业组（单测 6 腿 / E2E 2 腿 / macOS；一组里少一腿，整组
   照跑），三组都成功过就整轮跳过（约半分钟）；拿不到证据一律照跑
 - `unit`：Linux × Python 3.10/3.12/3.13/3.14，Windows × 3.10/3.13
-- `e2e`：Linux 与 Windows，各跑全部 6 套 E2E
+- `e2e`：Linux 与 Windows，各跑全部 8 套 E2E
 - `macos`：一台 macOS runner 依次跑单测（3.10、3.13）与 E2E——GitHub 的 macOS arm64
   runner 容量紧张，一轮里要的 macOS runner 越少越好
 

@@ -121,7 +121,7 @@ jobs:
         if: runner.os == 'Linux'
         run: python -m playwright install-deps chromium
       - name: E2E（真实浏览器，按文件并行）
-        run: python -m pytest tests/test_e2e_lifecycle.py tests/test_e2e_managed.py tests/test_e2e_attach.py tests/test_e2e_absorbed.py tests/test_e2e_diagnostics.py tests/test_e2e_absorbed_attach.py -v --dist loadfile -n 4 --durations=15
+        run: python -m pytest tests/test_e2e_managed.py tests/test_e2e_shutdown.py tests/test_e2e_cleanup.py tests/test_e2e_attach.py tests/test_e2e_absorbed.py tests/test_e2e_lifecycle.py tests/test_e2e_diagnostics.py tests/test_e2e_absorbed_attach.py -v --dist loadfile -n 4 --durations=15
 
   macos:
     name: macOS · 单测 3.10 / 3.13 + E2E
@@ -148,6 +148,6 @@ jobs:
       - name: 安装 Chromium（managed 模式）
         run: python -m playwright install chromium
       - name: E2E（真实浏览器，按文件并行）
-        run: python -m pytest tests/test_e2e_lifecycle.py tests/test_e2e_managed.py tests/test_e2e_attach.py tests/test_e2e_absorbed.py tests/test_e2e_diagnostics.py tests/test_e2e_absorbed_attach.py -v --dist loadfile -n 4 --durations=15
+        run: python -m pytest tests/test_e2e_managed.py tests/test_e2e_shutdown.py tests/test_e2e_cleanup.py tests/test_e2e_attach.py tests/test_e2e_absorbed.py tests/test_e2e_lifecycle.py tests/test_e2e_diagnostics.py tests/test_e2e_absorbed_attach.py -v --dist loadfile -n 4 --durations=15
         env:
           RUN_E2E: "1"
