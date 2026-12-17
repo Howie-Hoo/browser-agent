@@ -171,7 +171,9 @@ class Service:
         self.proc = None
         self.http = httpx.Client(timeout=90, proxy=None)
 
-    def start(self, timeout=45) -> None:
+    def start(self, timeout=90) -> None:
+        # 等待上限，不是断言：CI 上几个 worker 同时冷启动时（macOS runner 只有 3 核）服务要
+        # 三四十秒才应答，45 秒的余量太薄；起不来时多等一会儿无妨
         # 产物目录跟着临时 HOME 走：不设的话报告 / 截图落进仓库的 temp/，每跑一轮攒一批
         env = dict(os.environ, BROWSER_AGENT_HOME=self.home,
                    BROWSER_AGENT_REPORT_DIR=os.path.join(self.home, "reports"))
@@ -418,8 +420,10 @@ def resume_process(pid: int) -> None:
     _suspend_or_resume(pid, resume=True)
 
 
-def wait_devtools_port(profile_dir: str, timeout=25) -> int:
-    """轮询等待 Chrome 写出 DevToolsActivePort（解析复用 browser_attach）。"""
+def wait_devtools_port(profile_dir: str, timeout=90) -> int:
+    """轮询等待 Chrome 写出 DevToolsActivePort（解析复用 browser_attach）。等待上限放宽到
+    与 Service.start 同一量级：CI 上几个 worker 同时冷启动、runner 又慢时，Chrome 要几十秒
+    才写得出这个文件——慢无妨，起不来才失败。"""
     from browser_agent import browser_attach as ba
     deadline = time.time() + timeout
     while time.time() < deadline:
@@ -507,6 +511,15 @@ def log_file(home: str, port: int) -> str:
     return os.path.join(home, "logs", f"server-{port}.log")
 
 
+def log_tail(home: str, port: int, lines: int = 40) -> str:
+    """实例日志的末尾几行：用例失败时带出来（临时 HOME 随用例收尾就删了）。"""
+    try:
+        with open(log_file(home, port), encoding="utf-8", errors="replace") as f:
+            return "".join(f.readlines()[-lines:])
+    except OSError:
+        return "(没有日志文件)"
+
+
 def record_file(home: str, port: int) -> str:
     """用例自己的临时 HOME 下的实例记录路径（records.path_for 解析的是 pytest 进程的
     BROWSER_AGENT_HOME——那里可能是用户的真实目录，绝不能拿它去读写）。"""
@@ -514,7 +527,7 @@ def record_file(home: str, port: int) -> str:
     return os.path.join(home, records.DIR_NAME, f"{port}.json")
 
 
-def wait_browser_active(s: Service, timeout: float = 30.0) -> None:
+def wait_browser_active(s: Service, timeout: float = 90.0) -> None:
     deadline = time.time() + timeout
     while time.time() < deadline:   # managed 启动即拉浏览器
         if s.get("/status").get("browser_active"):
@@ -541,9 +554,16 @@ def wait_tree_recorded(home: str, port: int, timeout: float = 40.0) -> dict:
 
 
 def kill_tree_quietly(s: Service, tree: dict) -> None:
-    """用例中途失败时的兜底：只结束本用例起的进程（服务进程组 + 记录在案的那一棵）。"""
-    import signal
+    """用例中途失败时的兜底：只结束本用例起的进程——服务进程本身（独立进程组，整组带走），
+    以及实例记录里记在案的那一棵。
+
+    记在案的那一棵走被测代码自己的 reap_tree：按 pid + 启动时间 + profile 目录核对身份之后
+    才动手，登记过的 pid 已经被别的进程复用了也不碰；冻结的 driver 也杀得掉（SIGKILL /
+    taskkill /F 不需要它配合）。不自己拿 pid 去杀：Windows 上没有 SIGKILL，裸 pid 也认不出
+    进程是不是当初那一个。"""
     import shutil
+    import signal
+    from browser_agent import proc_tree
     if s.proc is not None and s.proc.poll() is None:
         try:
             if os.name != "nt":
@@ -552,17 +572,10 @@ def kill_tree_quietly(s: Service, tree: dict) -> None:
                 s.proc.kill()
         except OSError:
             pass
-    for key in ("driver_pid", "browser_pid"):
-        pid = (tree or {}).get(key) or 0
-        if pid and pid_alive(pid):
-            try:
-                resume_process(pid)      # 被冻结的进程先放行，才处理得了信号
-            except OSError:
-                pass
-            try:
-                os.kill(pid, signal.SIGKILL)
-            except OSError:
-                pass
+    # 用例通过时残留早已回收：先用便宜的探测筛一遍，不必每次收尾都去列进程表
+    pids = [(tree or {}).get(key) for key in ("driver_pid", "browser_pid")]
+    if tree and any(pid and pid_alive(pid) for pid in pids):
+        proc_tree.reap_tree(tree)
     if os.path.isdir(s.home):
         shutil.rmtree(s.home, ignore_errors=True)
 

@@ -23,7 +23,8 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 pytestmark = pytest.mark.skipif(not os.getenv("RUN_E2E"), reason="需要 RUN_E2E=1（真实浏览器）")
 
 from e2e_helpers import (Service, fresh_home, cleanup_home, start_page_server,  # noqa: E402
-                         ok_step, wait_active_batches, find_chrome, spawn_chrome, stop_chrome, run_cli)
+                         ok_step, run_cli, wait_active_batches, find_chrome, spawn_chrome, stop_chrome,
+                         log_tail)
 
 @pytest.fixture(scope="module")
 def pages():
@@ -181,7 +182,27 @@ def test_guards_in_user_context(svc, pages):
 
 # ── 并行：共享 default context 的两会话并发 ──────────────
 
-def test_concurrent_user_sessions_share_context(svc, pages):
+def _concurrent_failure_report(svc, chrome: dict, results: dict) -> str:
+    """并发用例失败时的现场：两批各自的步骤与耗时、那一刻的 /status 与浏览器里的页、服务日志
+    末尾——分得出「建页慢」「导航发出后卡」「多出了页」。临时 HOME 随夹具收尾就删，
+    所以在这里带出来。现场取不到就如实写取不到，不让它盖住真正的失败。"""
+    def _safely(label, read):
+        try:
+            return f"{label}：{read()}"
+        except Exception as e:                                   # noqa: BLE001
+            return f"{label}：（取不到：{e}）"
+    batches = {sid: [(s["action"], s.get("duration_ms"), s.get("ok")) for s in r.get("steps", [])]
+               for sid, r in results.items()}
+    return "\n".join([
+        f"两批的步骤（动作, 毫秒, 是否成功）：{batches}",
+        _safely("/status", lambda: {k: v for k, v in svc.get("/status").items()
+                                    if k in ("browser_active", "active_batches", "attach")}),
+        _safely("浏览器里的页", lambda: [(t.get("type"), t.get("url")) for t in _browser_tabs(chrome)]),
+        "--- 服务日志末尾 ---\n" + log_tail(svc.home, svc.port, 80),
+    ])
+
+
+def test_concurrent_user_sessions_share_context(svc, chrome, pages):
     """attach 下两个 user 会话（同一真实 profile context）并发执行——
     并行以 active_batches ≥ 2 为确定性判据；登录态共享（cookie 互通）。
 
@@ -206,8 +227,8 @@ def test_concurrent_user_sessions_share_context(svc, pages):
     t1.start(); t2.start(); t1.join(); t2.join()
     obs.join(timeout=8)
     assert observed.get("n", 0) >= 2, "未观测到两会话批同时执行（退化为串行）"
-    for sid in ("cu-a", "cu-b"):
-        assert results[sid]["ok"], (sid, [s.get("error") for s in results[sid].get("steps", []) if not s.get("ok")])
+    if not all(r["ok"] for r in results.values()):
+        pytest.fail("并发批没过：" + _concurrent_failure_report(svc, chrome, results))
     for sid in ("cu-a", "cu-b"):
         # 共享 context：各自页面上都读得到双方写的 cookie（会话已存在，context 参数不再生效）
         r = svc.run([{"action": "eval_js", "script": "document.cookie"}], sid=sid)

@@ -115,7 +115,7 @@ Python ≥ 3.10；Windows / macOS / Linux 三平台同一套代码，
 ## 回归验证
 
 ```bash
-pytest tests/ -q                            # 993 单测（macOS 上 989 通过，4 支 Windows 专属用例跳过）。
+pytest tests/ -q                            # 1000 单测（macOS 上 996 通过，4 支 Windows 专属用例跳过）。
                                            #  台架：fake_browser（假浏览器栈）+ browser_harness / server_harness /
                                            #  session_harness（各自领域共用的运行态与替身）；用例按关注点分文件：
                                            #  会话模型/锁语义/dispatch 命名空间/路由 ContextVar/标签页键归属/
@@ -160,7 +160,8 @@ pytest tests/ -q                            # 993 单测（macOS 上 989 通过�
                                            #   examples/ 的示例命令批）、CI 的形状（只占一台 macOS runner、tag 与 PR 事件
                                            #   不触发、每一步 E2E 都列全文件、E2E 文件不共用端口）（test_project_docs）；
                                            #  发版闸的 CI 那一半——哪些作业算证据、什么时候等、macOS 真失败照样拦
-                                           #  （test_release_gate）；
+                                           #  （test_release_gate）；E2E 公共助手里有分支的几个——兜底清理
+                                           #  只动登记在案、身份对得上的进程，等进程树登记（test_harness_e2e）；
                                            #  结构守卫——文件 ≤ 800 行、函数 ≤ 50 行，测试里两条分步走查的 E2E 写明豁免理由、
                                            #  源码指纹盖住服务进程的每个模块
                                            #  （test_structure）；实例记录的生命周期（test_instance_records）；
@@ -211,7 +212,8 @@ RUN_E2E=1 pytest tests/test_e2e_shutdown.py -v      # E2E 关停与端口：driv
   runner 容量紧张，一轮里要的 macOS runner 越少越好
 
 E2E 的端口一律取 18000–18999，各文件互不重叠，`pytest-xdist --dist loadfile` 按文件分给
-几个 worker 并行，耗时长的文件排在前面先开工。`tests/test_project_docs.py` 守着：每一步
+几个 worker 并行（CI 里 `-n auto`，worker 数取 runner 的核数——macOS runner 只有 3 核），
+耗时长的文件排在前面先开工。`tests/test_project_docs.py` 守着：每一步
 E2E 都列全 `test_e2e_*.py`、各文件的端口两两不相交。并行时机器负载大，用例里「睡一小会儿
 再断言对方已经做完」的写法会偶发失败：先后关系靠观测（`wait_active_batches`、轮询状态），
 不靠 `sleep`；墙钟断言的两侧都要留出秒级的余量。managed 用 Playwright Chromium，attach 用
