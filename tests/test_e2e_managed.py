@@ -370,14 +370,15 @@ def test_status_fields(svc):
 
 def test_parallel_batches_across_sessions(svc, pages):
     """两会话的长批并发执行：飞行中 active_batches ≥ 2（结构性并行证明），
-    各自命令落在各自的页；墙钟只作宽松下限（不受系统瞬时负载影响的确定性判据）。"""
+    各自命令落在各自的页；墙钟兜住「登记了却在锁上排队」那一种倒退。"""
     import threading, time as _time
+    wait_sec = 4.0
     results = {}
 
     def _batch(sid, page_url):
         results[sid] = svc.run([
             {"action": "navigate", "url": page_url},
-            {"action": "wait_ms", "ms": 1500},
+            {"action": "wait_ms", "ms": int(wait_sec * 1000)},
             # 关键：等待期间另一会话在跑——之后读取的仍是本会话的页
             {"action": "get_text", "selector": "h1"},
         ], sid=sid)
@@ -397,10 +398,11 @@ def test_parallel_batches_across_sessions(svc, pages):
     text_a = next(s for s in results["par-a"]["steps"] if s["action"] == "get_text")["data"]["text"]
     text_b = next(s for s in results["par-b"]["steps"] if s["action"] == "get_text")["data"]["text"]
     assert "标的" in text_a and "第二页" in text_b
-    # 确定性判据：飞行中同时存在 ≥2 个批（真并行）；墙钟宽松下限防倒退回串行
+    # 确定性判据：飞行中同时存在 ≥2 个批（真并行）。墙钟的上下限之间要留够：两批各等
+    # 4 秒，排队的话至少 8 秒、并行约 4 秒——上限取正中，两边各留 2 秒给机器负载
     obs.join(timeout=8)
     assert observed.get("n", 0) >= 2, "未观测到两批同时执行（退化为串行）"
-    assert elapsed < 3.2, f"两批并发耗时 {elapsed:.2f}s——明显串行化"
+    assert elapsed < wait_sec * 1.5, f"两批并发耗时 {elapsed:.2f}s——登记了却在排队，没有并行执行"
     svc.post("/session/stop", {"session_id": "par-a"})
     svc.post("/session/stop", {"session_id": "par-b"})
 
@@ -422,7 +424,8 @@ def test_same_session_batches_serialize(svc, pages):
     t1 = threading.Thread(target=_batch, args=("first",))
     t2 = threading.Thread(target=_batch, args=("second",))
     t1.start()
-    import time as _sleep; _sleep.sleep(0.4)  # 保证 first 先到达拿锁（同会话串行）
+    # 等 first 确实在执行再发 second：到达顺序靠观测，不靠睡一小会儿
+    assert wait_active_batches(lambda: svc.get("/status"), 1, timeout=10) >= 1, "first 迟迟没有进入执行"
     t2.start(); t1.join(); t2.join()
     assert results["first"]["ok"] and results["second"]["ok"]
     assert order == ["first", "second"], "同会话批必须按到达顺序串行"
@@ -595,9 +598,8 @@ def test_control_op_serializes_with_batch(svc, pages):
         ], sid="busy-1")
 
     t = threading.Thread(target=_long); t.start()
-    _t.sleep(1.0)  # 确保批已在执行
-    st = svc.get("/status")
-    assert st["active_batches"] >= 1, "in-flight 计数未反映正在执行的批"
+    # 等批确实在执行再发控制操作：靠观测，不靠睡一小会儿
+    assert wait_active_batches(lambda: svc.get("/status"), 1, timeout=10) >= 1, "批迟迟没有进入执行"
     t0 = _t.monotonic()
     stop = svc.post("/session/stop", {"session_id": "busy-1"})
     stop_elapsed = _t.monotonic() - t0

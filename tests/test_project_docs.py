@@ -6,13 +6,15 @@
   每条硬规则的标志性写法都在（删掉某条规则会红）；它用反引号点名的东西在 AGENTS.md
   里都找得到。两份文件在语义上是否一致，守卫看不出来——改其中一份时另一份要对着读。
 - 文档里的数量与清单跟代码走：分发器认识的每条命令都在 command-reference 里点名；
-  README 中英两份写的命令数等于分发器的命令数；文档里的相对链接都指向存在的文件。
+  README 中英两份写的命令数等于分发器的命令数；文档里的相对链接都指向存在的文件；
+  CI 只占一台 macOS runner、tag 与 PR 事件不触发、E2E 文件之间不共用端口。
   这些是会随代码漂移的事实，靠人数会漏。
 """
 from __future__ import annotations
 
 import asyncio
 import ast
+import itertools
 import re
 from pathlib import Path
 
@@ -116,50 +118,137 @@ def test_agents_md_test_counts_match_the_collected_suite(request: pytest.Fixture
 
 
 def test_ci_runs_every_e2e_file() -> None:
-    """CI 的 E2E 作业把要跑的文件一个个写死了：新加一套 E2E 忘了登记，它在 CI 上就永远不会跑
-    （Windows / Linux 的行为以 CI 为准，漏跑等于没验证）。"""
+    """CI 把要跑的 E2E 文件一个个写死了：新加一套 E2E 忘了登记，它在 CI 上就永远不会跑；
+    哪一步漏列一个文件，那一步就少跑一套（Windows / Linux / macOS 的行为以 CI 为准，漏跑
+    等于没验证）。每一条跑 E2E 的命令都要列全，三处还得是同一份清单。"""
     e2e_files = {path.name for path in (REPO / "tests").glob("test_e2e_*.py")}
-    listed = set(re.findall(r"tests/(test_e2e_\w+\.py)", _text(".github/workflows/ci.yml")))
-    assert listed == e2e_files, (sorted(listed), sorted(e2e_files))
+    commands = [line.strip() for line in _text(".github/workflows/ci.yml").splitlines()
+                if "pytest" in line and "test_e2e_" in line]
+    assert len(commands) == 2 and commands[0] == commands[1], commands   # Linux / Windows 一处，macOS 一处
+    listed = set(re.findall(r"tests/(test_e2e_\w+\.py)", commands[0]))
+    assert listed == e2e_files, (commands[0], sorted(e2e_files - listed))
 
 
 def _ci_workflow() -> dict:
     return yaml.safe_load(_text(".github/workflows/ci.yml"))
 
 
-def test_the_gate_names_every_job_the_workflow_defines() -> None:
-    """gate 按作业名查「这个作业在别的分支上成功过」：名字对不上不会出错，只会永远不跳过。
-    这里钉住两件事——workflow 里每个作业展开后的名字都在 gate 的名单里，名单里也没有
-    已经不存在的名字。"""
-    jobs = _ci_workflow()["jobs"]
-    gate_script = "\n".join(step.get("run", "") for step in jobs["gate"]["steps"])
-    listed = set(re.findall(r'"((?:单测|E2E|macOS)[^"]*)"', gate_script))
-    defined = set()
-    for job_id, job in jobs.items():
+def _expanded_jobs() -> list:
+    """gate 以外每个作业按矩阵展开后的 (名字, runs-on)。"""
+    expanded = []
+    for job_id, job in _ci_workflow()["jobs"].items():
         if job_id == "gate":
             continue
-        template = job["name"]
         matrix = job.get("strategy", {}).get("matrix", {}) or {}
         combos = matrix.get("include", [{}])          # include 列表逐项就是一组取值
         for axis, values in matrix.items():
             if axis != "include":
                 combos = [{**combo, axis: value} for combo in combos for value in values]
         for combo in combos:
-            defined.add(re.sub(r"\$\{\{ *matrix\.(\w+) *\}\}", lambda m: str(combo.get(m.group(1), m.group(0))), template))
+            def fill(text, combo=combo):              # 把 ${{ matrix.轴 }} 换成这一组的取值
+                return re.sub(r"\$\{\{ *matrix\.(\w+) *\}\}", lambda m: str(combo.get(m.group(1), m.group(0))), text)
+            expanded.append((fill(job["name"]), fill(str(job["runs-on"]))))
+    return expanded
+
+
+def _triggers() -> dict:
+    triggers = _ci_workflow()                            # PyYAML 按 YAML 1.1 把键 on 读成 True
+    return triggers.get(True, triggers.get("on"))
+
+
+def test_the_gate_names_every_job_the_workflow_defines() -> None:
+    """gate 按作业名查「这个作业在别的分支上成功过」：名字对不上不会出错，只会永远不跳过。
+    这里钉住两件事——workflow 里每个作业展开后的名字都在 gate 的名单里，名单里也没有
+    已经不存在的名字。"""
+    gate_script = "\n".join(step.get("run", "") for step in _ci_workflow()["jobs"]["gate"]["steps"])
+    listed = set(re.findall(r'"((?:单测|E2E|macOS)[^"]*)"', gate_script))
+    defined = {name for name, _ in _expanded_jobs()}
     assert defined == listed, (sorted(defined - listed), sorted(listed - defined))
 
 
 def test_heavy_jobs_wait_for_the_gate_and_macos_is_one_runner() -> None:
-    """除 gate 外每个作业都要先问 gate；macOS 只占一台 runner（单测与 E2E 串在同一个作业里），
-    tag 推送不触发。"""
+    """除 gate 外每个作业都要先问 gate；macOS 只占一台 runner（单测与 E2E 串在同一个作业里，
+    矩阵里也不许再排 macOS）；tag 推送与 PR 事件不触发。"""
     jobs = _ci_workflow()["jobs"]
     for job_id, job in jobs.items():
         if job_id != "gate":
             assert job["needs"] == "gate" and job["if"] == f"needs.gate.outputs.{job_id} != 'skip'", job_id
-    assert [job_id for job_id, job in jobs.items() if "macos" in str(job["runs-on"])] == ["macos"]
-    triggers = _ci_workflow()                            # PyYAML 按 YAML 1.1 把键 on 读成 True
-    triggers = triggers.get(True, triggers.get("on"))
-    assert "branches" in triggers["push"]               # 只限分支：tag 推送不触发
+    on_macos = [name for name, runs_on in _expanded_jobs() if "macos" in runs_on]
+    assert on_macos == ["macOS · 单测 3.10 / 3.13 + E2E"], on_macos
+    push = _triggers()["push"]
+    assert "branches" in push and "tags" not in push    # 只限分支：tag 指向的提交已经跑过
+    assert "pull_request" not in _triggers()            # PR 分支的推送已经跑过同一个提交
+
+
+# E2E 的端口一律取这个段：延时、毫秒数都不在其中，文件里落在这段里的整数常量就都是端口
+_E2E_PORT_BLOCK = range(18000, 19000)
+_PORT_IN_TEXT = re.compile(r"(?<!\d)18\d{3}(?!\d)")     # 字符串里的端口（地址字面量）
+
+
+def _const_of(node: ast.expr, consts: dict):
+    """模块级常量表达式求值：整数、已经求过的常量名、两者之间的加减；别的形状返回 None。"""
+    if isinstance(node, ast.Constant) and type(node.value) is int:
+        return node.value
+    if isinstance(node, ast.Name):
+        return consts.get(node.id)
+    if isinstance(node, ast.BinOp) and isinstance(node.op, (ast.Add, ast.Sub)):
+        left, right = _const_of(node.left, consts), _const_of(node.right, consts)
+        if left is None or right is None:
+            return None
+        return left + right if isinstance(node.op, ast.Add) else left - right
+    return None
+
+
+def _e2e_ports(path: Path) -> tuple:
+    """一个 E2E 文件用到的端口 → (端口集合, 取在端口段之外的 *PORT 常量名)。
+
+    文件里落在端口段内的整数常量、以及字符串里写着的端口（地址字面量）都算端口；模块级常量
+    之间的加减（PAGE_PORT + 1）也求值。直接拿一个段外的数字去绑端口、又不经 *PORT 常量的
+    写法，这里看不见。"""
+    tree = ast.parse(path.read_text(encoding="utf-8"))
+    ports = {node.value for node in ast.walk(tree)
+             if isinstance(node, ast.Constant) and type(node.value) is int and node.value in _E2E_PORT_BLOCK}
+    ports.update(int(found) for node in ast.walk(tree)
+                 if isinstance(node, ast.Constant) and isinstance(node.value, str)
+                 for found in _PORT_IN_TEXT.findall(node.value))
+    consts: dict = {}
+    stray = []
+    for stmt in tree.body:
+        if not (isinstance(stmt, ast.Assign) and len(stmt.targets) == 1 and isinstance(stmt.targets[0], ast.Name)):
+            continue
+        name, value = stmt.targets[0].id, _const_of(stmt.value, consts)
+        if value is None:
+            continue
+        consts[name] = value
+        if value in _E2E_PORT_BLOCK:
+            ports.add(value)
+        elif "PORT" in name:
+            stray.append(name)
+    return ports, stray
+
+
+def test_e2e_files_never_share_a_port() -> None:
+    """E2E 按文件分给几个 worker 并行跑。两个文件用到同一个端口时，轻则一方启动超时，重则
+    一方的清理命中另一方正在跑的实例——报错指向的还是无关的文件。每个文件用到的端口号
+    两两不相交，且都取在 E2E 端口段里。"""
+    scans = {path.name: _e2e_ports(path) for path in (REPO / "tests").glob("test_e2e_*.py")}
+    stray = {name: found for name, (_, found) in scans.items() if found}
+    assert not stray, f"端口要取 {_E2E_PORT_BLOCK.start}–{_E2E_PORT_BLOCK.stop - 1} 里的号：{stray}"
+    ports = {name: found for name, (found, _) in scans.items()}
+    assert all(ports.values()), sorted(name for name, found in ports.items() if not found)
+    shared = {}
+    for first, second in itertools.combinations(sorted(ports), 2):
+        if ports[first] & ports[second]:
+            shared[f"{first} / {second}"] = sorted(ports[first] & ports[second])
+    assert not shared, shared
+
+
+def test_port_scan_follows_module_constants(tmp_path) -> None:
+    """端口写成算式（PAGE_PORT + 1）、写进地址字符串里也认得；延时、毫秒数不在端口段里，不算端口。"""
+    path = tmp_path / "test_e2e_sample.py"
+    path.write_text("PAGE_PORT = 18791\nSVC_PORT = PAGE_PORT + 1\nWAIT_MS = 1500\nAPI_PORT = 9333\n"
+                    "BASE = 'http://127.0.0.1:18799/x'\n", encoding="utf-8")
+    assert _e2e_ports(path) == ({18791, 18792, 18799}, ["API_PORT"])
 
 
 def test_example_command_batches_are_valid() -> None:

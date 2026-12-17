@@ -23,6 +23,7 @@ from e2e_helpers import (Service, fresh_home, cleanup_home, start_page_server,  
                          suspend_process, resume_process, pid_alive)
 from browser_agent import records  # noqa: E402
 from browser_agent import utils as ba_utils  # noqa: E402
+from browser_agent.client import SERVICE_READY_SEC  # noqa: E402
 
 PAGE_PORT = 18801
 SVC_PORT = 18802
@@ -261,9 +262,11 @@ def test_orphans_only_hook_never_touches_a_live_service(pages):
         cleanup_home(home)
 
 
-def test_cli_attach_unreachable_target_exits_2():
+def test_cli_attach_unreachable_target_exits_2(monkeypatch):
     """attach 目标端口不在监听（offline 分类）→ CLI 退出码 2（需要用户动作）。"""
     import httpx
+    # 就绪窗口默认 20 秒，是留给用户点「允许」的；这里只验窗口走完后的出路，不必真等
+    monkeypatch.setenv("BROWSER_AGENT_ATTACH_READY_SEC", "2")
     home = fresh_home("ba-cli-att-")
     fake = tempfile.mkdtemp(prefix="ba-fake-offline-")
     open(os.path.join(fake, "Local State"), "w").write("{}")
@@ -598,7 +601,9 @@ def test_cli_start_on_an_occupied_port_fails_fast_with_the_reason(pages: str) ->
             elapsed = time.monotonic() - t0
             assert code == 1, out
             assert f"端口 {BUSY_PORT} 已被占用" in out and "退出码 2" in out, out
-            assert elapsed < 25, f"应当在服务进程退出后的窄窗口里就失败，而不是等满启动窗口（实际 {elapsed:.1f}s）"
+            # 走的是「服务进程已退出」那条路（带退出码与原因），不是等满启动窗口报启动超时
+            assert "启动超时" not in out, out
+            assert elapsed < SERVICE_READY_SEC, f"等满启动窗口（{SERVICE_READY_SEC:.0f}s）才失败（实际 {elapsed:.1f}s）"
         finally:
             cleanup_home(home)
 

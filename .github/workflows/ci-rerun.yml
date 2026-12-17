@@ -2,8 +2,9 @@ name: CI · 排不到 runner 的作业自动重跑
 
 # macOS runner 容量不足时，作业排满 15 分钟拿不到 runner 就被取消：它一个步骤都没跑过
 # （0 个步骤、没有分到 runner），CI 这一轮以 failure 结束。这样的作业没有检验任何代码，
-# 重跑即可。CI 每次结束后来看一眼：有这样的作业就重跑这一轮里没成功的作业，最多重跑到
-# 第 4 次尝试。整轮被取消的（concurrency 抢占、人为取消）不在此列。
+# 重跑即可。CI 每次结束后来看一眼：这一轮没成功的作业只有这一种，就重跑它们，最多重跑到
+# 第 4 次尝试；另有真没过的作业时不自动重跑——偶发的失败不该被顺手洗绿，留给下一次推送。
+# 整轮被取消的（concurrency 抢占、人为取消）不在此列。
 on:
   workflow_run:
     workflows: ["CI"]
@@ -33,11 +34,20 @@ jobs:
         run: |
           set -euo pipefail
           if [ -z "$RUN" ]; then echo "没有指定运行号"; exit 0; fi
-          stuck="$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RUN/jobs?per_page=100" \
-            --jq '[.jobs[] | select(.conclusion == "cancelled" and ((.steps // []) | length == 0)) | .name] | join("、")')"
+          jobs="repos/$GITHUB_REPOSITORY/actions/runs/$RUN/jobs?per_page=100"
+          stuck="$(gh api "$jobs" --jq '
+            [.jobs[] | select(.conclusion == "cancelled" and ((.steps // []) | length == 0)) | .name] | join("、")')"
           if [ -z "$stuck" ]; then
             echo "运行 $RUN 里没有排不到 runner 的作业，不重跑"
             exit 0
           fi
           echo "排不到 runner 的作业：$stuck"
+          # 没成功的作业里，除了上面这一种还有别的（真失败、超时、跑了一半被取消）：不重跑
+          real="$(gh api "$jobs" --jq '
+            [.jobs[] | select(.conclusion != "success" and .conclusion != "skipped")
+             | select(.conclusion != "cancelled" or ((.steps // []) | length > 0)) | .name] | join("、")')"
+          if [ -n "$real" ]; then
+            echo "::warning::这一轮还有真没过的作业，不自动重跑：$real"
+            exit 0
+          fi
           gh run rerun "$RUN" --failed

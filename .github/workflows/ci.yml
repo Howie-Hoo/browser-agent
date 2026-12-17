@@ -3,17 +3,17 @@ name: CI
 # 三平台真实执行：「Windows / macOS / Linux 都兼容」靠这里跑出来，不靠声明。
 # - 单测矩阵：Linux 覆盖声明的下限与主流 Python 版本，Windows 取下限与当前主力版本
 # - E2E：真实浏览器——managed 模式用 Playwright Chromium，attach 模式用 runner 自带的
-#   Chrome；进程清理（优雅 / 挂死强杀 / 硬杀后孤儿回收）在三个平台各真跑一遍。六个 E2E
-#   文件的端口段互不重叠，按文件分给几个 worker 并行跑
+#   Chrome；进程清理（优雅 / 挂死强杀 / 硬杀后孤儿回收）在三个平台各真跑一遍。E2E 文件的
+#   端口互不重叠，按文件分给几个 worker 并行跑；最长的文件排在最前，先开工
 # - macOS：一台 runner 依次跑单测（3.10、3.13）与 E2E。GitHub 的 macOS arm64 runner 容量
 #   紧张，作业排满 15 分钟拿不到 runner 就会被取消——一轮里要的 macOS runner 越少越好
 # - gate：同一个提交不跑第二遍。分支上跑绿之后快进合并进 main，main 上那一轮只补这个
-#   提交还没在别处成功过的作业（都成功过就整轮跳过）。tag 推送不触发
+#   提交还没在别处成功过的作业组（单测 6 腿 / E2E 2 腿 / macOS——一组里少一腿，整组照跑），
+#   三组都成功过就整轮跳过。tag 推送不触发（指向的提交已经跑过）；也不监听 PR 事件（PR
+#   分支的推送已经跑过同一个提交，再监听就是同一个提交跑两遍）
 on:
   push:
     branches: ["**"]
-  pull_request:
-    branches: [main]
   workflow_dispatch:
 
 permissions:
@@ -44,8 +44,8 @@ jobs:
           api="repos/$GITHUB_REPOSITORY/actions"
           succeeded="$(mktemp)"
           ids=""
-          # 手动触发的一律全跑；PR 跑的是与 main 合并后的提交，不与分支上的运行互认。
-          # 查不到就当没有：拿不到「已经成功」的证据时一律照跑，绝不凭空跳过
+          # 手动触发的一律全跑。查不到就当没有：拿不到「已经成功」的证据时一律照跑，
+          # 绝不凭空跳过
           if [ "${{ github.event_name }}" = "push" ]; then
             ids="$(gh api "$api/runs?head_sha=$GITHUB_SHA&per_page=30" \
               --jq '.workflow_runs[] | select(.path == ".github/workflows/ci.yml" and .id != '"$GITHUB_RUN_ID"' and .status == "completed") | .id')" \
@@ -56,7 +56,8 @@ jobs:
               --jq '.jobs[] | select(.conclusion == "success") | .name' >> "$succeeded" \
               || echo "::warning::读不到运行 $id 的作业（gh api 失败），它的成功不计入"
           done
-          # $1 = 输出名；其余 = 这一组作业的名字。每一个都成功过才跳过——少一个、改了名都照跑
+          # $1 = 输出名；其余 = 这一组作业的名字。每一个都成功过才跳过——少一腿、改了名，
+          # 整组照跑
           verdict() {
             local out="$1"; shift
             local missing=0
@@ -120,7 +121,7 @@ jobs:
         if: runner.os == 'Linux'
         run: python -m playwright install-deps chromium
       - name: E2E（真实浏览器，按文件并行）
-        run: python -m pytest tests/test_e2e_lifecycle.py tests/test_e2e_managed.py tests/test_e2e_attach.py tests/test_e2e_absorbed.py tests/test_e2e_diagnostics.py tests/test_e2e_absorbed_attach.py -v --dist loadfile -n 4
+        run: python -m pytest tests/test_e2e_lifecycle.py tests/test_e2e_managed.py tests/test_e2e_attach.py tests/test_e2e_absorbed.py tests/test_e2e_diagnostics.py tests/test_e2e_absorbed_attach.py -v --dist loadfile -n 4 --durations=15
 
   macos:
     name: macOS · 单测 3.10 / 3.13 + E2E
@@ -147,6 +148,6 @@ jobs:
       - name: 安装 Chromium（managed 模式）
         run: python -m playwright install chromium
       - name: E2E（真实浏览器，按文件并行）
-        run: python -m pytest tests/test_e2e_lifecycle.py tests/test_e2e_managed.py tests/test_e2e_attach.py tests/test_e2e_absorbed.py tests/test_e2e_diagnostics.py tests/test_e2e_absorbed_attach.py -v --dist loadfile -n 4
+        run: python -m pytest tests/test_e2e_lifecycle.py tests/test_e2e_managed.py tests/test_e2e_attach.py tests/test_e2e_absorbed.py tests/test_e2e_diagnostics.py tests/test_e2e_absorbed_attach.py -v --dist loadfile -n 4 --durations=15
         env:
           RUN_E2E: "1"

@@ -183,32 +183,35 @@ def test_guards_in_user_context(svc, pages):
 
 def test_concurrent_user_sessions_share_context(svc, pages):
     """attach 下两个 user 会话（同一真实 profile context）并发执行——
-    并行以 active_batches ≥ 2 为确定性判据；登录态共享（cookie 互通）。"""
+    并行以 active_batches ≥ 2 为确定性判据；登录态共享（cookie 互通）。
+
+    读 cookie 放在两批都写完之后：并发批里边写边读的话，读到的是不是双方的取决于当时
+    的调度——机器一慢就是偶发失败。"""
     import threading
     results = {}
 
-    def _batch(sid, marker):
+    def _write(sid, marker):
         results[sid] = svc.run([
             {"action": "navigate", "url": pages},
             {"action": "eval_js", "script": f"document.cookie='c_{marker}=1;path=/'"},
-            {"action": "wait_ms", "ms": 1200},
-            {"action": "eval_js", "script": "document.cookie"},
+            {"action": "wait_ms", "ms": 1200},         # 等待期间另一会话在跑
         ], sid=sid, context="user")
 
     observed = {}
     obs = threading.Thread(target=lambda: observed.update(n=wait_active_batches(lambda: svc.get("/status"), n=2)),
                            daemon=True)
     obs.start()
-    t1 = threading.Thread(target=_batch, args=("cu-a", "a"))
-    t2 = threading.Thread(target=_batch, args=("cu-b", "b"))
+    t1 = threading.Thread(target=_write, args=("cu-a", "a"))
+    t2 = threading.Thread(target=_write, args=("cu-b", "b"))
     t1.start(); t2.start(); t1.join(); t2.join()
     obs.join(timeout=8)
     assert observed.get("n", 0) >= 2, "未观测到两会话批同时执行（退化为串行）"
     for sid in ("cu-a", "cu-b"):
-        r = results[sid]
-        assert r["ok"], (sid, [s.get("error") for s in r.get("steps", []) if not s.get("ok")])
-        # 共享 context：能看到对方写的 cookie
-        vals = " ".join(str(s["data"].get("value")) for s in r["steps"] if s["action"] == "eval_js")
+        assert results[sid]["ok"], (sid, [s.get("error") for s in results[sid].get("steps", []) if not s.get("ok")])
+    for sid in ("cu-a", "cu-b"):
+        # 共享 context：各自页面上都读得到双方写的 cookie（会话已存在，context 参数不再生效）
+        r = svc.run([{"action": "eval_js", "script": "document.cookie"}], sid=sid)
+        vals = str(ok_step(r, 0)["value"])
         assert "c_a=1" in vals and "c_b=1" in vals, f"{sid} 未看到双方 cookie（共享登录态失效）"
         svc.post("/session/stop", {"session_id": sid})
 

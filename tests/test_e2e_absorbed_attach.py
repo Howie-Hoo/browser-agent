@@ -103,7 +103,11 @@ def test_pin_blocks_silent_browser_switch(pages):
         sel = s.post("/attach/select", {"attach_dir": dir_b})
         assert sel["ok"]
         stop_chrome(chrome_a)
-        time.sleep(1.0)  # 让服务感知断连
+        # 等服务感知断连：感知是事件驱动的，但机器慢时要等得到——看 /status 的 browser_active
+        deadline = time.time() + 15
+        while s.get("/status").get("browser_active") and time.time() < deadline:
+            time.sleep(0.1)
+        assert s.get("/status").get("browser_active") is False, "服务迟迟没有感知到浏览器已断开"
 
         r2 = s.run([{"action": "get_title"}], sid="pin")
         assert r2["ok"] is False, "重连到另一台浏览器应被拒绝"

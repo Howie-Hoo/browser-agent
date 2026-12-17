@@ -1,13 +1,14 @@
 #!/usr/bin/env bash
-# 发版脚本：预检 → 版本一致性 → 单测 → tag → 推送 → GitHub Release 一体化。
+# 发版脚本：预检 → 版本一致性 → 发版闸（本机全量 + CI）→ tag → 推送 → GitHub Release 一体化。
 #
 # 用法：
 #   scripts/release.sh                # 以 browser_agent/__version__ 为准
 #   scripts/release.sh 2026.11.22     # 显式指定版本（仍须与 __version__ 一致）
-#   scripts/release.sh --skip-tests   # 跳过单测（不建议）
+#   scripts/release.sh --skip-tests   # 跳过发版闸（不建议）
 #
 # 前提：版本号 bump 已随版本提交进入 main（惯例 `feat: vX — 主题`，正文即变更清单，
-#      会被原样用作 release notes）。
+#      会被原样用作 release notes）。发版在 macOS 上跑：本机全量补的是三平台里 macOS 的
+#      那一半，另外两半看这个提交的 CI（本机要有 Playwright Chromium 与 Chrome）。
 # 产物：annotated tag vX（指向发布时 HEAD）+ GitHub Release（自动标 latest）。
 
 set -euo pipefail
@@ -52,7 +53,7 @@ tag="v$version"
 [ "$pkg_version" = "$version" ] \
   || die "browser_agent/__init__.py = $pkg_version ≠ $version"
 [ "$plugin_version" = "$version" ] \
-  || die ".claude-plugin/plugin.json = $plugin_version ≠ $version（插件市场靠它识别更新，必须随版本同步）"
+  || die ".claude-plugin/plugin.json = $plugin_version ≠ ${version}（插件市场靠它识别更新，必须随版本同步）"
 
 version_commit=$(git log -n1 --format=%H --grep="v$version" main)
 [ -n "$version_commit" ] || die "main 历史中找不到标题含 v$version 的版本提交"
@@ -60,12 +61,21 @@ subject=$(git log -1 --format=%s "$version_commit")
 desc=$(python3 -c 'import re,sys;m=re.search(r"^\w+: v\S+ — (.+)$",sys.argv[1]);print(m.group(1) if m else sys.argv[1])' "$subject")
 info "发版 ${tag}：$desc"
 
-# ---------- 3. 回归（E2E 默认跳过，见 AGENTS.md） ----------
+# ---------- 3. 发版闸 ----------
+# ① 本机全量：单测 + 全部 E2E。② 这个提交的 CI 里 Linux 与 Windows 的作业全绿
+# （scripts/release_gate.py，没跑完就等，最多 15 分钟）。macOS 的 CI 作业不在关键路径上——
+# 它排不到 runner 时一等就是 15 分钟：被取消的不拦，跑出真失败照样拦。
 if [ "$SKIP_TESTS" -eq 0 ]; then
+  [ "$(uname -s)" = "Darwin" ] \
+    || die "发版在 macOS 上跑：本机全量就是三平台里 macOS 的那一半（确实要跳过用 --skip-tests）"
+  if command -v pytest >/dev/null 2>&1; then pytest_cmd=(pytest); else pytest_cmd=(uv run pytest); fi
   info "单测回归"
-  if command -v pytest >/dev/null 2>&1; then pytest tests/ -q
-  else uv run pytest tests/ -q
-  fi
+  "${pytest_cmd[@]}" tests/ -q || die "单测回归没通过"
+  info "E2E 回归（真实浏览器，按文件并行）"
+  RUN_E2E=1 "${pytest_cmd[@]}" tests/test_e2e_*.py -q --dist loadfile -n 4 \
+    || die "E2E 回归没通过（报 unrecognized arguments 说明这个 pytest 没装 pytest-xdist：uv sync --extra dev）"
+  info "CI 闸：这个提交的 Linux 与 Windows 作业全绿"
+  python3 scripts/release_gate.py "$(git rev-parse HEAD)" || die "发版闸没过"
 fi
 
 # ---------- 4. tag（annotated，指向发布时 HEAD） ----------
