@@ -8,7 +8,7 @@
 
 | 命令 | 参数 | 说明 |
 | --- | --- | --- |
-| `navigate` | `url?`, `wait_until?=networkidle` | 导航到 URL（不给 `url` 则去 `base_url`；相对路径按 `base_url` 拼接），自动附加 page_summary |
+| `navigate` | `url?`, `wait_until?=networkidle` | 导航到 URL（不给 `url` 则去 `base_url`；相对路径按 `base_url` 拼接），自动附加 page_summary。`networkidle` 要求 500ms 内没有网络请求：长轮询、请求一个接一个的页面等不到它，到点超时（缺省 30 秒；`error` 注明在等 `networkidle`）——这类页面写 `domcontentloaded`，再用 `wait_for` / `smart_wait` 等具体内容 |
 | `reload` | `wait_until?=networkidle` | 刷新页面 |
 | `go_back` | `wait_until?="load"` | 后退一页；无历史时 `went_back: false` 如实回报（不报错） |
 | `get_title` | — | 页面 title |
@@ -77,7 +77,7 @@
 
 | 命令 | 参数 | 说明 |
 | --- | --- | --- |
-| `screenshot` | `path`, `full_page`, `selector`, `clip`, `image_type?="png"`, `quality?=80`, `scale?="css"\|"device"` | 全页/区域/元素截图（传入的相对 `path` 按服务进程 cwd 写入，返回绝对路径）；`image_type: "jpeg"` + `quality` 省 token（内容型页面比 PNG 小 3~5 倍）；`scale: "css"` 高分屏上出图更小 |
+| `screenshot` | `path`, `full_page?=true`, `selector`, `clip`, `image_type?`, `quality?=80`, `scale?="css"\|"device"`, `return_base64?=false` | 全页/区域/元素截图（相对 `path` 按服务进程 cwd 写入，返回绝对路径）；`image_type` 缺省按 `path` 后缀推断（`.jpg` / `.jpeg` → jpeg，其余 png），显式指定的格式与后缀对不上时改写后缀（返回的 path 是最终路径）；`scale` 与 `return_base64` 对 `selector` 同样生效；含 fixed / sticky 且已滚动或弹窗打开时传 `full_page: false` 或 `clip` / `selector` |
 | `clip_screenshot` | `selector`, `path?` | 元素截图（节省 Token）；`path` 缺省落报告目录（与执行报告同目录，返回绝对路径，认 `BROWSER_AGENT_REPORT_DIR`） |
 
 ### 多标签页与会话
@@ -215,12 +215,13 @@ CLI 等价：`browser-agent-client find-url [关键词…] [--only …] [--brows
 | `stop_on_error` | 这一步失败时中止后续命令（带 `if_error_then` 且降级命令全部成功时不中止） |
 | `comment` | 步骤备注 |
 | `max_response_chars` | 限制响应大小（防上下文爆炸） |
-| `if_error_then` | 步骤失败后执行的备用命令链（命令报失败、步骤超时都算），每个降级命令各限 30 秒；全部成功时原步骤的失败不计入批的 `errors`，批仍可 `ok`；没有全部成功时这一步算失败 |
-| `timeout` | 命令超时（毫秒）；不带 `timeout` 的普通命令限 30 秒（`wait_for` 60 秒，`wait_for` / `smart_wait` / `wait_for_change` / `wait_for_stable` 带 `timeout` 时是其值加 8 秒） |
+| `if_error_then` | 步骤失败后执行的备用命令链（命令报失败、步骤超时都算），每个降级命令至少限 30 秒（时限同主循环那一步的规则，见 `timeout`）；全部成功时原步骤的失败不计入批的 `errors`，批仍可 `ok`；没有全部成功时这一步算失败 |
+| `timeout` | 命令超时（毫秒），须为正数。不带它：步骤时限只做兜底，缺省配置下是 38 秒（`wait_for` 68 秒）——Playwright 的缺省超时（配置项 `timeout`，缺省 30 秒）先到点，由它报失败，`error` 带原因（被哪个元素遮挡、不可见、未启用、还在等哪个元素、导航在等哪个加载阶段）。带了它：`wait_for` / `wait_for_text` / `smart_wait` / `watch_for_change` / `wait_for_stable` 与交互命令（`click` / `click_text` / `click_nth` / `type` / `fill` / `clear` / `select` / `check` / `uncheck` / `hover`）的步骤时限是其值加 8 秒，其余命令的步骤时限就是它。交互命令的 `timeout` 转给 Playwright，到点同样带原因。写坏了的（不是正数）命令不执行，报「timeout 需为正数（毫秒）」 |
 
 `stop_on_error`、`if_error_then`、`comment` 对两个批级宏指令同样生效；`timeout` 与
-`max_response_chars` 不作用于宏指令（子命令各限 30 秒）。`if_error_then` 链里的降级命令
-只认 `comment`，各限 30 秒；链里不能放宏指令。
+`max_response_chars` 不作用于宏指令本身。`if_error_then` 链里的降级命令只认 `comment`；
+链里不能放宏指令。降级链与宏指令的子命令时限不低于 30 秒（`multi_page_batch` 的 `extract`
+不低于 15 秒），命令自己的超时更长时按 `timeout` 的规则放长。
 
 ## HTTP API
 
@@ -308,7 +309,11 @@ POST /shutdown        维护端点，实例门控：body 须带当前 instance_i
 | `user_data_dir` | 用户数据目录 |
 
 命令失败时，步骤记录除 `error` 外还带命令自己给出的细节（`data`：如 `adopt_tab` 的
-候选清单 `candidates` / `tabs`），`hint.suggestion` 用命令自己给的建议（有的话）。
+候选清单 `candidates` / `tabs`；未知命令时有相近的命令就在 `ai_hint` 里列出来，完整的支持
+名单在 `error` 里），`hint.possible_cause` / `hint.suggestion` 是给 AI 的原因与对策（超时类
+失败跟着报文里的线索走，其余按错误类型给；命令自己给了建议时 `suggestion` 用它的）。命令
+抛出异常时 `error` 是报错的首行；带 Call log 的 Playwright 报错再附最关键的一条线索（被哪个
+元素遮挡、不可见、未启用、还在等哪个元素、导航在等哪个加载阶段）。
 
 **退出码**（agent 脚本可据此分支，不必解析输出文本）：
 

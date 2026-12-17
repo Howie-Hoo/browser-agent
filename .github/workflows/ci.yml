@@ -67,4 +67,4 @@ jobs:
         if: runner.os == 'Linux'
         run: python -m playwright install-deps chromium
       - name: E2E（真实浏览器）
-        run: python -m pytest tests/test_e2e_managed.py tests/test_e2e_absorbed.py tests/test_e2e_lifecycle.py tests/test_e2e_attach.py tests/test_e2e_absorbed_attach.py -v
+        run: python -m pytest tests/test_e2e_managed.py tests/test_e2e_absorbed.py tests/test_e2e_diagnostics.py tests/test_e2e_lifecycle.py tests/test_e2e_attach.py tests/test_e2e_absorbed_attach.py -v

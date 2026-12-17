@@ -22,6 +22,7 @@ from . import site_patterns
 from .reports import write_check_report, write_run_report
 from .logs import service as _log   # 服务日志：stdout + 全生命周期日志文件（单点实现在 logs）
 from .batch_macros import MACRO_RUNNERS, first_line, result_ok
+from .timeouts import BAD_TIMEOUT, clue_in, of_proxy, step_timeout_ms, sub_step_timeout_s
 from .utils import AUTO_NAV_TIMEOUT_MS, BATCH_MACROS, command_needs_page, no_page_result
 
 
@@ -39,6 +40,24 @@ def crash_report(what: str) -> str:
 # ─────────────────────────────────────────────────────────
 # 执行工具
 # ─────────────────────────────────────────────────────────
+def _timeout_hint(err_msg: str, selector, current_url: str, base_url: str) -> dict:
+    """超时类失败的原因与对策：timeout 写坏了就说参数；报文里带着 Playwright 的线索（被遮挡、
+    不可见、未启用……）就按它说，线索见 timeouts.PLAYWRIGHT_CLUES；说不清根因时按「选择器失效
+    或页面还没加载完」给。"""
+    if err_msg == BAD_TIMEOUT:
+        return {"possible_cause": "timeout 参数写得不对",
+                "suggestion": "timeout 是毫秒数，写成正数（如 5000），或者不写"}
+    clue = clue_in(err_msg)
+    if clue:
+        return {"possible_cause": clue.cause, "suggestion": clue.suggestion}
+    hints = ["先调用 wait_for_stable 确认页面就绪"]
+    if selector:
+        hints.append(f"尝试用 get_page_summary 查看当前页面结构后重新定位 '{selector}'")
+    if current_url != base_url:
+        hints.append(f"页面已跳转到 {current_url}，原选择器可能不再存在")
+    return {"possible_cause": "选择器失效或页面尚未完成加载", "suggestion": "；".join(hints)}
+
+
 async def _build_error_hint(proxy, action: str, err_msg: str, selector: str = None) -> dict:
     """根据错误类型和当前页面状态生成面向 AI 的结构化诊断提示。"""
     hint = {}
@@ -50,13 +69,9 @@ async def _build_error_hint(proxy, action: str, err_msg: str, selector: str = No
 
         err_lower = err_msg.lower()
         if "timeout" in err_lower or "超时" in err_lower:
-            hint["possible_cause"] = "选择器失效或页面尚未完成加载"
-            hints = ["先调用 wait_for_stable 确认页面就绪"]
-            if selector:
-                hints.append(f"尝试用 get_page_summary 查看当前页面结构后重新定位 '{selector}'")
-            if current_url != (proxy.base_url if proxy else ""):
-                hints.append(f"页面已跳转到 {current_url}，原选择器可能不再存在")
-            hint["suggestion"] = "；".join(hints)
+            hint.update(_timeout_hint(err_msg, selector, current_url, proxy.base_url if proxy else ""))
+        elif (clue := clue_in(err_msg)):      # 不是超时，但报文里带着说明根因的线索
+            hint["possible_cause"], hint["suggestion"] = clue.cause, clue.suggestion
         elif "net::err" in err_lower or "connection" in err_lower:
             hint["possible_cause"] = "网络连接失败或目标服务未启动"
             hint["suggestion"] = f"检查目标地址 {current_url} 是否可访问，或是否需要 VPN/代理"
@@ -342,10 +357,13 @@ async def _run_fallback_commands(proxy, gate: "_PageGate", fallback_cmds: list,
     return all_ok
 
 
+_FALLBACK_FLOOR_S = 30.0             # 降级命令的时限下限（秒）
+
+
 async def _run_fallback_item(proxy, gate: "_PageGate", cmd: dict, label: str,
                              auto: bool = False) -> dict:
-    """执行一条降级命令并返回它的步骤记录（各限 30 秒；服务插入的自动导航限
-    AUTO_NAV_TIMEOUT_MS，步骤带 auto）。收养没成功之后它要用页、会话自己的页却开不出来时
+    """执行一条降级命令并返回它的步骤记录（各限至少 30 秒，命令自己的超时更长时跟着放长，
+    见 timeouts.sub_step_timeout_s；服务插入的自动导航限 AUTO_NAV_TIMEOUT_MS，步骤带 auto）。收养没成功之后它要用页、会话自己的页却开不出来时
     不下发：路由还停在收养的用户标签页上（见 _PageGate.refusal）。"""
     comment = cmd.get("comment") or cmd.get("action", "")
     record = {"step": label, "action": cmd.get("action", ""), "comment": "[降级] " + comment,
@@ -356,8 +374,9 @@ async def _run_fallback_item(proxy, gate: "_PageGate", cmd: dict, label: str,
     if refused is not None:
         record.update(ok=False, error=refused["error"], data=refused)
         return record
-    limit = AUTO_NAV_TIMEOUT_MS / 1000 if auto else 30
     try:
+        limit = (AUTO_NAV_TIMEOUT_MS / 1000 if auto else
+                 sub_step_timeout_s(cmd, cmd.get("action", ""), _FALLBACK_FLOOR_S, of_proxy(proxy)))
         result = await asyncio.wait_for(proxy._dispatch(cmd), timeout=limit)
         record.update(ok=result_ok(result), data=result)
     except asyncio.TimeoutError:
@@ -415,20 +434,17 @@ def _begin_step(sess, cmd: dict, index: int, total: int) -> float:
     return time.monotonic()
 
 
-# 单步执行的超时熔断（毫秒）：防止底层抛不出错误无限死锁
-_STEP_TIMEOUT_MS = 30000
-_WAIT_FOR_STEP_TIMEOUT_MS = 60000
-_WAIT_BUFFER_MS = 8000            # 等待类命令：步骤超时 = 命令 timeout + 这段安全缓冲
-_WAIT_ACTIONS = frozenset({"watch_for_change", "smart_wait", "wait_for", "wait_for_stable"})
+def _step_limit_ms(run: "_BatchRun", cmd: dict) -> float:
+    """这一步的时限（毫秒）。它是兜住「底层抛不出错误」的熔断，必须比命令自己的超时长——
+    规则与数字见 timeouts.step_timeout_ms。"""
+    return step_timeout_ms(cmd, cmd.get("action", ""), of_proxy(run.proxy))
 
 
-def _step_timeout_ms(cmd: dict, action: str) -> int:
-    """这一步的超时（毫秒）。watch_for_change / smart_wait 等内部有自己的等待逻辑，带了
-    timeout 时步骤超时须大于命令自己的 timeout。"""
-    cmd_timeout_ms = cmd.get("timeout", 0)
-    if action in _WAIT_ACTIONS and cmd_timeout_ms > 0:
-        return cmd_timeout_ms + _WAIT_BUFFER_MS
-    return cmd.get("timeout", _WAIT_FOR_STEP_TIMEOUT_MS if action == "wait_for" else _STEP_TIMEOUT_MS)
+async def _dispatch_within_limit(run: "_BatchRun", cmd: dict) -> dict:
+    """在步骤时限内分发一条命令。先算时限再建协程：timeout 写坏了的命令在这里抛出一句原因，
+    不留下没等到 await 的协程。"""
+    limit_s = _step_limit_ms(run, cmd) / 1000.0
+    return await asyncio.wait_for(run.proxy._dispatch(cmd), timeout=limit_s)
 
 
 async def _execute_commands_inner(commands, out_dir, compact, generate_report,
@@ -489,15 +505,14 @@ async def _run_command_step(run: _BatchRun, cmd: dict, step_no: int, t0: float,
                             is_auto: bool) -> bool:
     """执行一条普通命令并记账。返回是否中止后面的命令（stop_on_error）。
 
-    结果的两种写法（success / ok）都认。命令内部的异常与步骤超时走同一条收尾，
-    见 _handle_step_exception。
+    结果的两种写法（success / ok）都认。命令报的失败与步骤超时走同一条收尾：先看能不能
+    自愈，再记失败的一步（命令抛异常的收尾见 _handle_step_exception）。
     """
     proxy, gate = run.proxy, run.gate
     action = cmd.get("action", "")
     try:
-        timeout_ms = _step_timeout_ms(cmd, action)
-        refused = gate.refusal(cmd)       # 收养没成功之后：不执行，也不碰任何页
-        result = refused or await asyncio.wait_for(proxy._dispatch(cmd), timeout=timeout_ms / 1000.0)
+        refused = gate.refusal(cmd)       # 收养没成功之后：不执行，也不碰任何页——先于算时限
+        result = refused or await _dispatch_within_limit(run, cmd)
         dur = _elapsed_ms(t0)
         _sync_session_tab(run.sess, proxy)
         is_ok = result_ok(result)
@@ -511,6 +526,9 @@ async def _run_command_step(run: _BatchRun, cmd: dict, step_no: int, t0: float,
             return False
         err_msg = (result.get("error", "操作返回了失败状态但未提供详细信息")
                    if isinstance(result, dict) else "")
+        # 命令自己报的超时（Playwright 到点抛出，被分发器包成失败结果）同样走自愈
+        if not refused and await _try_self_heal(run, cmd, step_no, t0, err_msg):
+            return False
         return await _record_failed_step(run, cmd, step_no, err_msg, dur, is_auto,
                                          refused=refused, details=_failure_details(result))
     except (asyncio.TimeoutError, Exception) as e:
@@ -581,7 +599,7 @@ async def _handle_step_exception(run: _BatchRun, cmd: dict, step_no: int, t0: fl
                                 is_auto: bool, error: BaseException) -> bool:
     """命令抛了异常或步骤超时：先看能不能自愈，不能就记失败的一步。"""
     err_msg = (str(error) if not isinstance(error, asyncio.TimeoutError)
-               else f"操作超时 (>{cmd.get('timeout', _STEP_TIMEOUT_MS)}ms)")
+               else f"操作超时 (>{_step_limit_ms(run, cmd)}ms)")
     if await _try_self_heal(run, cmd, step_no, t0, err_msg):
         return False
     run.gate.note(cmd, False, run.proxy._tab() if run.proxy else None)
@@ -590,23 +608,56 @@ async def _handle_step_exception(run: _BatchRun, cmd: dict, step_no: int, t0: fl
 
 # 能自愈的命令：选择器写的是文字（text= / has-text=），页面上有这个文字就降级重试
 _HEALABLE_ACTIONS = frozenset({"click", "type", "fill", "hover"})
-_TEXT_SELECTOR = re.compile(r'text=([\'"]?)(.+?)\1')
-_HAS_TEXT_SELECTOR = re.compile(r'has-text=([\'"]?)(.+?)\1')
+# 选择器里的文字：引号内的整段；不带引号的到链式组合符（>>）或闭合括号为止。text= 是独立的
+# 一整段选择器（开头，或 >> 之后），所以只认每一段的开头——[data-text="x"]、?text= 不算；
+# has-text= 可以带在别的选择器后面，但前面不能紧挨着标识符里的字符
+_TEXT_SELECTOR = re.compile(r"""text=(?:(['"])(.+?)\1|([^>\]\)]+))""")
+_HAS_TEXT_SELECTOR = re.compile(r"""(?<![\w-])has-text=(?:(['"])(.+?)\1|([^>\]\)]+))""")
+
+
+def _split_chain(selector: str) -> list:
+    """按链式组合符 >> 切开选择器；引号里的 >> 是文字。"""
+    parts, current, quote, i = [], [], "", 0
+    while i < len(selector):
+        char = selector[i]
+        if not quote and selector.startswith(">>", i):
+            parts.append("".join(current))
+            current, i = [], i + 1
+        elif char in "'\"" and (not quote or char == quote):
+            quote = "" if quote else char
+            current.append(char)
+        else:
+            current.append(char)
+        i += 1
+    parts.append("".join(current))
+    return parts
+
+
+def _selector_text(selector: str) -> str:
+    """text= / has-text= 选择器里的文字；不是这两种写法时返回空串。链式选择器里两种都有时取
+    text= 那一段——操作目标是它（div[has-text='Orders'] >> text="Export"）。"""
+    for part in _split_chain(selector):             # text=Log In、css=li >> text="Log In"
+        match = _TEXT_SELECTOR.match(part.strip())
+        if match:
+            return match.group(2) if match.group(1) else match.group(3).strip()
+    has_text = _HAS_TEXT_SELECTOR.search(selector)  # input[has-text='Sign up']
+    if has_text:
+        return has_text.group(2) if has_text.group(1) else has_text.group(3).strip()
+    return ""
 
 
 async def _try_self_heal(run: _BatchRun, cmd: dict, step_no: int, t0: float,
                          err_msg: str) -> bool:
-    """点击 / 输入类命令因文本选择器超时：页面上找得到这个文字，就把选择器换成 text=
-    重试一次（就地改写调用方的命令）。自愈成功时记一步并返回 True；不适用、没找到、
-    重试也没成，都返回 False，照常走失败的收尾。"""
+    """点击 / 输入类命令因文本选择器超时——步骤到点也好、Playwright 自己报的也好：页面上
+    找得到这个文字，就把选择器换成 text= 重试一次（就地改写调用方的命令）。自愈成功时
+    记一步并返回 True；不适用、没找到、重试也没成，都返回 False，照常走失败的收尾。"""
     if cmd.get("action", "") not in _HEALABLE_ACTIONS or "selector" not in cmd:
         return False
     if "Timeout" not in err_msg and "超时" not in err_msg:
         return False
-    match = _TEXT_SELECTOR.search(cmd["selector"]) or _HAS_TEXT_SELECTOR.search(cmd["selector"])
-    if not match:
-        return False
-    fuzzy = match.group(2)
+    fuzzy = _selector_text(cmd["selector"])
+    if not fuzzy or cmd["selector"] == f"text={fuzzy}":
+        return False        # 不是文字选择器；或改写后与原选择器相同，重试没有意义
     _log(f"  ✗ {err_msg} - 尝试 AI 自愈: 降级搜索文本 '{fuzzy}'")
     try:
         loc = run.proxy._page.get_by_text(fuzzy)
@@ -615,7 +666,7 @@ async def _try_self_heal(run: _BatchRun, cmd: dict, step_no: int, t0: float,
         cmd["selector"] = f"text={fuzzy}"
         _log(f"  ✓ 【AI 自愈】已将其纠正为 text={fuzzy} 并重试")
         action = cmd.get("action", "")
-        result = await asyncio.wait_for(run.proxy._dispatch(cmd), timeout=_step_timeout_ms(cmd, action) / 1000.0)
+        result = await _dispatch_within_limit(run, cmd)
         if not result_ok(result):
             return False
         record = {"step": step_no, "action": action, "comment": "[AI自愈] " + str(cmd.get("comment", "")),

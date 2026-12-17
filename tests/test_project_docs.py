@@ -113,6 +113,14 @@ def test_agents_md_test_counts_match_the_collected_suite(request: pytest.Fixture
     assert int(re.search(r"另有 (\d+) 个 E2E 用例", agents).group(1)) == e2e
 
 
+def test_ci_runs_every_e2e_file() -> None:
+    """CI 的 E2E 作业把要跑的文件一个个写死了：新加一套 E2E 忘了登记，它在 CI 上就永远不会跑
+    （Windows / Linux 的行为以 CI 为准，漏跑等于没验证）。"""
+    e2e_files = {path.name for path in (REPO / "tests").glob("test_e2e_*.py")}
+    listed = set(re.findall(r"tests/(test_e2e_\w+\.py)", _text(".github/workflows/ci.yml")))
+    assert listed == e2e_files, (sorted(listed), sorted(e2e_files))
+
+
 def test_example_command_batches_are_valid() -> None:
     """examples/ 里的每个示例都是能直接下发的命令批：形状合格，命令是分发器认识的。"""
     known = _dispatched_actions() | utils.BATCH_MACROS

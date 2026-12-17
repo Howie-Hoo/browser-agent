@@ -37,13 +37,14 @@ Python ≥ 3.10；Windows / macOS / Linux 三平台同一套代码，
   - HTTP 处理函数与维护态中间件（全部端点；只做「取请求体 → 调用 → 包报文」）→
     `browser_agent/routes.py`
   - 命令批执行（主循环按命令分派：惰性建页闸 `_PageGate`、普通命令、`if_error_then`
-    降级链、步骤超时后的自愈、失败记账、报告；另有 token 预算、事件广播、崩溃日志
-    `crash_report`）→ `browser_agent/executor.py`
+    降级链、每一步的时限 `_step_limit_ms`、超时后的自愈、失败提示 `_timeout_hint`、
+    失败记账、报告；另有 token 预算、事件广播、崩溃日志 `crash_report`）
+    → `browser_agent/executor.py`
   - 批级宏指令 `loop` / `multi_page_batch`（在分发器之外执行：模板替换、没有页面时的报文、
-    子命令或单个 URL 失败算这一步失败；`result_ok` / `first_line` 是各处共用的成败判定）
-    → `browser_agent/batch_macros.py`
-  - 报告落盘（命令批的执行报告与检验报告，Markdown；目录里只留最新的一份定数）→
-    `browser_agent/reports.py`
+    子命令或单个 URL 失败算这一步失败；子命令的时限与主循环同一规则；`result_ok` /
+    `first_line` 是各处共用的成败判定）→ `browser_agent/batch_macros.py`
+  - 报告落盘（命令批的执行报告与检验报告，Markdown；目录里只留最新的一份定数；错误原因
+    转义后写入，内嵌截图按后缀选 MIME）→ `browser_agent/reports.py`
   - 关停流程（实例门 → 排水 → 收尾 → SIGTERM；`exit_cleanup` 幂等）→ `browser_agent/shutdown.py`
   - 入口校验（来源校验 + 按路由的请求体字段 schema；判定都是纯函数）→ `browser_agent/http_guard.py`
 - 浏览器操作内核（构造参数、标签页路由——并发模型：操作目标页由任务级 router 决定、
@@ -53,7 +54,8 @@ Python ≥ 3.10；Windows / macOS / Linux 三平台同一套代码，
   `_register_existing_page`、attach 调试端口防护；`start()` 只备好浏览器与 default
   context，不建页）→ `browser_agent/proxy_lifecycle.py`
 - 命令分发（mixin：`_dispatch`——一切执行路径的咽喉点。标签页键按会话命名空间化、
-  未知命令与「无可用页面」的兜底、结果补 success 且命令内部的异常不外抛、改变页面状态
+  未知命令（附相近的命令名）与「无可用页面」的兜底、结果补 success 且命令内部的异常不外抛
+  ——原因经 `timeouts.playwright_error` 取 Playwright 报错里最关键的一条线索、改变页面状态
   的操作后清元素缓存；命令表按命令族分成几张小表）→ `browser_agent/proxy_dispatch.py`
 - 页面结构的文本化读取（mixin：标注 DOM / a11y 树 / 可交互元素 / 页面摘要 / DOM 快照与
   差异 / 页面健康）→ `browser_agent/proxy_dom.py`
@@ -63,9 +65,10 @@ Python ≥ 3.10；Windows / macOS / Linux 三平台同一套代码，
   → `browser_agent/proxy_extract.py`
 - 语义动作（mixin：find_and_act / hover_submenu / drag_drop / click_by_id）
   → `browser_agent/proxy_act.py`
-- 截图（mixin：screenshot / clip_screenshot；落盘路径一律绝对路径）
-  → `browser_agent/proxy_capture.py`
-- 点击/输入/表单/滚动命令族（mixin）→ `browser_agent/proxy_input.py`
+- 截图（mixin：screenshot / clip_screenshot；落盘路径一律绝对路径，格式按 `path` 后缀推断、
+  与后缀对不上才改写）→ `browser_agent/proxy_capture.py`
+- 点击/输入/表单/滚动命令族（mixin；`timeout` 经 `_timeout_kw` 转给 Playwright，写坏了
+  报一句失败原因）→ `browser_agent/proxy_input.py`
 - 多标签页（含收养用户标签页 `list_user_tabs` / `adopt_tab`、空闲回收 `close_idle_tabs`）/
   iframe / 持久化 / 断言 / 下载落点 → `browser_agent/proxy_tabs.py`（mixin）
 - 网络记录（配了 `record_har_path` 之后，服务登记过的页的接口调用实时记录 + `analyze_network`；
@@ -86,6 +89,11 @@ Python ≥ 3.10；Windows / macOS / Linux 三平台同一套代码，
   （`PAGE_ACTIONS` / `PAGELESS_ACTIONS` 两张名单）与「无可用页面」报文 `no_page_result` /
   异常的单行原因 `failure_reason` / 关停时限常量 / 监听套接字 `bind_listener`）→
   `browser_agent/utils.py`
+- 超时（纯函数与常量，不依赖项目内其他模块。每一步的时限 `step_timeout_ms`：哪些命令自己有
+  超时（`PLAYWRIGHT_TIMEOUT_ACTIONS` / `WAIT_ACTIONS`）、步骤时限 = 命令自己的超时 + 缓冲、
+  降级链与宏指令子命令的时限 `sub_step_timeout_s`；Playwright 报错的读法 `playwright_error`
+  与线索表 `PLAYWRIGHT_CLUES`——挑出最关键的一行，并给出给调用方的原因与对策）
+  → `browser_agent/timeouts.py`
 - 客户端 Python API（`BrowserAgentClient`：`started_by_me` 谁拉起谁清理的事实源；只下发
   显式给出的配置；两种模式都以浏览器就绪为 `start` 成功标准；同时冷启动时复用先到的那台；
   `run` 的入参先校验，形状不对不连接、不启动服务）→ `browser_agent/client.py`
@@ -99,7 +107,7 @@ Python ≥ 3.10；Windows / macOS / Linux 三平台同一套代码，
 
 依赖方向是单向的：`instance` / `session_pages` ← `app_state` ← `executor` ← `routes` ←
 `shutdown` ← `server`；`records` / `proc_tree` / `config` / `http_guard` / `logs` / `utils`
-/ `reports` / `proxy_network` / `batch_macros` 各自只被下游引用；`browser_probe` → `browser_attach`、各个
+/ `timeouts` / `reports` / `proxy_network` / `batch_macros` 各自只被下游引用；`browser_probe` → `browser_attach`、各个
 `proxy_*` mixin → `proxy` 是单向的，先导入谁都不该循环。
 跨模块共用的名字不带下划线（`app_state.STATE`、`executor.execute_commands`、
 `shutdown.exit_cleanup`、`routes.json_response` / `read_body`），下划线留给模块内部。
@@ -107,7 +115,7 @@ Python ≥ 3.10；Windows / macOS / Linux 三平台同一套代码，
 ## 回归验证
 
 ```bash
-pytest tests/ -q                            # 842 单测（macOS 上 838 通过，4 支 Windows 专属用例跳过）。
+pytest tests/ -q                            # 956 单测（macOS 上 952 通过，4 支 Windows 专属用例跳过）。
                                            #  台架：fake_browser（假浏览器栈）+ browser_harness / server_harness /
                                            #  session_harness（各自领域共用的运行态与替身）；用例按关注点分文件：
                                            #  会话模型/锁语义/dispatch 命名空间/路由 ContextVar/标签页键归属/
@@ -125,7 +133,12 @@ pytest tests/ -q                            # 842 单测（macOS 上 838 通过�
                                            #  登记途中被打断）；
                                            #  命令批的失败处理（test_fallback_chain：宏指令成败、if_error_then、
                                            #  stop_on_error、降级链记账、空白页自动导航；test_step_failures：步骤
-                                           #  超时后的自愈与记账）；登录确保的开工前否决（test_auth_ensure）；
+                                           #  时限比命令自己的超时长、超时后的自愈（步骤到点 / Playwright 自己
+                                           #  报的）与失败提示）；失败报文说得出原因（test_timeouts：时限规则与
+                                           #  Playwright 报错的读法；test_proxy_dispatch_diagnostics：线索送到
+                                           #  调用方、未知命令的相近命令、交互命令的 timeout 转给 Playwright、
+                                           #  截图按 path 后缀定格式与元素截图的参数）；报告落盘（test_reports：
+                                           #  错误原因转义、内嵌截图的 MIME）；登录确保的开工前否决（test_auth_ensure）；
                                            #  命令名单对着分发器的命令表核对（test_command_lists）；等锁期间会话被关
                                            #  与没有页时的存储清除（test_session_storage）；网络记录（test_network_log：
                                            #  没配置不监听、页面开着就能读到、监听器随页注销撤掉、同名再次收养不叠加）；
@@ -154,12 +167,15 @@ pytest tests/ -q                            # 842 单测（macOS 上 838 通过�
                                            #  不该拉浏览器的端点 / 当前生效配置 / 崩溃日志 / 断连标志 / 日志出口
                                            #  （test_server_lifecycle）；进程树辨认与回收（身份形状校验 / 启动时间 /
                                            #  纯函数 + 真进程链路）；精确清理决策 / 崩溃日志
-                                           #  （另有 87 个 E2E 用例默认跳过）
+                                           #  （另有 92 个 E2E 用例默认跳过）
 RUN_E2E=1 pytest tests/test_e2e_managed.py -v        # E2E 标的：managed 全命令面 + 并行证明（真并行/同会话保序/跨会话隔离）
                                                    #        + clip_screenshot 缺省落报告目录 + profile 默认加载路径的导航
                                                    #        + 惰性建页（启动不开标签页 / 第一条页面命令只开一页 / new_tab 排头不另开）
                                                    #        + 网络记录（接口调用实时可读 / default context 关闭时 HAR 落盘）
                                                    #        + 命令报失败后的 if_error_then 降级链
+RUN_E2E=1 pytest tests/test_e2e_diagnostics.py -v    # E2E 失败报文：点击超时的 error 带 Playwright 的原因（被谁挡住 /
+                                                   #        不可见 / 还在等哪个元素）、未知命令的相近命令、
+                                                   #        截图按 path 后缀定格式与元素截图的参数
 RUN_E2E=1 pytest tests/test_e2e_absorbed.py -v       # E2E：click_xy 真命中/scroll 方向/实例身份/maintenance 排水/页级回收
 RUN_E2E=1 pytest tests/test_e2e_attach.py -v         # E2E：attach 真机（CDP 附着 + 守卫 + 断开不杀浏览器 + 错误路径四分类 +
                                                    #        CLI attach 成功路径 + 挂死端点连接超时 + 连接不开标签页 +
@@ -180,7 +196,7 @@ RUN_E2E=1 pytest tests/test_e2e_lifecycle.py -v      # E2E 生命周期：CLI �
 **三平台真实执行（CI）**：`.github/workflows/ci.yml` 每次 push 自动跑——
 
 - `unit`：Linux × Python 3.10/3.12/3.13/3.14，macOS 与 Windows × 3.10/3.13
-- `e2e`：Windows / macOS / Linux 各跑全部 5 套 E2E（managed 用 Playwright Chromium，
+- `e2e`：Windows / macOS / Linux 各跑全部 6 套 E2E（managed 用 Playwright Chromium，
   attach 用 runner 自带的 Chrome；进程清理各条路径在每个平台真跑；Linux runner
   无显示——验证「无显示自动无头」，macOS / Windows runner 有桌面——验证默认有头）
 
@@ -618,9 +634,25 @@ scripts/release.sh          # 预检 → 版本一致性 → 单测 → tag → 
   （主循环认 `auto` 步，降级链里不计入成败）。宏指令只在批的主循环里执行：降级链里的
   宏指令由分发器报「未知命令」，不为它开页。
   主循环只管取命令与分派（`_BatchRun` 是一个批的执行现场）；一步的执行与记账各是一个
-  小函数。自愈（`_try_self_heal`）只接在**步骤超时**这条路上：命令内部抛出的超时被分发器
-  包成失败结果，不经过它。适用范围是选择器写成了 `text=` / `has-text=` 的点击 / 输入类
-  命令——页面上找得到那个文字，就把选择器换成 `text=` 重试一次（就地改写命令）。
+  小函数。自愈（`_try_self_heal`）接在两条路上：步骤到点，以及命令自己报的超时（Playwright
+  到点抛出，被分发器包成带原因的失败结果）——两条收尾都先问它。适用范围是选择器写成了
+  `text=` / `has-text=` 的点击 / 输入类命令——页面上找得到那个文字，就把选择器换成 `text=`
+  重试一次（就地改写命令）。
+- **步骤时限必须比命令自己的超时长**（`timeouts.step_timeout_ms`）：它是兜住「底层抛不出
+  错误」的熔断。两个计时器同时到期时先到的是步骤超时，命令到点自己报的失败（带原因）
+  就被取消了，调用方只剩一句「操作超时」。不带 `timeout` 的命令，步骤时限是 Playwright 的
+  缺省超时（配置项 `timeout`，缺省 30 秒；`wait_for` 不低于 60 秒）加缓冲；
+  `PLAYWRIGHT_TIMEOUT_ACTIONS` 里的交互命令与 `WAIT_ACTIONS` 里的等待类命令带 `timeout` 时
+  是其值加缓冲——交互命令的 `timeout` 经 `proxy_input._timeout_kw` 转给 Playwright；其余
+  命令的 `timeout` 就是步骤时限。`timeout` 写坏了（不是正数，`timeouts.timeout_problem`）的
+  命令一律不执行：主循环、降级链、宏指令的子命令都报同一句「timeout 需为正数（毫秒）」。降级链
+  与宏指令的子命令时限不低于 30 秒（`extract` 不低于 15 秒），同一条命令在主循环里的时限更长
+  时跟着放长；子命令到时限被截断时报一句带时长的超时。失败原因经 `timeouts.playwright_error`
+  取 Playwright 报错里最关键的一条线索（`PLAYWRIGHT_CLUES`，越靠前越接近根因；标记锚定行首，
+  遮挡锚定行尾，选择器与元素预览里的同形文字撞不上），去掉终端转义序列；失败提示
+  `executor._timeout_hint` 的原因与对策按同一条线索给。自愈取文字选择器里的文字：引号内的
+  整段（引号里的 `>>` 是文字），不带引号时到 `>>` 或闭合括号为止；`text=` 只认每一段选择器的
+  开头，链式选择器里同时有 `has-text=` 时取 `text=` 那一段；改写后与原选择器相同就不重试。
 - **`ensure_auth` 只复用或续登带判定规则的已有 profile**（`proxy_auth.ensure_auth_blocker`）：
   profile 不存在、文件读不出来、或没有 `auth.check` 时判不了登录态——复用不了，续登之后
   也落不了盘，开工前就否决，不执行任何登录命令；HTTP 的 `/auth/ensure` 先问它，被否决的

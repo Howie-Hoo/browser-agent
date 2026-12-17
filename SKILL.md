@@ -233,6 +233,11 @@ browser-agent-client run '[{"action":"adopt_tab","title":"Pull requests"},{"acti
 （`BROWSER_AGENT_IDLE_SHUTDOWN_SEC`，默认 900s，0=禁用）在 attach 模式
 **只关超时会话的自建标签页、连接保持不断**：既防孤儿标签页，又不用重新授权。
 
+**attach 模式下核验多断点排版**：服务不设置用户窗口的尺寸，收养的标签页按窗口实际
+宽度渲染。要核验 375 / 768 / 1024 等断点，在自建标签页里用同源 `iframe` 按指定宽度
+渲染（带着所在标签页的登录态），或另起一个 managed 模式的无头服务实例（另一端口、
+`--headless`，视口由配置文件的 `viewport` 决定）。
+
 **attach 安全边界**：不扫描固定端口，只读所配置浏览器数据目录的
 `DevToolsActivePort`；配置的浏览器不可用即硬错并给出处理步骤，**绝不静默连到别的
 浏览器**；多台浏览器共存时必须明确选择；服务进程**运行中不换目标**——已附着一台
@@ -407,6 +412,9 @@ storage:
 {"action": "read_site", "domain": "example.com"}
 
 // 1. 导航（自动附带 page_summary；已有经验的域名自动附 site_experience 提示）
+//    wait_until 缺省 networkidle（500ms 内没有网络请求才算加载完）：长轮询、请求一个
+//    接一个的页面等不到它，会撞上超时（缺省 30s）——这类页面写 domcontentloaded，再用
+//    wait_for / smart_wait 等具体内容
 {"action": "navigate", "url": "https://example.com", "wait_until": "networkidle"}
 
 // 2. 探测验证码（登录/提交前必查）
@@ -486,8 +494,10 @@ browser-agent-client run '[{"action":"get_title"}]' --port=7788      # 命令行
 | Chromium 沙箱 | managed 模式默认开启；以 root 运行或配置 `no_sandbox` 时关闭；环境不支持时降级并记入 `/status` 的 `sandbox` |
 | 下载落点安全 | 页面给的文件名不可信：清洗后落在 `~/.browser-agent/downloads/` 内，同名不覆盖（加 `(2)`、`(3)`…），路径不可能越出该目录 |
 | 请求体字段校验 | 入口按端点校验字段（未知字段 / 类型不对 / 缺必填 → 400 并指明字段），坏请求体到不了业务层 |
-| AI 自愈 Selector | 点击 `text=` / `has-text=` 选择器超时时，自动改用其中的文字做模糊匹配重试一次 |
+| AI 自愈 Selector | 点击 `text=` / `has-text=` 选择器超时时，自动改用其中的文字做模糊匹配重试一次（改写后与原选择器相同就不重试） |
 | 失败诊断截图 | 失败步骤自动附加截图 + possible_cause |
+| 超时原因 | 直接走 Playwright 的命令超时时，`error` 带它的原因：被哪个元素遮挡、不可见、未启用、还在等哪个元素，导航是在等哪个加载阶段；`hint.possible_cause` / `hint.suggestion` 跟着这条原因走（步骤时限比 Playwright 的超时长，留给它到点自己报） |
+| 未知命令 | `error` 带完整的支持名单；有相近的命令时 `ai_hint` 列出来 |
 | navigate 自动摘要 | 导航成功自动附加 page_summary；已积累域名附 site_experience |
 | 强制 200 响应 | 业务端点恒返 200（成败看 ok 字段）；协议级拒绝（请求体 400、来源校验 403/415、关停实例门 409）用真实状态码 |
 
@@ -504,9 +514,14 @@ browser-agent-client run '[{"action":"get_title"}]' --port=7788      # 命令行
   `screenshot` 采帧，可对视频内容离散采样分析。**seek 是异步的**：设完
   `currentTime` 要等 `seeked` 事件再截图（`video.currentTime=t; await new
   Promise(r=>video.onseeked=r)`），否则截到的还是上一帧。
-- **省 token**：元素级截图用 `clip_screenshot`；整页用 `screenshot` 传
-  `image_type: "jpeg"`（quality 默认 80，内容型页面比 PNG 小 3~5 倍）、
-  `scale: "css"`（高分屏机器上更小）。
+- **省 token 与截准画面**：元素级截图用 `clip_screenshot` 或 `screenshot(selector=...)`
+  （同样支持 `scale: "css"` 与 `return_base64`）；`screenshot` 的 `path` 后缀为
+  `.jpg` / `.jpeg` 时自动按 JPEG 输出（quality 默认 80，比 PNG 小 3~5 倍），
+  `scale: "css"` 在高分屏机器上更小。
+- **固定/吸顶元素与弹窗截图**：`screenshot` 默认 `full_page: true`；页面含
+  `position: fixed / sticky`（侧边栏、吸顶顶栏）且已向下滚动、或正打开居中弹窗时，
+  **必须传 `full_page: false`（截视口）或 `clip` / `selector`**，否则整页拼接会把
+  固定元素错画在画面中段。
 
 ## 并行调研：子 Agent 分治
 

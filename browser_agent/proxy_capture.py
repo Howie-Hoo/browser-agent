@@ -25,24 +25,34 @@ def _screenshot_kwargs(image_type: str, quality: int) -> dict:
     return kwargs
 
 
+def _file_base64(path: str) -> str:
+    with open(path, "rb") as f:
+        return base64.b64encode(f.read()).decode()
+
+
+# 每种格式认的后缀：path 的后缀已经是这种格式的写法就原样保留，对不上才改写
+_IMAGE_SUFFIXES = {"png": (".png",), "jpeg": (".jpg", ".jpeg")}
+
+
 def _resolve_screenshot_target(path, image_type):
-    """校验 image_type，把 path 定成绝对路径并按实际格式改写后缀。
+    """校验 image_type，把 path 定成绝对路径；后缀与实际格式对不上时才改写后缀。
 
     返回 (给调用方的失败结果或 None, 最终的 path, 最终的 image_type)。image_type 缺省时
-    按 path 后缀推断（.jpg/.jpeg → jpeg，其余 png）；显式指定且与后缀不符时改写后缀。
+    按 path 后缀推断（.jpg / .jpeg → jpeg，其余 png）；显式指定的格式与后缀不符时改写后缀。
     """
     if image_type not in (None, "png", "jpeg"):
         return {"ok": False, "error": "image_type 仅支持 png | jpeg"}, path, image_type
     if path:
         # 相对路径按服务进程 cwd 写入；返回绝对路径（落盘产物路径一律绝对路径）
         path = os.path.abspath(path)
+    ext = os.path.splitext(path or "")[1].lower()
     if image_type is None:
-        ext = os.path.splitext(path or "")[1].lower()
-        image_type = "jpeg" if ext in (".jpg", ".jpeg") else "png"
+        image_type = "jpeg" if ext in _IMAGE_SUFFIXES["jpeg"] else "png"
     if path:
         os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
-        if not path.lower().endswith(f".{image_type}"):
-            path = f"{path.rsplit('.', 1)[0] if '.' in os.path.basename(path) else path}.{image_type}"
+        if ext not in _IMAGE_SUFFIXES[image_type]:
+            stem = path.rsplit('.', 1)[0] if '.' in os.path.basename(path) else path
+            path = f"{stem}.{image_type}"
     return None, path, image_type
 
 
@@ -64,23 +74,31 @@ class BrowserProxyCapture:
         内容型页面 image_type="jpeg"（quality 默认 80）通常比 PNG 小 3~5 倍；
         scale="css" 按页面 CSS 像素出图（devicePixelRatio>1 的机器上更小）。
 
-        image_type 缺省时按 path 后缀推断（.jpg/.jpeg → jpeg，其余 png）；
-        显式指定且与后缀不符时改写后缀以匹配实际格式（返回的 path 是最终路径）。
+        image_type 缺省时按 path 后缀推断（.jpg / .jpeg → jpeg，其余 png）；
+        显式指定的格式与后缀对不上时改写后缀（返回的 path 是最终路径）。
         """
         problem, path, image_type = _resolve_screenshot_target(path, image_type)
         if problem:
             return problem
         if selector:
-            return await self._screenshot_element(selector, path, image_type, quality)
+            return await self._screenshot_element(selector, path, image_type, quality,
+                                                  scale, return_base64)
         return await self._screenshot_page(path, full_page, clip, scale, return_base64,
                                            image_type, quality)
 
-    async def _screenshot_element(self, selector: str, path, image_type: str, quality: int) -> dict:
-        """只截一个元素。给了 path 落盘，否则返回 base64。"""
+    async def _screenshot_element(self, selector: str, path, image_type: str, quality: int,
+                                  scale: Optional[str] = None, return_base64: bool = False) -> dict:
+        """只截一个元素。给了 path 落盘（return_base64 同时带图），否则返回 base64。"""
         el = await self._page.wait_for_selector(selector)
         kwargs = _screenshot_kwargs(image_type, quality)
+        if scale in ("css", "device"):
+            kwargs["scale"] = scale
         if path:
             await el.screenshot(path=path, **kwargs)
+            if return_base64:
+                b64 = _file_base64(path)
+                emit({"type": "screenshot", "path": path, "base64": b64, "selector": selector})
+                return {"path": path, "base64": b64}
             emit({"type": "screenshot", "path": path, "selector": selector})
             return {"path": path}
         data = await el.screenshot(**kwargs)
@@ -102,8 +120,7 @@ class BrowserProxyCapture:
             await self._page.screenshot(path=path, **kwargs)
             log(f"截图: {path}")
             if return_base64:
-                with open(path, "rb") as f:
-                    b64 = base64.b64encode(f.read()).decode()
+                b64 = _file_base64(path)
                 emit({"type": "screenshot", "path": path, "base64": b64})
                 return {"path": path, "base64": b64}
             emit({"type": "screenshot", "path": path})
@@ -142,8 +159,7 @@ class BrowserProxyCapture:
                 path = os.path.abspath(path)
             os.makedirs(os.path.dirname(os.path.abspath(path)) or ".", exist_ok=True)
             await loc.first.screenshot(path=path)
-            with open(path, "rb") as f:
-                b64 = base64.b64encode(f.read()).decode()
+            b64 = _file_base64(path)
             file_size_kb = os.path.getsize(path) // 1024
             emit({"type": "clip_screenshot", "selector": selector, "size_kb": file_size_kb, "ok": True})
             return {

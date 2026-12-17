@@ -10,7 +10,20 @@ from __future__ import annotations
 import math
 from typing import Optional
 
+from .timeouts import timeout_problem
 from .utils import emit
+
+
+def _timeout_kw(timeout) -> dict:
+    """交互命令的 timeout：没给就不传（沿用 Playwright 的缺省超时）；给了就转给 Playwright，
+    到点由它报超时。写坏了（见 timeouts.timeout_problem）抛 ValueError，由分发器包成一句
+    失败原因。"""
+    if timeout is None:
+        return {}
+    problem = timeout_problem(timeout)
+    if problem:
+        raise ValueError(problem)
+    return {"timeout": timeout}
 
 
 class BrowserProxyInput:
@@ -19,22 +32,27 @@ class BrowserProxyInput:
     # ── 点击 ──────────────────────────────────────────────
 
     async def click(self, selector: str, button: str = "left", click_count: int = 1,
-                    delay: int = 0, position: Optional[dict] = None) -> dict:
-        kw = {"button": button, "click_count": click_count, "delay": delay}
+                    delay: int = 0, position: Optional[dict] = None,
+                    timeout: Optional[int] = None) -> dict:
+        kw = {"button": button, "click_count": click_count, "delay": delay, **_timeout_kw(timeout)}
         if position:
             kw["position"] = position
         await self._page.click(selector, **kw)
         emit({"type": "click", "selector": selector, "ok": True})
         return {"ok": True}
 
-    async def click_text(self, text: str, exact: bool = False) -> dict:
+    async def click_text(self, text: str, exact: bool = False,
+                         timeout: Optional[int] = None) -> dict:
         sel = f"text='{text}'" if exact else f"text={text}"
-        await self._page.click(sel)
+        kw = _timeout_kw(timeout)
+        await self._page.click(sel, **kw)
         emit({"type": "click_text", "text": text, "ok": True})
         return {"ok": True}
 
-    async def click_nth(self, selector: str, index: int = 0) -> dict:
-        await self._page.locator(selector).nth(index).click()
+    async def click_nth(self, selector: str, index: int = 0,
+                        timeout: Optional[int] = None) -> dict:
+        kw = _timeout_kw(timeout)
+        await self._page.locator(selector).nth(index).click(**kw)
         emit({"type": "click_nth", "selector": selector, "index": index, "ok": True})
         return {"ok": True}
 
@@ -67,15 +85,18 @@ class BrowserProxyInput:
 
     # ── 输入 ──────────────────────────────────────────────
 
-    async def type_text(self, selector: str, text: str, clear_first: bool = True, delay: int = 0) -> dict:
+    async def type_text(self, selector: str, text: str, clear_first: bool = True,
+                        delay: int = 0, timeout: Optional[int] = None) -> dict:
+        t_kw = _timeout_kw(timeout)
         if clear_first:
-            await self._page.fill(selector, "")
-        await self._page.type(selector, text, delay=delay)
+            await self._page.fill(selector, "", **t_kw)
+        await self._page.type(selector, text, delay=delay, **t_kw)
         emit({"type": "type", "selector": selector, "ok": True})
         return {"ok": True}
 
-    async def fill(self, selector: str, value: str) -> dict:
-        await self._page.fill(selector, value)
+    async def fill(self, selector: str, value: str, timeout: Optional[int] = None) -> dict:
+        kw = _timeout_kw(timeout)
+        await self._page.fill(selector, value, **kw)
         emit({"type": "fill", "selector": selector, "ok": True})
         return {"ok": True}
 
@@ -87,30 +108,36 @@ class BrowserProxyInput:
         emit({"type": "press_key", "key": key, "ok": True})
         return {"ok": True}
 
-    async def clear(self, selector: str) -> dict:
-        await self._page.fill(selector, "")
+    async def clear(self, selector: str, timeout: Optional[int] = None) -> dict:
+        kw = _timeout_kw(timeout)
+        await self._page.fill(selector, "", **kw)
         emit({"type": "clear", "selector": selector, "ok": True})
         return {"ok": True}
 
     # ── 表单 ──────────────────────────────────────────────
 
     async def select_option(self, selector: str, value: Optional[str] = None,
-                            label: Optional[str] = None, index: Optional[int] = None) -> dict:
+                            label: Optional[str] = None, index: Optional[int] = None,
+                            timeout: Optional[int] = None) -> dict:
         kw = {}
         if value is not None: kw["value"] = value
         elif label is not None: kw["label"] = label
         elif index is not None: kw["index"] = index
+        kw.update(_timeout_kw(timeout))
         selected = await self._page.select_option(selector, **kw)
         emit({"type": "select", "selector": selector, "selected": selected, "ok": True})
         return {"selected": selected}
 
-    async def check(self, selector: str, force: bool = False) -> dict:
-        await self._page.check(selector, force=force)
+    async def check(self, selector: str, force: bool = False,
+                    timeout: Optional[int] = None) -> dict:
+        kw = {"force": force, **_timeout_kw(timeout)}
+        await self._page.check(selector, **kw)
         emit({"type": "check", "selector": selector, "ok": True})
         return {"ok": True}
 
-    async def uncheck(self, selector: str) -> dict:
-        await self._page.uncheck(selector)
+    async def uncheck(self, selector: str, timeout: Optional[int] = None) -> dict:
+        kw = _timeout_kw(timeout)
+        await self._page.uncheck(selector, **kw)
         emit({"type": "uncheck", "selector": selector, "ok": True})
         return {"ok": True}
 
@@ -129,8 +156,9 @@ class BrowserProxyInput:
 
     # ── 鼠标/滚动 ─────────────────────────────────────────
 
-    async def hover(self, selector: str) -> dict:
-        await self._page.hover(selector)
+    async def hover(self, selector: str, timeout: Optional[int] = None) -> dict:
+        kw = _timeout_kw(timeout)
+        await self._page.hover(selector, **kw)
         emit({"type": "hover", "selector": selector, "ok": True})
         return {"ok": True}
 

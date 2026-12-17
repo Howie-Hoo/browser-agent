@@ -36,6 +36,21 @@ def _cleanup_reports(out_dir: str, max_files: int = MAX_REPORT_FILES):
         pass
 
 
+_IMAGE_MIME_BY_SUFFIX = {".jpg": "jpeg", ".jpeg": "jpeg"}
+
+
+def _image_mime(path: str) -> str:
+    """报告内嵌截图的 MIME：按后缀认（截图的格式由 path 后缀决定）。"""
+    return _IMAGE_MIME_BY_SUFFIX.get(os.path.splitext(path)[1].lower(), "png")
+
+
+def _md_error(text: str) -> str:
+    """错误原因写进 Markdown：转义 HTML 与表格竖线，压成一行——原因里有取自页面的元素预览
+    与地址，原样写进去会被当成标记。"""
+    return (text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+            .replace("|", "\\|").replace("\n", " "))
+
+
 def write_run_report(session_id, steps, screenshots, errors, summary, out_dir, video_path="") -> str:
     ts = datetime.now().strftime("%Y%m%d_%H%M%S")
     path = os.path.join(out_dir, f"report_{session_id}_{ts}.md")
@@ -52,7 +67,7 @@ def write_run_report(session_id, steps, screenshots, errors, summary, out_dir, v
         status = "✅" if s["ok"] else "❌"
         note = s.get("comment", "")
         if not s["ok"]:
-            note += (" — " if note else "") + s.get("error", "")
+            note += (" — " if note else "") + _md_error(s.get("error", ""))
         elif s.get("healed_selector"):
             note = f"🤖 [AI已愈] {s.get('healed_selector')} (原: {note})"
         lines.append(f"| {s['step']} | `{s['action']}` | {status} | {s.get('duration_ms','-')} | {note} |")
@@ -69,12 +84,12 @@ def write_run_report(session_id, steps, screenshots, errors, summary, out_dir, v
                 with open(p, "rb") as f:
                     b64 = base64.b64encode(f.read()).decode()
                 lines.append(f"![截图]({p})")
-                lines.append(f'<img src="data:image/png;base64,{b64}" width="800" />\n')
+                lines.append(f'<img src="data:image/{_image_mime(p)};base64,{b64}" width="800" />\n')
             except Exception:
                 lines.append(f"- `{p}`")
     if errors:
         lines += ["", "## 错误", ""]
-        lines += [f"- **步骤 {e['step']}** `{e['action']}`: {e['error']}" for e in errors]
+        lines += [f"- **步骤 {e['step']}** `{e['action']}`: {_md_error(e['error'])}" for e in errors]
     os.makedirs(out_dir, exist_ok=True)
     with open(path, "w", encoding="utf-8") as f:
         f.write("\n".join(lines))

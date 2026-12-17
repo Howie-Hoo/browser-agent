@@ -80,6 +80,13 @@ UPLOAD_PAGE = """<!doctype html><html><head><title>上传页</title></head><body
 <div id="report"></div>
 </body></html>"""
 
+# 遮罩页：点击超时的报文要说出被谁挡住、元素为什么点不了（Playwright 诊断线索的真实链路）
+OVERLAY_PAGE = """<!doctype html><html><head><title>遮罩页</title></head><body>
+<button id="under">被遮住的按钮</button>
+<button id="hidden" style="display:none">看不见的按钮</button>
+<div id="mask" style="position:fixed;inset:0;background:rgba(0,0,0,.4);z-index:9"></div>
+</body></html>"""
+
 # DOM 篡改页：主世界改写 querySelectorAll（反自动化常见手法）。
 # 隔离环境（isolated world）有自己的一套 DOM 原型——eval_js isolated 应读到真实 DOM
 TAMPER_PAGE = """<!doctype html><html><head><title>篡改页</title></head><body>
@@ -125,6 +132,8 @@ class _Handler(http.server.BaseHTTPRequestHandler):
             body = TALL_PAGE
         elif self.path.startswith("/upload"):
             body = UPLOAD_PAGE
+        elif self.path.startswith("/overlay"):
+            body = OVERLAY_PAGE
         elif self.path.startswith("/tamper"):
             body = TAMPER_PAGE
         else:

@@ -10,8 +10,10 @@ from __future__ import annotations
 
 import asyncio
 import json
+from typing import Optional
 
 from .logs import service as _log   # 服务日志：stdout + 全生命周期日志文件（单点实现在 logs）
+from .timeouts import of_proxy, sub_step_timeout_s
 from .utils import no_page_result
 
 
@@ -28,6 +30,23 @@ def result_ok(result) -> bool:
 
 def first_line(error: BaseException) -> str:
     return str(error).split(chr(10))[0]
+
+
+# 子命令的时限（秒）：不低于给的下限，命令自己的超时更长时跟着放长——与主循环同一条规则
+# （timeouts.sub_step_timeout_s），命令到点自己报的失败才轮得到
+_SUB_STEP_FLOOR_S = 30.0
+_EXTRACT_FLOOR_S = 15.0                  # multi_page_batch 的 extract：内部等待缺省 3 秒
+
+
+def _sub_step_timeout(proxy, cmd: dict, action: str, floor_s: float) -> float:
+    return sub_step_timeout_s(cmd, action, floor_s, of_proxy(proxy))
+
+
+def _sub_step_failure(error: BaseException, limit_s: Optional[float]) -> str:
+    """子命令没成的原因：到时限被截断的报一句带时长的超时，别的取首行。"""
+    if isinstance(error, asyncio.TimeoutError):
+        return f"操作超时 (>{int(limit_s * 1000)}ms)"
+    return first_line(error)
 
 
 async def _dispatch_or_raise(proxy, cmd: dict, timeout: float) -> dict:
@@ -72,13 +91,16 @@ async def _run_loop_macro(proxy, cmd: dict) -> tuple:
             iter_steps = []
             for template in loop_cmds:
                 iter_cmd = _render_loop_command(template, idx, actual)
+                limit_s = None
                 try:
-                    iter_res = await asyncio.wait_for(proxy._dispatch(iter_cmd), timeout=30)
+                    limit_s = _sub_step_timeout(proxy, iter_cmd, iter_cmd.get("action", ""), _SUB_STEP_FLOOR_S)
+                    iter_res = await asyncio.wait_for(proxy._dispatch(iter_cmd), timeout=limit_s)
                     iter_ok = result_ok(iter_res)
                     iter_steps.append({"action": iter_cmd.get("action"), "ok": iter_ok, "data": iter_res})
                     loop_errors += 0 if iter_ok else 1
                 except Exception as e:
-                    iter_steps.append({"action": iter_cmd.get("action"), "ok": False, "error": first_line(e)})
+                    iter_steps.append({"action": iter_cmd.get("action"), "ok": False,
+                                       "error": _sub_step_failure(e, limit_s)})
                     loop_errors += 1
             loop_results.append({"index": idx, "steps": iter_steps})
         loop_ok = loop_errors == 0
@@ -109,16 +131,21 @@ async def _run_multi_page_batch(proxy, cmd: dict) -> tuple:
     _log(f"  🌐 multi_page_batch: 共 {len(urls)} 个 URL，处理前 {limit} 个")
     batch_results, success_count = [], 0
     for index, url in enumerate(urls[:limit]):
+        limit_s = None
         try:
-            await _dispatch_or_raise(proxy, {"action": "navigate", "url": url, "wait_until": "load"}, 30)
+            nav = {"action": "navigate", "url": url, "wait_until": "load"}
+            limit_s = _sub_step_timeout(proxy, nav, "navigate", _SUB_STEP_FLOOR_S)
+            await _dispatch_or_raise(proxy, nav, limit_s)
             await asyncio.sleep(inter_delay / 1000.0)
             extracted = {}
             if extract_schema:
-                extracted = (await _dispatch_or_raise(proxy, {"action": "extract", "schema": extract_schema}, 15)).get("data", {})
+                pull = {"action": "extract", "schema": extract_schema}
+                limit_s = _sub_step_timeout(proxy, pull, "extract", _EXTRACT_FLOOR_S)
+                extracted = (await _dispatch_or_raise(proxy, pull, limit_s)).get("data", {})
             batch_results.append({"url": url, "ok": True, "index": index, "data": extracted})
             success_count += 1
         except Exception as e:
-            err = first_line(e)
+            err = _sub_step_failure(e, limit_s)
             batch_results.append({"url": url, "ok": False, "index": index, "error": err})
             _log(f"    ✗ URL [{index+1}] {url[:50]} 失败: {err}")
     batch_ok = success_count == limit

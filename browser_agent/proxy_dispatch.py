@@ -4,8 +4,9 @@
 
 /run 主循环、loop 子命令、if_error_then 降级链、ensure_auth 的 login_commands 都从这里
 下发命令。在这里统一做四件事：标签页键按会话命名空间化（sid::name，多会话不撞键不误关）；
-未知命令与「需要页面而没有页面」的兜底；结果补 success 标志、命令内部的异常包成结果字典
-（不抛，只在异常路径上做某件事等于对普通的命令失败不做）；改变页面状态的操作后清元素缓存。
+未知命令（附相近的命令名）与「需要页面而没有页面」的兜底；结果补 success 标志、命令内部的
+异常包成结果字典（不抛，只在异常路径上做某件事等于对普通的命令失败不做），原因带上 Playwright
+报错里最关键的一条线索（timeouts.playwright_error）；改变页面状态的操作后清元素缓存。
 命令表按命令族分成几张小表，每个命令读哪些参数在表里原样列出。
 
 由 BrowserProxy 通过继承组合使用，不独立实例化：命令方法与运行态来自 BrowserProxy 及其
@@ -13,8 +14,22 @@
 """
 from __future__ import annotations
 
+import difflib
+
 from . import user_data
+from .timeouts import playwright_error
 from .utils import command_needs_page, emit, no_page_result
+
+
+def _unknown_command_result(action, known: list) -> dict:
+    """未知命令的失败结果：「支持: […]」之后是完整名单；命令名是字符串时再列出几个相近的。"""
+    result = {"success": False, "error": f"未知命令: '{action}'。支持: {known}"}
+    close = difflib.get_close_matches(action, known, n=5, cutoff=0.45) \
+        if isinstance(action, str) else []
+    if close:
+        result["ai_hint"] = f"相近命令：{close}"
+    return result
+
 
 # 改变页面状态的操作之后清元素缓存
 _CACHE_INVALIDATING_ACTIONS = {
@@ -40,7 +55,7 @@ class BrowserProxyDispatch:
         handlers = self._handlers(p)
 
         if action not in handlers:
-            return {"success": False, "error": f"未知命令: '{action}'。支持: {sorted(handlers.keys())}"}
+            return _unknown_command_result(action, sorted(handlers.keys()))
         if self._page is None and command_needs_page(cmd):
             return no_page_result()
 
@@ -54,7 +69,7 @@ class BrowserProxyDispatch:
                 self._cache_invalidate()
             return res
         except Exception as e:
-            err_msg = str(e).split('\n')[0]
+            err_msg = playwright_error(e)
             emit({"type": action, "success": False, "error": err_msg})
             return {"success": False, "error": err_msg}
 
@@ -87,7 +102,7 @@ class BrowserProxyDispatch:
             "navigate":          lambda: self.navigate(p.get("url"), p.get("wait_until", "networkidle")),
             "screenshot":        lambda: self.screenshot(p.get("path"), p.get("full_page", True),
                                                          p.get("selector"), p.get("clip"), p.get("return_base64", False),
-                                                         p.get("image_type", "png"), p.get("quality", 80), p.get("scale")),
+                                                         p.get("image_type"), p.get("quality", 80), p.get("scale")),
             "reload":            lambda: self.reload(p.get("wait_until", "networkidle")),
             "go_back":           lambda: self.go_back(p.get("wait_until", "load")),
             "get_title":         lambda: self.get_title(),
@@ -100,20 +115,23 @@ class BrowserProxyDispatch:
         """点击 / 输入 / 表单 / 滚动 / 拖拽与基础等待。"""
         return {
             "click":             lambda: self.click(p["selector"], p.get("button", "left"),
-                                                    p.get("click_count", 1), p.get("delay", 0), p.get("position")),
+                                                    p.get("click_count", 1), p.get("delay", 0), p.get("position"),
+                                                    p.get("timeout")),
             "click_xy":          lambda: self.click_xy(p["x"], p["y"], p.get("button", "left"),
                                                        p.get("click_count", 1), p.get("delay", 0)),
-            "click_text":        lambda: self.click_text(p["text"], p.get("exact", False)),
-            "click_nth":         lambda: self.click_nth(p["selector"], p.get("index", 0)),
-            "type":              lambda: self.type_text(p["selector"], p["text"], p.get("clear_first", True), p.get("delay", 0)),
-            "fill":              lambda: self.fill(p["selector"], p["value"]),
-            "clear":             lambda: self.clear(p["selector"]),
+            "click_text":        lambda: self.click_text(p["text"], p.get("exact", False), p.get("timeout")),
+            "click_nth":         lambda: self.click_nth(p["selector"], p.get("index", 0), p.get("timeout")),
+            "type":              lambda: self.type_text(p["selector"], p["text"], p.get("clear_first", True),
+                                                        p.get("delay", 0), p.get("timeout")),
+            "fill":              lambda: self.fill(p["selector"], p["value"], p.get("timeout")),
+            "clear":             lambda: self.clear(p["selector"], p.get("timeout")),
             "press_key":         lambda: self.press_key(p["key"], p.get("selector")),
-            "select":            lambda: self.select_option(p["selector"], p.get("value"), p.get("label"), p.get("index")),
-            "check":             lambda: self.check(p["selector"], p.get("force", False)),
-            "uncheck":           lambda: self.uncheck(p["selector"]),
+            "select":            lambda: self.select_option(p["selector"], p.get("value"), p.get("label"),
+                                                            p.get("index"), p.get("timeout")),
+            "check":             lambda: self.check(p["selector"], p.get("force", False), p.get("timeout")),
+            "uncheck":           lambda: self.uncheck(p["selector"], p.get("timeout")),
             "upload_file":       lambda: self.upload_file(p["selector"], p.get("files") or p.get("file_path")),
-            "hover":             lambda: self.hover(p["selector"]),
+            "hover":             lambda: self.hover(p["selector"], p.get("timeout")),
             "scroll":            lambda: self.scroll(p.get("selector"), p.get("x", 0), p.get("y", 500),
                                                      p.get("direction")),
             "scroll_to_element": lambda: self.scroll_to_element(p["selector"]),

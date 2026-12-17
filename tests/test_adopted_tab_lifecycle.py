@@ -262,6 +262,28 @@ def test_a_refused_command_does_not_read_the_adopted_tab_for_its_hint(monkeypatc
     assert set(report["steps"][2]["hint"]) == {"suggestion"}
 
 
+def test_a_refused_command_with_a_malformed_timeout_does_not_read_the_adopted_tab_either(monkeypatch):
+    """同上，命令还带着写坏的 timeout：算时限时它会抛，但「不执行、不碰任何页」先于算时限
+    判定——失败提示照样只有命令自己给的那句。"""
+    state, proxy, (inbox,) = _attached_with_user_tabs(monkeypatch, "https://mail.example/inbox")
+    hinted = []
+    original = executor._build_error_hint
+
+    async def spy(proxy_, action, err_msg, selector=None):
+        hinted.append(err_msg)
+        return await original(proxy_, action, err_msg, selector)
+
+    monkeypatch.setattr(executor, "_build_error_hint", spy)
+    report = _run([{"action": "adopt_tab", "url": "mail.example"},
+                   {"action": "adopt_tab", "url": "nope.example"},
+                   {"action": "get_url", "timeout": "5000"},
+                   {"action": "get_url", "timeout": 0}])
+    assert _actions(report) == ["adopt_tab", "adopt_tab", "get_url", "get_url"]
+    for step in report["steps"][2:]:
+        assert "adopt_tab 没有指认到" in step["error"] and set(step["hint"]) == {"suggestion"}, step
+    assert not any("timeout 需为正数" in err for err in hinted)
+
+
 # ── 批结束放开收养页：锁、挪回哪一页、挂在用户页上的拦截 ─────────
 
 def test_the_session_lock_is_released_even_if_the_batch_exit_cleanup_is_cancelled(monkeypatch):
