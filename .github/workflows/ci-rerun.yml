@@ -50,4 +50,5 @@ jobs:
             echo "::warning::这一轮还有真没过的作业，不自动重跑：$real"
             exit 0
           fi
-          gh run rerun "$RUN" --failed
+          # 这个作业不 checkout：`gh run rerun` 认不出仓库，要显式告诉它
+          gh run rerun "$RUN" --failed --repo "$GITHUB_REPOSITORY"

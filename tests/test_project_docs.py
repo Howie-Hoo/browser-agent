@@ -251,6 +251,14 @@ def test_port_scan_follows_module_constants(tmp_path) -> None:
     assert _e2e_ports(path) == ({18791, 18792, 18799}, ["API_PORT"])
 
 
+def test_the_rerun_workflow_names_the_repo_on_gh_run_calls() -> None:
+    """自动重跑的作业不 checkout，当前目录不是 git 仓库：`gh run …` 认不出仓库就会失败
+    （`gh api` 走的是路径里的仓库，不受影响）。每一条 `gh run` 都要带 --repo。"""
+    calls = [line for line in _text(".github/workflows/ci-rerun.yml").splitlines()
+             if "gh run " in line and not line.lstrip().startswith("#")]
+    assert calls and all('--repo "$GITHUB_REPOSITORY"' in line for line in calls), calls
+
+
 def test_example_command_batches_are_valid() -> None:
     """examples/ 里的每个示例都是能直接下发的命令批：形状合格，命令是分发器认识的。"""
     known = _dispatched_actions() | utils.BATCH_MACROS
