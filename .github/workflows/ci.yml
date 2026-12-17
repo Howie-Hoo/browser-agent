@@ -1,13 +1,19 @@
 name: CI
 
 # 三平台真实执行：「Windows / macOS / Linux 都兼容」靠这里跑出来，不靠声明。
-# - unit：单测矩阵——Linux 覆盖声明的下限与主流 Python 版本，macOS / Windows 各取
-#   下限与当前主力版本
-# - e2e：真实浏览器的 E2E——managed 模式用 Playwright Chromium，attach 模式用
-#   runner 自带的 Chrome；进程清理（优雅 / 挂死强杀 / 硬杀后孤儿回收）在三个
-#   平台各真跑一遍
+# - 单测矩阵：Linux 覆盖声明的下限与主流 Python 版本，Windows 取下限与当前主力版本
+# - E2E：真实浏览器——managed 模式用 Playwright Chromium，attach 模式用 runner 自带的
+#   Chrome；进程清理（优雅 / 挂死强杀 / 硬杀后孤儿回收）在三个平台各真跑一遍。六个 E2E
+#   文件的端口段互不重叠，按文件分给几个 worker 并行跑
+# - macOS：一台 runner 依次跑单测（3.10、3.13）与 E2E。GitHub 的 macOS arm64 runner 容量
+#   紧张，作业排满 15 分钟拿不到 runner 就会被取消——一轮里要的 macOS runner 越少越好
+# - gate：同一个提交不跑第二遍。分支上跑绿之后快进合并进 main，main 上那一轮只补这个
+#   提交还没在别处成功过的作业（都成功过就整轮跳过）。tag 推送不触发
 on:
   push:
+    branches: ["**"]
+  pull_request:
+    branches: [main]
   workflow_dispatch:
 
 permissions:
@@ -18,8 +24,55 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  gate:
+    name: 闸 · 这个提交哪些作业已经绿过
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: read
+    outputs:
+      unit: ${{ steps.check.outputs.unit }}
+      e2e: ${{ steps.check.outputs.e2e }}
+      macos: ${{ steps.check.outputs.macos }}
+    steps:
+      - name: 查这个提交在别的分支上已经成功的作业
+        id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          api="repos/$GITHUB_REPOSITORY/actions"
+          succeeded="$(mktemp)"
+          ids=""
+          # 手动触发的一律全跑；PR 跑的是与 main 合并后的提交，不与分支上的运行互认。
+          # 查不到就当没有：拿不到「已经成功」的证据时一律照跑，绝不凭空跳过
+          if [ "${{ github.event_name }}" = "push" ]; then
+            ids="$(gh api "$api/runs?head_sha=$GITHUB_SHA&per_page=30" \
+              --jq '.workflow_runs[] | select(.path == ".github/workflows/ci.yml" and .id != '"$GITHUB_RUN_ID"' and .status == "completed") | .id')" \
+              || { echo "::warning::查不到这个提交在别的分支上的运行（gh api 失败），全部照跑"; ids=""; }
+          fi
+          for id in $ids; do
+            gh api "$api/runs/$id/jobs?per_page=100" \
+              --jq '.jobs[] | select(.conclusion == "success") | .name' >> "$succeeded" \
+              || echo "::warning::读不到运行 $id 的作业（gh api 失败），它的成功不计入"
+          done
+          # $1 = 输出名；其余 = 这一组作业的名字。每一个都成功过才跳过——少一个、改了名都照跑
+          verdict() {
+            local out="$1"; shift
+            local missing=0
+            for name in "$@"; do grep -qxF -- "$name" "$succeeded" || missing=1; done
+            echo "$out=$( [ "$missing" = 0 ] && echo skip || echo run )" >> "$GITHUB_OUTPUT"
+          }
+          verdict unit "单测 · ubuntu-latest · py3.10" "单测 · ubuntu-latest · py3.12" \
+                      "单测 · ubuntu-latest · py3.13" "单测 · ubuntu-latest · py3.14" \
+                      "单测 · windows-latest · py3.10" "单测 · windows-latest · py3.13"
+          verdict e2e "E2E · ubuntu-latest" "E2E · windows-latest"
+          verdict macos "macOS · 单测 3.10 / 3.13 + E2E"
+
   unit:
     name: 单测 · ${{ matrix.os }} · py${{ matrix.python }}
+    needs: gate
+    if: needs.gate.outputs.unit != 'skip'
     runs-on: ${{ matrix.os }}
     timeout-minutes: 15
     strategy:
@@ -30,8 +83,6 @@ jobs:
           - { os: ubuntu-latest, python: "3.12" }
           - { os: ubuntu-latest, python: "3.13" }
           - { os: ubuntu-latest, python: "3.14" }
-          - { os: macos-latest, python: "3.10" }
-          - { os: macos-latest, python: "3.13" }
           - { os: windows-latest, python: "3.10" }
           - { os: windows-latest, python: "3.13" }
     steps:
@@ -46,12 +97,14 @@ jobs:
 
   e2e:
     name: E2E · ${{ matrix.os }}
+    needs: gate
+    if: needs.gate.outputs.e2e != 'skip'
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 30
+    timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        os: [ubuntu-latest, windows-latest]
     env:
       RUN_E2E: "1"
     steps:
@@ -66,5 +119,34 @@ jobs:
       - name: Chromium 系统依赖（仅 Linux）
         if: runner.os == 'Linux'
         run: python -m playwright install-deps chromium
-      - name: E2E（真实浏览器）
-        run: python -m pytest tests/test_e2e_managed.py tests/test_e2e_absorbed.py tests/test_e2e_diagnostics.py tests/test_e2e_lifecycle.py tests/test_e2e_attach.py tests/test_e2e_absorbed_attach.py -v
+      - name: E2E（真实浏览器，按文件并行）
+        run: python -m pytest tests/test_e2e_lifecycle.py tests/test_e2e_managed.py tests/test_e2e_attach.py tests/test_e2e_absorbed.py tests/test_e2e_diagnostics.py tests/test_e2e_absorbed_attach.py -v --dist loadfile -n 4
+
+  macos:
+    name: macOS · 单测 3.10 / 3.13 + E2E
+    needs: gate
+    if: needs.gate.outputs.macos != 'skip'
+    runs-on: macos-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.10"
+      - name: 安装依赖
+        run: python -m pip install -e ".[dev]"
+      - name: 单测 · Python 3.10（E2E 默认跳过）
+        run: python -m pytest tests/ -q
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.13"
+      - name: 安装依赖
+        run: python -m pip install -e ".[dev]"
+      - name: 单测 · Python 3.13（E2E 默认跳过）
+        run: python -m pytest tests/ -q
+      - name: 安装 Chromium（managed 模式）
+        run: python -m playwright install chromium
+      - name: E2E（真实浏览器，按文件并行）
+        run: python -m pytest tests/test_e2e_lifecycle.py tests/test_e2e_managed.py tests/test_e2e_attach.py tests/test_e2e_absorbed.py tests/test_e2e_diagnostics.py tests/test_e2e_absorbed_attach.py -v --dist loadfile -n 4
+        env:
+          RUN_E2E: "1"

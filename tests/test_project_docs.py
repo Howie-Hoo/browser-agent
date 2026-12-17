@@ -17,6 +17,7 @@ import re
 from pathlib import Path
 
 import pytest
+import yaml
 
 from browser_agent import client, utils
 from browser_agent.proxy import BrowserProxy
@@ -33,6 +34,7 @@ HARD_RULE_MARKERS = (
     "BROWSER_AGENT_HOME", "--headless", "server.main", "cleanup.main",          # 探测必须隔离
     "browser-agent-cleanup", "pkill -f", "--orphans-only", "没有只读模式",       # 清理只走清理工具
     "pytest tests/ -q", "独立评审", "scripts/release.sh", "只在用户要求时",     # 提交与发版的前置
+    "发版闸", "Linux 与 Windows", "本机全量",                                 # 发版闸看哪些 CI
     "任务简报",                                                                 # 委派子代理
 )
 
@@ -119,6 +121,45 @@ def test_ci_runs_every_e2e_file() -> None:
     e2e_files = {path.name for path in (REPO / "tests").glob("test_e2e_*.py")}
     listed = set(re.findall(r"tests/(test_e2e_\w+\.py)", _text(".github/workflows/ci.yml")))
     assert listed == e2e_files, (sorted(listed), sorted(e2e_files))
+
+
+def _ci_workflow() -> dict:
+    return yaml.safe_load(_text(".github/workflows/ci.yml"))
+
+
+def test_the_gate_names_every_job_the_workflow_defines() -> None:
+    """gate 按作业名查「这个作业在别的分支上成功过」：名字对不上不会出错，只会永远不跳过。
+    这里钉住两件事——workflow 里每个作业展开后的名字都在 gate 的名单里，名单里也没有
+    已经不存在的名字。"""
+    jobs = _ci_workflow()["jobs"]
+    gate_script = "\n".join(step.get("run", "") for step in jobs["gate"]["steps"])
+    listed = set(re.findall(r'"((?:单测|E2E|macOS)[^"]*)"', gate_script))
+    defined = set()
+    for job_id, job in jobs.items():
+        if job_id == "gate":
+            continue
+        template = job["name"]
+        matrix = job.get("strategy", {}).get("matrix", {}) or {}
+        combos = matrix.get("include", [{}])          # include 列表逐项就是一组取值
+        for axis, values in matrix.items():
+            if axis != "include":
+                combos = [{**combo, axis: value} for combo in combos for value in values]
+        for combo in combos:
+            defined.add(re.sub(r"\$\{\{ *matrix\.(\w+) *\}\}", lambda m: str(combo.get(m.group(1), m.group(0))), template))
+    assert defined == listed, (sorted(defined - listed), sorted(listed - defined))
+
+
+def test_heavy_jobs_wait_for_the_gate_and_macos_is_one_runner() -> None:
+    """除 gate 外每个作业都要先问 gate；macOS 只占一台 runner（单测与 E2E 串在同一个作业里），
+    tag 推送不触发。"""
+    jobs = _ci_workflow()["jobs"]
+    for job_id, job in jobs.items():
+        if job_id != "gate":
+            assert job["needs"] == "gate" and job["if"] == f"needs.gate.outputs.{job_id} != 'skip'", job_id
+    assert [job_id for job_id, job in jobs.items() if "macos" in str(job["runs-on"])] == ["macos"]
+    triggers = _ci_workflow()                            # PyYAML 按 YAML 1.1 把键 on 读成 True
+    triggers = triggers.get(True, triggers.get("on"))
+    assert "branches" in triggers["push"]               # 只限分支：tag 推送不触发
 
 
 def test_example_command_batches_are_valid() -> None:

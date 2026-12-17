@@ -18,7 +18,7 @@ dependencies = [
 dynamic = ["version"]
 
 [project.optional-dependencies]
-dev = ["pytest>=8.0"]
+dev = ["pytest>=8.0", "pytest-xdist>=3.5"]      # xdist：CI 的 E2E 按文件并行（--dist loadfile）
 
 [project.scripts]
 browser-agent-server = "browser_agent.server:main"

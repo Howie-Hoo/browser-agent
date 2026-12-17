@@ -115,7 +115,7 @@ Python ≥ 3.10；Windows / macOS / Linux 三平台同一套代码，
 ## 回归验证
 
 ```bash
-pytest tests/ -q                            # 956 单测（macOS 上 952 通过，4 支 Windows 专属用例跳过）。
+pytest tests/ -q                            # 958 单测（macOS 上 954 通过，4 支 Windows 专属用例跳过）。
                                            #  台架：fake_browser（假浏览器栈）+ browser_harness / server_harness /
                                            #  session_harness（各自领域共用的运行态与替身）；用例按关注点分文件：
                                            #  会话模型/锁语义/dispatch 命名空间/路由 ContextVar/标签页键归属/
@@ -193,15 +193,25 @@ RUN_E2E=1 pytest tests/test_e2e_lifecycle.py -v      # E2E 生命周期：CLI �
                                                    #   经验前置闭环/go_back/JPEG/多文件上传/list_frames/隔离求值/日志链完整性
 ```
 
-**三平台真实执行（CI）**：`.github/workflows/ci.yml` 每次 push 自动跑——
+**三平台真实执行（CI）**：`.github/workflows/ci.yml` 在分支推送、PR 与手动触发时跑
+（tag 推送不触发——tag 指向的提交已经跑过）：
 
-- `unit`：Linux × Python 3.10/3.12/3.13/3.14，macOS 与 Windows × 3.10/3.13
-- `e2e`：Windows / macOS / Linux 各跑全部 6 套 E2E（managed 用 Playwright Chromium，
-  attach 用 runner 自带的 Chrome；进程清理各条路径在每个平台真跑；Linux runner
-  无显示——验证「无显示自动无头」，macOS / Windows runner 有桌面——验证默认有头）
+- `gate`：同一个提交不跑第二遍。分支上跑绿之后快进合并进 main，main 上那一轮只补这个
+  提交还没在别的分支上成功过的作业，都成功过就整轮跳过（约半分钟）；拿不到证据一律照跑
+- `unit`：Linux × Python 3.10/3.12/3.13/3.14，Windows × 3.10/3.13
+- `e2e`：Linux 与 Windows，各跑全部 6 套 E2E
+- `macos`：一台 macOS runner 依次跑单测（3.10、3.13）与 E2E——GitHub 的 macOS arm64
+  runner 容量紧张，一轮里要的 macOS runner 越少越好
 
-macOS runner 偶发容量不足：作业以 `cancelled` 结束并注明 `not acquired by Runner`
-时不是代码问题，`gh run rerun <run-id> --failed` 重跑即可。
+E2E 的六个文件端口段互不重叠，`pytest-xdist --dist loadfile` 按文件分给几个 worker 并行；
+新加一套 E2E 要用自己的端口段（`tests/test_project_docs.py` 守着 CI 的 E2E 作业列全每个
+`test_e2e_*.py`）。managed 用 Playwright Chromium，attach 用 runner 自带的 Chrome；进程清理
+各条路径在每个平台真跑；Linux runner 无显示——验证「无显示自动无头」，macOS / Windows
+runner 有桌面——验证默认有头。
+
+macOS runner 容量不足时作业排满 15 分钟被取消（0 个步骤、没有分到 runner，这一轮 CI 以
+failure 结束）：`.github/workflows/ci-rerun.yml` 在每轮 CI 结束后检查，有这样的作业就重跑
+这一轮里没成功的作业，最多到第 4 次尝试；整轮被取消的（concurrency 抢占、人为取消）不算。
 
 依赖「本机真有人用过浏览器」的用例（历史库检索、probe 真实数据目录）必须先判
 跳过条件再断言：CI 上装了 Chrome 二进制但没人建过 profile。
@@ -310,13 +320,15 @@ scripts/release.sh          # 预检 → 版本一致性 → 单测 → tag → 
 ```
 
 - **提交与发版的前置**：提交前 `pytest tests/ -q` 全绿并做过一次独立评审（只读子代理）；
-  `release.sh` 会打 tag、推送并发布 GitHub Release，只在用户要求时跑，此前先看三平台
-  CI 全绿
+  `release.sh` 会打 tag、推送并发布 GitHub Release，只在用户要求时跑，此前先过发版闸
 - 版本号三处必须一致才能发：`browser_agent/__init__.py`、`.claude-plugin/plugin.json`
   （插件市场靠它识别更新）、版本提交（惯例 `feat: vX — 主题`，**正文会被原样用作
   release notes**）；脚本会逐一校验，不一致即中止
-- 发版前先看 CI 全绿（`gh run list --limit 3`）：`release.sh` 只在本机跑单测，
-  Windows / Linux 与 E2E 的回归由 CI 三平台矩阵负责
+- **发版闸**：要发的那个提交上，CI 的 Linux 与 Windows 作业（单测、E2E）全绿，并且
+  本机全量（macOS 上单测 + 全部 E2E）通过。macOS 的 CI 作业不在关键路径上——它排不到
+  runner 时一等就是 15 分钟，留作存档。闸看的是提交，不是分支：分支上跑绿后快进合并，
+  不必等 main 上那一轮。`release.sh` 只在本机跑单测，Windows / Linux 与 E2E 的回归由 CI
+  负责（`gh run view <run-id> --json jobs` 看逐个作业的结论）
 - tag 为 annotated `vX`，指向发布时 HEAD；release 自动标 latest
 - 补历史版本的 release 用 `gh release create vX --verify-tag --notes-file …`，
   且先补旧版再发新版，避免抢走 latest
