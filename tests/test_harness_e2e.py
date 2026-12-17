@@ -127,6 +127,23 @@ def test_waiting_for_the_tree_record_gives_up_with_what_it_saw(tmp_path) -> None
     assert time.monotonic() - started < 5
 
 
+def test_waiting_for_the_tree_to_vanish_polls_until_nothing_is_left(monkeypatch) -> None:
+    """子进程比主进程晚退：一直等到一棵都不在；到期限还在的成员原样返回，读不到进程表返回 None。"""
+    answers = iter([[object(), object()], [object()], []])
+    monkeypatch.setattr(proc_tree, "tree_leftovers", lambda tree: next(answers))
+    monkeypatch.setattr(eh.time, "sleep", lambda seconds: None)
+    assert eh.wait_tree_gone(TREE, timeout=5) == []
+    monkeypatch.setattr(proc_tree, "tree_leftovers", lambda tree: [object()])
+    assert len(eh.wait_tree_gone(TREE, timeout=0)) == 1
+
+    def unreadable(tree):                                # 进程表读不到 ≠ 没有残留：接着等到期限
+        unreadable.calls += 1
+        return None
+    unreadable.calls = 0
+    monkeypatch.setattr(proc_tree, "tree_leftovers", unreadable)
+    assert eh.wait_tree_gone(TREE, timeout=0.4) is None and unreadable.calls >= 2
+
+
 def test_log_tail_is_the_end_of_the_instances_own_log(tmp_path) -> None:
     home = tmp_path / "home"
     os.makedirs(os.path.join(home, "logs"))

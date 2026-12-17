@@ -553,6 +553,18 @@ def wait_tree_recorded(home: str, port: int, timeout: float = 40.0) -> dict:
     raise AssertionError(f"pid 文件里没有浏览器树记录: {tree}")
 
 
+def wait_tree_gone(tree: dict, timeout: float = 30.0) -> list:
+    """等登记在案的进程树整棵消失，返回到期限时还在的成员（一棵都不在 → []；进程表读不到
+    → None）。主进程退了之后，它的子进程（渲染进程、GPU、crashpad）还要一会儿才跟着退。"""
+    from browser_agent import proc_tree
+    deadline = time.monotonic() + timeout
+    while True:
+        left = proc_tree.tree_leftovers(tree)
+        if left == [] or time.monotonic() >= deadline:
+            return left
+        time.sleep(0.3)
+
+
 def kill_tree_quietly(s: Service, tree: dict) -> None:
     """用例中途失败时的兜底：只结束本用例起的进程——服务进程本身（独立进程组，整组带走），
     以及实例记录里记在案的那一棵。

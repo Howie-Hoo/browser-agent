@@ -19,7 +19,7 @@ pytestmark = pytest.mark.skipif(not os.getenv("RUN_E2E"), reason="需要 RUN_E2E
 from e2e_helpers import (Service, fresh_home, cleanup_home, start_page_server,  # noqa: E402
                          run_cli, descendant_pids, wait_pid_gone, suspend_process, resume_process,
                          pid_alive, wait_browser_active, wait_tree_recorded, record_file,
-                         kill_tree_quietly, shutdown_by_http)
+                         kill_tree_quietly, shutdown_by_http, wait_tree_gone)
 
 PAGE_PORT = 18817
 CLEAN_PORT = 18805
@@ -154,7 +154,11 @@ def test_cleanup_reaps_leftovers_after_hard_kill(pages: str) -> None:
         assert "回收" in r.stdout and str(driver_pid) in r.stdout and str(browser_pid) in r.stdout, r.stdout
         for pid, name in ((driver_pid, "driver"), (browser_pid, "浏览器")):
             assert wait_pid_gone(pid, 30), f"回收后 {name}（pid {pid}）仍在"
-        assert proc_tree.tree_leftovers(tree) == []
+        # 主进程退了，子进程（渲染进程、GPU、crashpad）还要一会儿才跟着退：等整棵树都不在
+        leftovers = wait_tree_gone(tree, 30)
+        if leftovers is None:
+            pytest.fail("回收后进程表读不到，无法确认整棵树已退出")
+        assert leftovers == [], f"回收后树里还有残留：{[p.pid for p in leftovers]}"
         assert not os.path.exists(record_file(home, ORPHAN_PORT))
     finally:
         s.proc = None
