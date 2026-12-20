@@ -115,7 +115,7 @@ Python ≥ 3.10；Windows / macOS / Linux 三平台同一套代码，
 ## 回归验证
 
 ```bash
-pytest tests/ -q                            # 1010 单测（macOS 上 1006 通过，4 支 Windows 专属用例跳过）。
+pytest tests/ -q                            # 1017 单测（macOS 上 1013 通过，4 支 Windows 专属用例跳过）。
                                            #  台架：fake_browser（假浏览器栈）+ browser_harness / server_harness /
                                            #  session_harness（各自领域共用的运行态与替身）；用例按关注点分文件：
                                            #  会话模型/锁语义/dispatch 命名空间/路由 ContextVar/标签页键归属/
@@ -161,7 +161,8 @@ pytest tests/ -q                            # 1010 单测（macOS 上 1006 通�
                                            #   不触发、每一步 E2E 都列全文件、E2E 文件不共用端口）（test_project_docs）；
                                            #  发版闸的 CI 那一半——哪些作业算证据、什么时候等、macOS 真失败照样拦
                                            #  （test_release_gate）；E2E 公共助手里有分支的几个——兜底清理
-                                           #  只动登记在案、身份对得上的进程，等进程树登记（test_harness_e2e）；
+                                           #  只动登记在案、身份对得上的进程，等进程树登记、测试页服务的监听队列、
+                                           #  冷连接的等待预算、E2E 子进程只读测试 HOME 里的配置（test_harness_e2e）；
                                            #  结构守卫——文件 ≤ 800 行、函数 ≤ 50 行，测试里两条分步走查的 E2E 写明豁免理由、
                                            #  源码指纹盖住服务进程的每个模块
                                            #  （test_structure）；实例记录的生命周期（test_instance_records）；
@@ -217,8 +218,12 @@ E2E 的端口一律取 18000–18999，各文件互不重叠，`pytest-xdist --d
 耗时长的文件排在前面先开工。`tests/test_project_docs.py` 守着：每一步
 E2E 都列全 `test_e2e_*.py`、各文件的端口两两不相交。并行时机器负载大，用例里「睡一小会儿
 再断言对方已经做完」的写法会偶发失败：先后关系靠观测（`wait_active_batches`、轮询状态），
-不靠 `sleep`；墙钟断言的两侧都要留出秒级的余量。managed 用 Playwright Chromium，attach 用
-runner 自带的 Chrome；进程清理各条路径在每个平台真跑；Linux runner 无显示——验证「无显示
+不靠 `sleep`；墙钟断言的两侧都要留出秒级的余量。等待上限按「重负载的 runner」给
+（macOS runner 只有 3 核，跑 E2E 时负载均值到两位数）：浏览器起新进程——冷启动、并发开页时
+后开的那一页要等新渲染进程——与页面里的求值都以十秒计，等不到才是失败，慢不算。测试自己起的
+服务，客户端的超时要盖过服务端这一步的上限（冷连接最长 120 秒）；要等比缺省 30 秒更久的
+导航时，经服务的配置文件 `browser.timeout` 放宽（`tests/test_e2e_attach.py` 的服务夹具）。
+managed 用 Playwright Chromium，attach 用 runner 自带的 Chrome；进程清理各条路径在每个平台真跑；Linux runner 无显示——验证「无显示
 自动无头」，macOS / Windows runner 有桌面——验证默认有头。
 
 macOS runner 容量不足时作业排满 15 分钟被取消（0 个步骤、没有分到 runner，这一轮 CI 以

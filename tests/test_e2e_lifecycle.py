@@ -21,7 +21,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 pytestmark = pytest.mark.skipif(not os.getenv("RUN_E2E"), reason="需要 RUN_E2E=1（真实浏览器）")
 
 from e2e_helpers import (Service, fresh_home, cleanup_home, start_page_server,  # noqa: E402
-                         ok_step, run_cli, log_file, wait_port_closed)
+                         ok_step, run_cli, log_file, wait_port_closed, isolated_env)
 
 PAGE_PORT = 18801
 SVC_PORT = 18802
@@ -162,8 +162,7 @@ def test_cli_reads_the_port_from_the_config_file():
         r = subprocess.run(
             [sys.executable, "-m", "browser_agent.client", *args],
             capture_output=True, encoding="utf-8", timeout=90, check=False, cwd=REPO,
-            env=dict(os.environ, BROWSER_AGENT_HOME=home, PYTHONPATH=REPO,
-                     BROWSER_AGENT_REPORT_DIR=os.path.join(home, "reports")))
+            env=isolated_env(home))
         return r.returncode, r.stdout + r.stderr
 
     try:

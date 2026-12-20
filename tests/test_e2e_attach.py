@@ -43,9 +43,20 @@ def chrome():
     stop_chrome(c)
 
 
+# 这一套服务的 Playwright 缺省超时（配置文件 browser.timeout；缺省 30 秒）。等待上限不是断言：
+# 慢无妨，起不来才失败。重负载的 runner（macOS runner 只有 3 核，跑 E2E 时负载均值到两位数）上，
+# 浏览器起新进程与页面里的求值都以十秒计——并发那支用例里后开的一页要等浏览器新起渲染
+# 进程，先开的那页里的求值也要排 CPU，30 秒的导航超时会偶发不够
+SLOW_RUNNER_PLAYWRIGHT_TIMEOUT_MS = 90000
+# 并发批的客户端超时：要盖过「开页（没有步骤时限）+ 一步导航的时限（上面的超时 + 8 秒）」
+CONCURRENT_BATCH_CLIENT_TIMEOUT_SEC = SLOW_RUNNER_PLAYWRIGHT_TIMEOUT_MS / 1000 + 30
+
+
 @pytest.fixture(scope="module")
 def svc(chrome, pages):
     home = fresh_home("ba-attach-home-")
+    with open(os.path.join(home, "browser_agent.yaml"), "w", encoding="utf-8") as f:
+        f.write("browser:\n  timeout: %d\n" % SLOW_RUNNER_PLAYWRIGHT_TIMEOUT_MS)
     s = Service(18712, home,
                 extra_args=["--attach", f"--attach-dir={chrome['dir']}", f"--url={pages}"])
     s.start()
@@ -85,17 +96,46 @@ def _open_user_tab(chrome: dict, pages: str, name: str) -> str:
     raise AssertionError(f"标签页 {url} 未在 20s 内带上标题")
 
 
+def _cold_attach_sec() -> float:
+    """服务端做一次冷连接（CDP 附着，含等用户点授权）最长等多久：读的与服务端是同一个
+    环境变量 BROWSER_AGENT_CONNECT_TIMEOUT_MS，默认 120 秒。"""
+    try:
+        return int(os.getenv("BROWSER_AGENT_CONNECT_TIMEOUT_MS", "120000")) / 1000.0
+    except ValueError:
+        return 120.0
+
+
+def _browser_connected(s: Service) -> bool:
+    """/status 说浏览器已经连上；问不到按没连上算（预算只会多给，不会少给）。"""
+    try:
+        return s.get("/status", timeout=5).get("browser_active") is True
+    except Exception:
+        return False
+
+
 def _wait_for_title(s: Service, title: str, timeout: float = 30.0) -> None:
     """等服务这边同步到这一页、并且读得到它的标题，再往下走。测试自己开的页在 DevTools
     那边有标题，不代表服务这边已经读得到——刚开出来就按标题指认，偶发认不到。list_user_tabs
-    只读，不开页。"""
-    deadline = time.time() + timeout
-    while time.time() < deadline:
-        listed = ok_step(s.run([{"action": "list_user_tabs"}], sid="title-probe"), 0)
+    只读，不开页。
+
+    服务还没连上浏览器时（attach 惰性连接），第一个请求先做冷连接，服务端最长等
+    BROWSER_AGENT_CONNECT_TIMEOUT_MS。这一下的客户端超时要盖过它：短了的话，慢 runner 上
+    看到的只是测试自己的 ReadTimeout，而不是服务端的结论（连上了，或连不上、为什么）。
+    已经连上了就不加这段预算，真读不到标题时 30 秒就暴露。读不到标题时带上服务日志末尾
+    ——冷连接卡在哪一步，日志里分得清。"""
+    budget = timeout + (0.0 if _browser_connected(s) else _cold_attach_sec())
+    deadline = time.monotonic() + budget
+    while time.monotonic() < deadline:
+        try:
+            listed = ok_step(s.run([{"action": "list_user_tabs"}], sid="title-probe",
+                                   timeout=max(1.0, deadline - time.monotonic())), 0)
+        except httpx.TimeoutException as e:        # 整个预算等完还没有回应
+            raise AssertionError(f"服务在 {budget:.0f}s 内没有回应 list_user_tabs：{e!r}\n"
+                                 + log_tail(s.home, s.port, 60)) from e
         if any(t.get("title") == title for t in listed["tabs"]):
             return
         time.sleep(0.3)
-    raise AssertionError(f"服务在 {timeout:.0f}s 内读不到标题 {title!r}")
+    raise AssertionError(f"服务在 {budget:.0f}s 内读不到标题 {title!r}\n" + log_tail(s.home, s.port, 60))
 
 
 # ── 连接与状态 ────────────────────────────────────────────
@@ -206,8 +246,8 @@ def test_concurrent_user_sessions_share_context(svc, chrome, pages):
     """attach 下两个 user 会话（同一真实 profile context）并发执行——
     并行以 active_batches ≥ 2 为确定性判据；登录态共享（cookie 互通）。
 
-    读 cookie 放在两批都写完之后：并发批里边写边读的话，读到的是不是双方的取决于当时
-    的调度——机器一慢就是偶发失败。"""
+    两批的第一条命令各自开页，两个标签页是同时建的。读 cookie 放在两批都写完之后：
+    并发批里边写边读的话，读到的是不是双方的取决于当时的调度——机器一慢就是偶发失败。"""
     import threading
     results = {}
 
@@ -216,7 +256,7 @@ def test_concurrent_user_sessions_share_context(svc, chrome, pages):
             {"action": "navigate", "url": pages},
             {"action": "eval_js", "script": f"document.cookie='c_{marker}=1;path=/'"},
             {"action": "wait_ms", "ms": 1200},         # 等待期间另一会话在跑
-        ], sid=sid, context="user")
+        ], sid=sid, context="user", timeout=CONCURRENT_BATCH_CLIENT_TIMEOUT_SEC)
 
     observed = {}
     obs = threading.Thread(target=lambda: observed.update(n=wait_active_batches(lambda: svc.get("/status"), n=2)),

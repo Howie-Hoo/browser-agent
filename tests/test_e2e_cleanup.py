@@ -19,7 +19,7 @@ pytestmark = pytest.mark.skipif(not os.getenv("RUN_E2E"), reason="需要 RUN_E2E
 from e2e_helpers import (Service, fresh_home, cleanup_home, start_page_server,  # noqa: E402
                          run_cli, descendant_pids, wait_pid_gone, suspend_process, resume_process,
                          pid_alive, wait_browser_active, wait_tree_recorded, record_file,
-                         kill_tree_quietly, shutdown_by_http, wait_tree_gone)
+                         kill_tree_quietly, shutdown_by_http, wait_tree_gone, isolated_env)
 
 PAGE_PORT = 18817
 CLEAN_PORT = 18805
@@ -49,7 +49,7 @@ def _assert_graceful_exit(stdout: str) -> None:
 
 def _run_cleanup(home: str, *args: str, timeout: float = 120.0) -> subprocess.CompletedProcess:
     """真实子进程跑清理工具（会话收尾 hook 的调用方式）。"""
-    env = dict(os.environ, BROWSER_AGENT_HOME=home, PYTHONPATH=REPO)
+    env = isolated_env(home)
     return subprocess.run([sys.executable, "-m", "browser_agent.cleanup", *args],
                           capture_output=True, encoding="utf-8", timeout=timeout,
                           env=env, cwd=REPO, check=False)

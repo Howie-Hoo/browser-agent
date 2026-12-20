@@ -19,7 +19,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 pytestmark = pytest.mark.skipif(not os.getenv("RUN_E2E"), reason="需要 RUN_E2E=1（真实浏览器）")
 
 from e2e_helpers import (Service, fresh_home, cleanup_home, start_page_server,  # noqa: E402
-                         ok_step, wait_active_batches, launched_service)
+                         ok_step, wait_active_batches, launched_service, log_tail)
 
 PAGE_PORT = 18721
 SVC_PORT = 18722
@@ -128,14 +128,21 @@ def test_status_instance_identity_fields(svc):
 
 def test_maintenance_rejects_new_batches_during_drain(pages):
     with launched_service(DRAIN_SVC_PORT, pages, prefix="ba-drain-") as s:
-        # 长批占住排水窗口：watch_for_change 等 5s 必然超时返回
+        # 长批占住排水窗口：watch_for_change 等 5s 必然超时返回。会话先有自己的一页，
+        # 长批里只剩等待本身（5 秒的定时，不随机器快慢变）——开页与自动导航的时间也算进
+        # 排水窗口的话，慢机器上整批超过排水上限（10 秒），服务按约定关停并掐断连接，
+        # 用例就看不到「在途批正常收尾」
+        assert s.run([{"action": "navigate", "url": pages}], sid="drain")["ok"]
         bg = {}
 
         def _long_batch():
-            bg["r"] = s.run([{"action": "watch_for_change", "timeout": 5000,
-                              "conditions": [
-                                  {"type": "url_contains", "value": "__never__"}]}],
-                            sid="drain")
+            try:
+                bg["r"] = s.run([{"action": "watch_for_change", "timeout": 5000,
+                                  "conditions": [
+                                      {"type": "url_contains", "value": "__never__"}]}],
+                                sid="drain")
+            except Exception as e:                                   # noqa: BLE001
+                bg["error"] = repr(e)                               # 连接被掐断时线程里的异常也要看得见
 
         t = threading.Thread(target=_long_batch)
         t.start()
@@ -151,7 +158,8 @@ def test_maintenance_rejects_new_batches_during_drain(pages):
         assert r2.get("maintenance") is True and "关停" in r2["error"]
 
         t.join(timeout=20)
-        assert bg["r"] is not None, "在途长批应正常收尾（排水语义）"
+        assert bg.get("r") is not None, ("在途长批应正常收尾（排水语义）："
+                                         + bg.get("error", "线程没有返回") + "\n" + log_tail(s.home, s.port))
         # 进程在长批结束后优雅退出（无需 kill）
         s.proc.wait(timeout=20)
 

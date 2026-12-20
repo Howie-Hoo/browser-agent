@@ -154,10 +154,38 @@ class _Handler(http.server.BaseHTTPRequestHandler):
         pass
 
 
-def start_page_server(port: int) -> http.server.ThreadingHTTPServer:
-    srv = http.server.ThreadingHTTPServer(("127.0.0.1", port), _Handler)
+class _PageServer(http.server.ThreadingHTTPServer):
+    """本地测试页的服务。监听队列放大：一次导航 Chrome 会同时开好几个连接（预连接、文档、
+    iframe），服务线程一时没被调度到（runner 忙）时它们都排在队列里——默认队列只有 5 个，
+    排不队的连接在 Windows 上被直接重置（首屏导航落在错误页上）。"""
+    request_queue_size = 128
+    daemon_threads = True
+
+
+def start_page_server(port: int) -> _PageServer:
+    srv = _PageServer(("127.0.0.1", port), _Handler)
     threading.Thread(target=srv.serve_forever, daemon=True).start()
     return srv
+
+
+def own_config(home: str) -> str:
+    """测试自己 HOME 里的配置文件路径；没有就写一份空的（显式指定的配置文件必须存在）。"""
+    config = os.path.join(home, "browser_agent.yaml")
+    if not os.path.isfile(config):
+        with open(config, "w", encoding="utf-8") as f:
+            f.write("{}\n")
+    return config
+
+
+def isolated_env(home: str, **extra) -> dict:
+    """E2E 子进程的环境——各套 E2E 起服务 / 跑 CLI / 跑清理工具共用这一份，不各抄一份：
+    临时 HOME；产物目录跟着 HOME 走（不设的话报告 / 截图落进仓库的 temp/）；仓库在
+    PYTHONPATH 上；配置只读测试自己 HOME 里的那一份（BROWSER_AGENT_CONFIG 钉过去）——
+    开发机仓库根的 browser_agent.yaml、环境变量里的配置都不渗进 E2E，套件写进 HOME 的
+    配置不会在别的机器上被静默盖掉。"""
+    return dict(os.environ, BROWSER_AGENT_HOME=home,
+                BROWSER_AGENT_REPORT_DIR=os.path.join(home, "reports"),
+                BROWSER_AGENT_CONFIG=own_config(home), PYTHONPATH=REPO, **extra)
 
 
 class Service:
@@ -174,9 +202,6 @@ class Service:
     def start(self, timeout=90) -> None:
         # 等待上限，不是断言：CI 上几个 worker 同时冷启动时（macOS runner 只有 3 核）服务要
         # 三四十秒才应答，45 秒的余量太薄；起不来时多等一会儿无妨
-        # 产物目录跟着临时 HOME 走：不设的话报告 / 截图落进仓库的 temp/，每跑一轮攒一批
-        env = dict(os.environ, BROWSER_AGENT_HOME=self.home,
-                   BROWSER_AGENT_REPORT_DIR=os.path.join(self.home, "reports"))
         # 独立进程组：与生产 client 拉起语义一致（终端解耦 + 可整树终止），
         # 强杀类用例的 killpg 不会波及 pytest 自身进程组
         kwargs = {}
@@ -185,7 +210,7 @@ class Service:
         self.proc = subprocess.Popen(
             [sys.executable, "-m", "browser_agent.server",
              f"--port={self.port}", "--headless"] + self.extra_args,
-            cwd=REPO, env=env,
+            cwd=REPO, env=isolated_env(self.home),
             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, **kwargs,
         )
         deadline = time.time() + timeout
@@ -202,14 +227,20 @@ class Service:
     def get(self, path, **kw):
         return self.http.get(f"{self.base}{path}", **kw).json()
 
-    def post(self, path, payload=None, **kw):
+    def post(self, path, payload=None, timeout: float = None, **kw):
+        """timeout：这一次请求的客户端超时。不给就用客户端默认的 90 秒——显式传 None 在 httpx
+        里是「不限时」，所以只有给了才往下传。其余 kw 交给 httpx。"""
+        if timeout is not None:
+            kw["timeout"] = timeout
         return self.http.post(f"{self.base}{path}", json=payload or {}, **kw).json()
 
-    def run(self, commands, sid="", **kw):
+    def run(self, commands, sid="", timeout: float = None, **kw):
+        """发一个命令批。timeout 是客户端这一下的超时（不进请求体）；kw 并进请求体
+        （context、stop_on_error 这类 /run 的顶层字段）。"""
         body = {"commands": commands, **kw}
         if sid:
             body["session_id"] = sid
-        return self.post("/run", body)
+        return self.post("/run", body, timeout=timeout)
 
     def shutdown(self):
         # 有意不复用 client.shutdown（测试骨架与被测代码保持独立），
@@ -239,8 +270,7 @@ def run_cli(home: str, *args, port: int, timeout: float = 90) -> tuple:
     cmd = [sys.executable, "-m", "browser_agent.client", *args, f"--port={port}"]
     r = subprocess.run(
         cmd, capture_output=True, encoding="utf-8", timeout=timeout,
-        env=dict(os.environ, BROWSER_AGENT_HOME=home, PYTHONPATH=REPO,
-                 BROWSER_AGENT_REPORT_DIR=os.path.join(home, "reports")), cwd=REPO, check=False)
+        env=isolated_env(home), cwd=REPO, check=False)
     return r.returncode, (r.stdout or "") + (r.stderr or "")
 
 

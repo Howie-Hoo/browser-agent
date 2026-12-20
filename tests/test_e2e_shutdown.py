@@ -19,7 +19,7 @@ pytestmark = pytest.mark.skipif(not os.getenv("RUN_E2E"), reason="需要 RUN_E2E
 from e2e_helpers import (Service, fresh_home, cleanup_home, start_page_server,  # noqa: E402
                          run_cli, wait_pid_gone, suspend_process, wait_browser_active,
                          wait_tree_recorded, record_file, log_file, kill_tree_quietly,
-                         shutdown_by_http, wait_port_closed)
+                         shutdown_by_http, wait_port_closed, isolated_env, own_config)
 from browser_agent import utils as ba_utils  # noqa: E402
 from browser_agent.client import SERVICE_READY_SEC  # noqa: E402
 
@@ -79,7 +79,7 @@ def test_second_instance_on_a_busy_port_never_touches_the_running_one(pages: str
         wait_browser_active(s)
         wait_tree_recorded(home, BUSY_PORT)
         before = json.load(open(record_file(home, BUSY_PORT), encoding="utf-8"))
-        env = dict(os.environ, BROWSER_AGENT_HOME=home, PYTHONPATH=REPO)
+        env = isolated_env(home)
         p = subprocess.run(
             [sys.executable, "-m", "browser_agent.server", f"--port={BUSY_PORT}"],
             capture_output=True, encoding="utf-8", errors="replace", timeout=60, check=False,
@@ -125,7 +125,7 @@ def test_two_sessions_cold_starting_at_once_end_up_sharing_one_service(pages: st
     在产生任何副作用之前退出；它的 client 等先到的那台一开始应答就直接复用。两边都成功，
     机器上只有一台实例，它的记录是它自己的。"""
     home = fresh_home("ba-life-race-")
-    env = dict(os.environ, BROWSER_AGENT_HOME=home, PYTHONPATH=REPO)
+    env = isolated_env(home)
     cmd = [sys.executable, "-m", "browser_agent.client", "start", "--headless",
            f"--url={pages}", f"--port={RACE_PORT}"]
     try:
@@ -160,6 +160,7 @@ def test_restart_right_after_shutdown_waits_for_the_draining_instance(pages: str
     try:
         with pytest.MonkeyPatch.context() as mp:
             mp.setenv("BROWSER_AGENT_HOME", home)                # 进程内的 client 读同一份 HOME
+            mp.setenv("BROWSER_AGENT_CONFIG", own_config(home))    # 它重启拉起的服务也只读这一份配置
             c = ba_client.BrowserAgentClient(port=DRAIN_PORT)
             try:
                 old = c.get_status()["instance_id"]
