@@ -99,7 +99,8 @@ class BrowserProxyDispatch:
     def _navigation_handlers(self, p: dict) -> dict:
         """导航、页面信息与截图。"""
         return {
-            "navigate":          lambda: self.navigate(p.get("url"), p.get("wait_until", "networkidle")),
+            "navigate":          lambda: self.navigate(p.get("url"), p.get("wait_until", "networkidle"),
+                                                        p.get("timeout")),
             "screenshot":        lambda: self.screenshot(p.get("path"), p.get("full_page", True),
                                                          p.get("selector"), p.get("clip"), p.get("return_base64", False),
                                                          p.get("image_type"), p.get("quality", 80), p.get("scale")),

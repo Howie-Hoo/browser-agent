@@ -4,7 +4,7 @@
 
 纯函数与常量，不依赖项目内其他模块：分发器读报错（playwright_error）、执行器定步骤时限与
 失败提示（step_timeout_ms / clue_in）、批级宏指令定子命令的时限（sub_step_timeout_s）、
-交互命令转交 timeout（timeout_problem）。
+navigate 与交互命令转交 timeout（playwright_timeout_kw / timeout_problem）。
 """
 from __future__ import annotations
 
@@ -13,10 +13,12 @@ import re
 from typing import NamedTuple, Optional
 
 # ── 哪些命令自己有超时 ─────────────────────────────────────────────
-# 把命令的 timeout 原样转给 Playwright 动作调用的交互命令：到点由 Playwright 自己报超时，
-# 失败报文里带原因。守卫测试对着分发器核对：名单里的命令确实把 timeout 转给了 Playwright。
+# 把命令的 timeout 原样转给 Playwright 调用的命令——navigate 与交互命令：到点由 Playwright
+# 自己报超时，失败报文里带原因。navigate 带上它，慢页面的导航就能按命令放宽，不必改服务的
+# 配置。守卫测试对着分发器核对：名单里的命令确实把 timeout 转给了 Playwright。
 PLAYWRIGHT_TIMEOUT_ACTIONS = frozenset({
-    "click", "click_text", "click_nth", "type", "fill", "clear", "select", "check", "uncheck", "hover",
+    "navigate", "click", "click_text", "click_nth", "type", "fill", "clear", "select", "check",
+    "uncheck", "hover",
 })
 # timeout 用在命令内部等待上的等待类命令
 WAIT_ACTIONS = frozenset({"watch_for_change", "smart_wait", "wait_for", "wait_for_stable",
@@ -33,13 +35,26 @@ BAD_TIMEOUT = "timeout 需为正数（毫秒）"
 
 def timeout_problem(value) -> Optional[str]:
     """命令的 timeout 写得不对时的一句原因；合格或没给（null）返回 None。主循环、降级链、
-    宏指令的子命令与交互命令转交 Playwright 之前都问它——写坏了的命令不执行。"""
+    宏指令的子命令在算时限时问它，navigate 与交互命令转交 Playwright 之前也问它——写坏了的
+    命令不执行。"""
     if value is None:
         return None
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return BAD_TIMEOUT
     positive = value > 0 and (isinstance(value, int) or math.isfinite(value))
     return None if positive else BAD_TIMEOUT
+
+
+def playwright_timeout_kw(timeout) -> dict:
+    """命令的 timeout 转成 Playwright 调用的关键字参数（navigate 与交互命令共用）：没给就不传
+    ——沿用 Playwright 的缺省超时；给了就原样转过去，到点由它报超时。写坏了（见
+    timeout_problem）抛 ValueError，由分发器包成一句失败原因。"""
+    if timeout is None:
+        return {}
+    problem = timeout_problem(timeout)
+    if problem:
+        raise ValueError(problem)
+    return {"timeout": timeout}
 
 
 def own_timeout_ms(cmd: dict) -> Optional[float]:
@@ -68,10 +83,10 @@ def default_limit_ms(action: str, playwright_default_ms: float) -> float:
 
 
 def step_timeout_ms(cmd: dict, action: str, playwright_default_ms: float = 0) -> float:
-    """这一步的时限（毫秒）。命令自己有超时——把 timeout 转给 Playwright 的交互命令、内部
-    有等待的等待类命令——时，步骤时限是那个超时加缓冲，不带 timeout 时是缺省时限；其余命令
-    显式给的 timeout 就是步骤时限。失败原因带在命令自己报的失败里，见 playwright_error。
-    timeout 写坏了抛 ValueError（见 timeout_problem）。"""
+    """这一步的时限（毫秒）。命令自己有超时——把 timeout 转给 Playwright 的命令（navigate
+    与交互命令）、内部有等待的等待类命令——时，步骤时限是那个超时加缓冲，不带 timeout 时
+    是缺省时限；其余命令显式给的 timeout 就是步骤时限。失败原因带在命令自己报的失败里，
+    见 playwright_error。timeout 写坏了抛 ValueError（见 timeout_problem）。"""
     own = own_timeout_ms(cmd)
     if action in WAIT_ACTIONS or action in PLAYWRIGHT_TIMEOUT_ACTIONS:
         return (own + STEP_BUFFER_MS) if own is not None else default_limit_ms(action, playwright_default_ms)
@@ -134,12 +149,14 @@ PLAYWRIGHT_CLUES = (
     PlaywrightClue("waiting for ", explains_wait_only=True),       # 还在等什么出现
     PlaywrightClue("locator resolved to "),      # 选择器选中了哪个（几个）元素：首行说是什么错，这里补选中了什么
     PlaywrightClue("navigating to ", "目标页面在时限内没等到 wait_until 指定的加载阶段",
-                   "长轮询、请求一个接一个的页面等不到 networkidle：wait_until 写 domcontentloaded，"
-                   "再用 wait_for 等具体内容", explains_wait_only=True),
+                   "超时后页面里那次导航还在继续：先 wait_for 等页面上的内容——重新导航要么被中止"
+                   "（文档还没回来时 3 秒内重试，net::ERR_ABORTED），要么从头加载。长轮询、请求一个"
+                   "接一个的页面等不到 networkidle：wait_until 写 domcontentloaded；页面本身加载得慢"
+                   "就给 navigate 带上更长的 timeout",
+                   explains_wait_only=True),
 )
 
 _ERROR_LIMIT = 240                        # 失败原因的最大长度
-# 终端转义序列与控制字符：报文会进终端、日志与报告，而线索里有取自页面的元素预览
 # 终端转义序列与控制字符：报文会进终端、日志与报告，而线索里有取自页面的元素预览。带终止符
 # （BEL 或 ESC \）的 OSC 整段去掉；没有终止符的只剩去掉起始符之后的普通文字，已经不起转义作用
 _TERMINAL_ESCAPES = re.compile(

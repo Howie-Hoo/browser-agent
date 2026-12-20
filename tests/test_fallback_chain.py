@@ -10,6 +10,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 from browser_agent import client  # noqa: E402  客户端（命令行输出的那一句）
 from browser_agent import executor  # noqa: E402  命令批执行
 from browser_agent import routes  # noqa: E402  HTTP 处理函数
+from browser_agent import timeouts  # noqa: E402  步骤时限的规则
 from browser_harness import (  # noqa: E402
     BASE,
     actions as _actions,
@@ -220,15 +221,23 @@ def test_a_failed_auto_navigation_inside_a_fallback_chain_does_not_fail_the_chai
     assert report["steps"][1]["auto"] is True and report["steps"][1]["ok"] is False
 
 
+_AUTO_NAV_ERROR = ('Page.goto: Timeout {ms}ms exceeded. — '
+                   'navigating to "http://base.example", waiting until "load"')
+
+
 def test_the_auto_navigation_step_waits_no_longer_than_its_cap(monkeypatch):
     """自动导航只是给后面的命令垫个底：base_url 是个不通的主机时最多等 AUTO_NAV_TIMEOUT_MS
-    ——不让每个新会话都白等一个完整的导航超时；到点照样不计入批的 errors。"""
+    ——不让每个新会话都白等一个完整的导航超时；到点照样不计入批的 errors。上限转给了
+    Playwright、由它到点报超时：报文说得出在等哪个加载阶段，不是一句空的「操作超时」。"""
     state, proxy = _wired(monkeypatch)
     _blackhole(monkeypatch, BASE)
     monkeypatch.setattr(executor, "AUTO_NAV_TIMEOUT_MS", 300)      # 缩短等待：用例不必真等
     report = _run([{"action": "get_title"}])
     assert report["ok"] and _actions(report) == ["navigate", "get_title"], report
-    assert report["steps"][0]["auto"] is True and "操作超时 (>300ms)" in report["steps"][0]["error"]
+    auto = report["steps"][0]
+    assert auto["auto"] is True and auto["error"] == _AUTO_NAV_ERROR.format(ms=300), auto
+    assert auto["hint"]["possible_cause"] == "目标页面在时限内没等到 wait_until 指定的加载阶段"
+    assert "timeout" in auto["hint"]["suggestion"]                 # 对策里有「给 navigate 更长的 timeout」
 
 
 def test_check_on_a_fresh_page_survives_an_unreachable_base_url(monkeypatch, tmp_path):
@@ -245,20 +254,21 @@ def test_check_on_a_fresh_page_survives_an_unreachable_base_url(monkeypatch, tmp
     assert out["ok"] and _tab_urls(proxy) == ["about:blank", "about:blank"], out
 
 
-def test_the_auto_navigation_step_only_waits_for_the_load_event(monkeypatch):
-    """自动导航只等到页面的 load 事件：持续轮询的页面永远等不到 networkidle，垫个底不该
-    被它拖满上限；load 时样式、脚本、图片已就位，紧跟着的读取命令不容易读到骨架屏。"""
+def test_the_auto_navigation_hands_its_cap_to_playwright_and_waits_only_for_the_load_event(monkeypatch):
+    """自动导航把两样都转给了 Playwright：上限（timeout 就是 AUTO_NAV_TIMEOUT_MS）与
+    wait_until=load——持续轮询的页面永远等不到 networkidle，垫个底不该被它拖满上限；load 时
+    样式、脚本、图片已就位，紧跟着的读取命令不容易读到骨架屏。"""
     state, proxy = _wired(monkeypatch)
     seen = []
     original = fake_browser.Page.goto
 
-    async def goto(self, url, wait_until=None):
-        seen.append(wait_until)
-        return await original(self, url, wait_until)
+    async def goto(self, url, wait_until=None, timeout=None):
+        seen.append((wait_until, timeout))
+        return await original(self, url, wait_until, timeout)
 
     monkeypatch.setattr(fake_browser.Page, "goto", goto)
     report = _run([{"action": "get_title"}])
-    assert report["ok"] and seen == ["load"]
+    assert report["ok"] and seen == [("load", executor.AUTO_NAV_TIMEOUT_MS)]
 
 
 def test_the_auto_navigation_inside_a_fallback_chain_is_capped_too(monkeypatch):
@@ -269,7 +279,37 @@ def test_the_auto_navigation_inside_a_fallback_chain_is_capped_too(monkeypatch):
     report = _run([{"action": "wait_ms", "ms": 5000, "timeout": 100,
                     "if_error_then": [{"action": "get_title"}]}])
     assert _actions(report) == ["wait_ms", "navigate", "get_title"] and report["ok"], report
-    assert report["steps"][1]["auto"] is True and "操作超时 (>200ms)" in report["steps"][1]["error"]
+    assert report["steps"][1]["auto"] is True
+    assert report["steps"][1]["data"]["error"] == _AUTO_NAV_ERROR.format(ms=200)   # 降级命令的失败记在 data 里
+
+
+def test_the_step_limit_sits_above_the_auto_navigation_cap_in_both_paths(monkeypatch):
+    """底层抛不出错误（连到点报超时都不会）时才轮到步骤时限：它是自动导航的上限加缓冲，主循环
+    与降级链里同一条规则——降级链里不套降级命令 30 秒的下限，垫个底的一步不该把调用方拖上
+    那么久。"""
+    monkeypatch.setattr(timeouts, "STEP_BUFFER_MS", 100)
+    monkeypatch.setattr(executor, "AUTO_NAV_TIMEOUT_MS", 200)
+    monkeypatch.setattr(executor, "_FALLBACK_FLOOR_S", 5.0)         # 套了下限的话报的是 5000ms
+    state, proxy = _wired(monkeypatch)
+    _blackhole(monkeypatch, BASE, mute=True)
+    report = _run([{"action": "get_title"}])
+    assert report["ok"] and report["steps"][0]["error"] == "操作超时 (>300ms)", report
+    report = _run([{"action": "switch_tab", "name": "nope",
+                    "if_error_then": [{"action": "get_title"}]}])
+    assert report["ok"] and _actions(report) == ["switch_tab", "navigate", "get_title"], report
+    assert report["steps"][1]["auto"] is True and report["steps"][1]["error"] == "操作超时 (>300ms)", report
+
+
+def test_a_fallback_command_still_gets_the_floor_an_auto_navigation_does_not(monkeypatch):
+    """降级命令的时限不低于 _FALLBACK_FLOOR_S（这里缩到 0.5 秒）：命令自己的超时比它短，也等满
+    下限——不套下限的只有服务插入的自动导航。"""
+    monkeypatch.setattr(executor, "_FALLBACK_FLOOR_S", 0.5)
+    state, proxy = _wired(monkeypatch)
+    report = _run([{"action": "wait_ms", "ms": 5000, "timeout": 100,
+                    "if_error_then": [{"action": "wait_ms", "ms": 5000, "timeout": 100}]}])
+    assert _actions(report) == ["wait_ms", "wait_ms"] and report["ok"] is False
+    assert report["steps"][1]["comment"].startswith("[降级]")
+    assert report["steps"][1]["error"] == "操作超时 (>500ms)"      # 到步骤时限的失败记在 error 里
 
 
 def test_the_cli_does_not_report_a_failed_auto_step_as_an_error(monkeypatch, capsys):

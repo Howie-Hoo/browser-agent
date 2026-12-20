@@ -47,6 +47,9 @@ MAIN_PAGE = """<!doctype html><html><head><title>E2E 标的页</title></head><bo
 SECOND_PAGE = """<!doctype html><html><head><title>第二页</title></head><body>
 <h1 id="second-title">第二页内容</h1></body></html>"""
 
+# /slow：正文晚这么久（秒）才到；?sec=<秒> 可以更长
+SLOW_PAGE_SEC = 3.0
+
 # 坐标点击标的页：目标区内点击计数并记录命中坐标（click_xy 实战验证用）
 XY_PAGE = """<!doctype html><html><head><title>坐标页</title></head>
 <body style="margin:0">
@@ -120,7 +123,12 @@ NOISE_PAGE = """<!doctype html><html><head><title>噪点页</title>
 
 class _Handler(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
-        if self.path.startswith("/iframe"):
+        if self.path.startswith("/slow"):
+            # 正文迟迟不来：等到 load 的导航在它到之前一直悬着（导航超时的用例要一个加载得慢的页）
+            longer = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query).get("sec")
+            time.sleep(float(longer[0]) if longer else SLOW_PAGE_SEC)
+            body = SECOND_PAGE
+        elif self.path.startswith("/iframe"):
             body = IFRAME_PAGE
         elif self.path.startswith("/second"):
             body = SECOND_PAGE

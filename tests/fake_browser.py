@@ -28,7 +28,7 @@ class Page:
         self.unreachable = ()         # goto 到这些地址时抛错（导航失败的场景）
         self.title_hangs = False      # title() 永不返回（页面卡住的场景）
 
-    async def goto(self, url, wait_until=None):
+    async def goto(self, url, wait_until=None, timeout=None):
         if url in self.unreachable:
             raise RuntimeError(f"net::ERR_CONNECTION_REFUSED at {url}")
         self.url = url

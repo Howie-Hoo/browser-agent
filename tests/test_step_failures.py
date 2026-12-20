@@ -11,6 +11,7 @@ import asyncio
 import json
 import os
 import sys
+import time
 
 import pytest
 
@@ -251,6 +252,94 @@ def test_a_playwright_timeout_on_a_text_selector_is_healed_too(monkeypatch):
     assert seen == [('text="Log In"', forwarded), ("text=Log In", forwarded)]
 
 
+# ── navigate 的 timeout：转给 Playwright，到点它报的原因送到调用方 ──────
+
+SLOW_URL = f"{PAGE_URL}slow"
+
+
+def _page_goto_that_times_out(page, seen: list):
+    """让这一页的 goto 像 Playwright 那样在 timeout 过后才报导航超时（带 Call log）。"""
+
+    async def goto(url, wait_until=None, timeout=None):
+        seen.append((url, wait_until, timeout))
+        await asyncio.sleep((STEP_TIMEOUT + 30) / 1000)
+        raise RuntimeError(f"Page.goto: Timeout {timeout}ms exceeded.\nCall log:\n"
+                           f"  - navigating to \"{url}\", waiting until \"{wait_until}\"\n")
+
+    page.goto = goto
+
+
+def test_a_navigation_timeout_reaches_the_caller_with_its_reason(monkeypatch):
+    """navigate 的 timeout 转给 Playwright：到点它报的超时带着在等哪个加载阶段，步骤时限
+    （timeout + 缓冲）等得到它——不是一句空的「操作超时」。失败提示的原因与对策跟着这条线索走。"""
+    state, proxy, page = _opened(monkeypatch)
+    seen = []
+    _page_goto_that_times_out(page, seen)
+    report = run_batch([{"action": "navigate", "url": SLOW_URL, "timeout": STEP_TIMEOUT}])
+    assert report["ok"] is False and actions(report) == ["navigate"]
+    assert report["errors"] == [{"step": 1, "action": "navigate",
+                                 "error": f"Page.goto: Timeout {STEP_TIMEOUT}ms exceeded. — "
+                                          f'navigating to "{SLOW_URL}", waiting until "networkidle"'}]
+    hint = report["steps"][0]["hint"]
+    assert hint["possible_cause"] == "目标页面在时限内没等到 wait_until 指定的加载阶段"
+    # 对策：先等页面上的内容（超时后那次导航还在继续，同一地址马上重试会被中止），页面确实
+    # 慢再放宽 timeout
+    for advice in ("先 wait_for", "ERR_ABORTED", "domcontentloaded", "timeout"):
+        assert advice in hint["suggestion"], advice
+    assert report["steps"][0]["duration_ms"] >= STEP_TIMEOUT + 30
+    assert seen == [(SLOW_URL, "networkidle", STEP_TIMEOUT)]
+
+
+def test_a_hanging_navigation_is_cut_at_its_timeout_plus_the_buffer(monkeypatch):
+    """navigate 挂着不放、连自己报超时都不会：到点的是步骤时限——它的 timeout 加缓冲，与交互
+    命令同一条规则。"""
+    state, proxy, page = _opened(monkeypatch)
+
+    async def goto(url, wait_until=None, timeout=None):
+        await asyncio.sleep(3600)
+
+    page.goto = goto
+    report = run_batch([{"action": "navigate", "url": SLOW_URL, "timeout": STEP_TIMEOUT}])
+    assert report["errors"] == [{"step": 1, "action": "navigate", "error": TIMEOUT_MSG}]
+
+
+def test_a_navigation_timeout_in_a_fallback_command_reaches_the_caller_too(monkeypatch):
+    """降级链里的 navigate 同样：时限比转给 Playwright 的 timeout 长，到点报的原因送得到调用方。"""
+    monkeypatch.setattr(executor, "_FALLBACK_FLOOR_S", 0.05)
+    state, proxy, page = _opened(monkeypatch)
+    _page_goto_that_times_out(page, [])
+    report = run_batch([{"action": "switch_tab", "name": "no-such-tab",
+                         "if_error_then": [{"action": "navigate", "url": SLOW_URL, "timeout": STEP_TIMEOUT}]}])
+    fallback = report["steps"][1]
+    assert fallback["comment"].startswith("[降级]") and fallback["ok"] is False
+    assert fallback["data"]["error"].endswith(f'navigating to "{SLOW_URL}", waiting until "networkidle"')
+
+
+def test_a_navigation_timeout_in_a_macro_sub_command_reaches_the_caller_too(monkeypatch):
+    """宏指令的子命令同理。"""
+    monkeypatch.setattr(batch_macros, "_SUB_STEP_FLOOR_S", 0.05)
+    state, proxy, page = _opened(monkeypatch)
+    page.match_count = 1
+    _page_goto_that_times_out(page, [])
+    report = run_batch([{"action": "loop", "selector": "li",
+                         "commands": [{"action": "navigate", "url": SLOW_URL, "timeout": STEP_TIMEOUT}]}])
+    sub = report["steps"][0]["data"]["results"][0]["steps"][0]
+    assert sub["ok"] is False
+    assert sub["data"]["error"].endswith(f'navigating to "{SLOW_URL}", waiting until "networkidle"')
+
+
+def test_a_malformed_navigation_timeout_never_reaches_the_page(monkeypatch):
+    """navigate 的 timeout 写坏了：与别的命令一样不执行，页面停在原处。"""
+    state, proxy, page = _opened(monkeypatch)
+    seen = []
+    _page_goto_that_times_out(page, seen)
+    report = run_batch([{"action": "navigate", "url": SLOW_URL, "timeout": "5000"},
+                        {"action": "get_url"}])
+    assert report["errors"] == [{"step": 1, "action": "navigate", "error": "timeout 需为正数（毫秒）"}]
+    assert report["steps"][0]["hint"]["possible_cause"] == "timeout 参数写得不对"
+    assert seen == [] and report["steps"][1]["data"]["url"] == PAGE_URL
+
+
 @pytest.mark.parametrize("timeout", ["5000", 0, -5, True])
 def test_a_malformed_timeout_stops_any_command_before_it_runs(monkeypatch, timeout):
     """哪条命令都一样：timeout 写坏了就不执行，报同一句话，提示里说清是参数的问题。"""
@@ -424,6 +513,27 @@ def test_a_step_timeout_is_recorded_as_a_failed_step_with_a_page_hint(monkeypatc
     assert report["ok"] is False and report["errors"] == [{"step": 1, "action": "click", "error": TIMEOUT_MSG}]
     hint = report["steps"][0]["hint"]
     assert hint["current_url"] == PAGE_URL and "possible_cause" in hint and hint["screenshot_base64"]
+
+
+def test_the_failure_screenshot_gives_up_at_its_own_cap_on_a_stuck_page(monkeypatch):
+    """失败提示里的截图最多等 FAILURE_SHOT_TIMEOUT_MS（这里缩到用例里）：截图要等页面稳定，
+    页面卡在一次导航里时不设上限就一路等到 Playwright 的缺省超时，失败迟迟回不到调用方。
+    等不到就不附图，其余的提示照给。"""
+    monkeypatch.setattr(executor, "FAILURE_SHOT_TIMEOUT_MS", 100)
+    state, proxy, page = _opened(monkeypatch)
+    seen = []
+
+    async def screenshot(**kw):                 # 像 Playwright：等不到页面稳定，到点报超时
+        seen.append(kw)
+        await asyncio.sleep(kw.get("timeout", 3600) / 1000)
+        raise RuntimeError("Page.screenshot: Timeout 100ms exceeded.")
+
+    page.screenshot = screenshot
+    t0 = time.monotonic()
+    hint = run_batch([{"action": "switch_tab", "name": "no-such-tab"}])["steps"][0]["hint"]
+    assert time.monotonic() - t0 < 1.0
+    assert seen == [{"full_page": False, "timeout": 100}]
+    assert "screenshot_base64" not in hint and hint["possible_cause"] and hint["current_url"] == PAGE_URL
 
 
 def test_stop_on_error_stops_right_after_a_step_timeout(monkeypatch):

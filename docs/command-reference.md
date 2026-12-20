@@ -8,7 +8,7 @@
 
 | 命令 | 参数 | 说明 |
 | --- | --- | --- |
-| `navigate` | `url?`, `wait_until?=networkidle` | 导航到 URL（不给 `url` 则去 `base_url`；相对路径按 `base_url` 拼接），自动附加 page_summary。`networkidle` 要求 500ms 内没有网络请求：长轮询、请求一个接一个的页面等不到它，到点超时（缺省 30 秒；`error` 注明在等 `networkidle`）——这类页面写 `domcontentloaded`，再用 `wait_for` / `smart_wait` 等具体内容 |
+| `navigate` | `url?`, `wait_until?=networkidle`, `timeout?` | 导航到 URL（不给 `url` 则去 `base_url`；相对路径按 `base_url` 拼接），自动附加 page_summary。`timeout`（毫秒）是最多等到 `wait_until` 指定的加载阶段多久，转给 Playwright；不带时是它的缺省超时（配置项 `timeout`，缺省 30 秒）。到点超时，`error` 注明在等哪个加载阶段。`networkidle` 要求 500ms 内没有网络请求：长轮询、请求一个接一个的页面等不到它——这类页面写 `domcontentloaded`，再用 `wait_for` / `smart_wait` 等具体内容；页面本身加载得慢就带上更大的 `timeout`。超时只是不再等，页面里那次导航还在继续：先 `wait_for` 等页面上的内容——文档还没回来时 3 秒内再 `navigate` 同一地址会被中止（`net::ERR_ABORTED`），更晚的重试则从头加载 |
 | `reload` | `wait_until?=networkidle` | 刷新页面 |
 | `go_back` | `wait_until?="load"` | 后退一页；无历史时 `went_back: false` 如实回报（不报错） |
 | `get_title` | — | 页面 title |
@@ -216,7 +216,7 @@ CLI 等价：`browser-agent-client find-url [关键词…] [--only …] [--brows
 | `comment` | 步骤备注 |
 | `max_response_chars` | 限制响应大小（防上下文爆炸） |
 | `if_error_then` | 步骤失败后执行的备用命令链（命令报失败、步骤超时都算），每个降级命令至少限 30 秒（时限同主循环那一步的规则，见 `timeout`）；全部成功时原步骤的失败不计入批的 `errors`，批仍可 `ok`；没有全部成功时这一步算失败 |
-| `timeout` | 命令超时（毫秒），须为正数。不带它：步骤时限只做兜底，缺省配置下是 38 秒（`wait_for` 68 秒）——Playwright 的缺省超时（配置项 `timeout`，缺省 30 秒）先到点，由它报失败，`error` 带原因（被哪个元素遮挡、不可见、未启用、还在等哪个元素、导航在等哪个加载阶段）。带了它：`wait_for` / `wait_for_text` / `smart_wait` / `watch_for_change` / `wait_for_stable` 与交互命令（`click` / `click_text` / `click_nth` / `type` / `fill` / `clear` / `select` / `check` / `uncheck` / `hover`）的步骤时限是其值加 8 秒，其余命令的步骤时限就是它。交互命令的 `timeout` 转给 Playwright，到点同样带原因。写坏了的（不是正数）命令不执行，报「timeout 需为正数（毫秒）」 |
+| `timeout` | 命令超时（毫秒），须为正数。不带它：步骤时限只做兜底，缺省配置下是 38 秒（`wait_for` 68 秒）——Playwright 的缺省超时（配置项 `timeout`，缺省 30 秒）先到点，由它报失败，`error` 带原因（被哪个元素遮挡、不可见、未启用、还在等哪个元素、导航在等哪个加载阶段）。带了它：`navigate` / `wait_for` / `wait_for_text` / `smart_wait` / `watch_for_change` / `wait_for_stable` 与交互命令（`click` / `click_text` / `click_nth` / `type` / `fill` / `clear` / `select` / `check` / `uncheck` / `hover`）的步骤时限是其值加 8 秒，其余命令的步骤时限就是它。`navigate` 与交互命令的 `timeout` 转给 Playwright，到点同样带原因。写坏了的（不是正数）命令不执行，报「timeout 需为正数（毫秒）」 |
 
 `stop_on_error`、`if_error_then`、`comment` 对两个批级宏指令同样生效；`timeout` 与
 `max_response_chars` 不作用于宏指令本身。`if_error_then` 链里的降级命令只认 `comment`；
@@ -313,7 +313,8 @@ POST /shutdown        维护端点，实例门控：body 须带当前 instance_i
 名单在 `error` 里），`hint.possible_cause` / `hint.suggestion` 是给 AI 的原因与对策（超时类
 失败跟着报文里的线索走，其余按错误类型给；命令自己给了建议时 `suggestion` 用它的）。命令
 抛出异常时 `error` 是报错的首行；带 Call log 的 Playwright 报错再附最关键的一条线索（被哪个
-元素遮挡、不可见、未启用、还在等哪个元素、导航在等哪个加载阶段）。
+元素遮挡、不可见、未启用、还在等哪个元素、导航在等哪个加载阶段）。`hint.screenshot_base64`
+是尽力附上的视口截图：截图要等页面稳定、字体加载完，最多等 5 秒，等不到就不附。
 
 **退出码**（agent 脚本可据此分支，不必解析输出文本）：
 

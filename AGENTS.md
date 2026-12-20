@@ -37,7 +37,8 @@ Python ≥ 3.10；Windows / macOS / Linux 三平台同一套代码，
   - HTTP 处理函数与维护态中间件（全部端点；只做「取请求体 → 调用 → 包报文」）→
     `browser_agent/routes.py`
   - 命令批执行（主循环按命令分派：惰性建页闸 `_PageGate`、普通命令、`if_error_then`
-    降级链、每一步的时限 `_step_limit_ms`、超时后的自愈、失败提示 `_timeout_hint`、
+    降级链、每一步的时限 `_step_limit_ms`、超时后的自愈、失败提示 `_timeout_hint`（提示里的
+    截图最多等 `FAILURE_SHOT_TIMEOUT_MS`）、
     失败记账、报告；另有 token 预算、事件广播、崩溃日志 `crash_report`）
     → `browser_agent/executor.py`
   - 批级宏指令 `loop` / `multi_page_batch`（在分发器之外执行：模板替换、没有页面时的报文、
@@ -48,7 +49,8 @@ Python ≥ 3.10；Windows / macOS / Linux 三平台同一套代码，
   - 关停流程（实例门 → 排水 → 收尾 → SIGTERM；`exit_cleanup` 幂等）→ `browser_agent/shutdown.py`
   - 入口校验（来源校验 + 按路由的请求体字段 schema；判定都是纯函数）→ `browser_agent/http_guard.py`
 - 浏览器操作内核（构造参数、标签页路由——并发模型：操作目标页由任务级 router 决定、
-  基础的页面命令：导航 / 等待 / DOM 读取 / 求值；其余命令族都是 mixin，经多继承组合）
+  基础的页面命令：导航（`timeout` 转给 Playwright，与交互命令同一个 `playwright_timeout_kw`）/
+  等待 / DOM 读取 / 求值；其余命令族都是 mixin，经多继承组合）
   → `browser_agent/proxy.py`
 - 浏览器生命周期（mixin：两种模式的 start/stop、Chromium 沙箱与降级、页注册的咽喉
   `_register_existing_page`、attach 调试端口防护；`start()` 只备好浏览器与 default
@@ -67,8 +69,8 @@ Python ≥ 3.10；Windows / macOS / Linux 三平台同一套代码，
   → `browser_agent/proxy_act.py`
 - 截图（mixin：screenshot / clip_screenshot；落盘路径一律绝对路径，格式按 `path` 后缀推断、
   与后缀对不上才改写）→ `browser_agent/proxy_capture.py`
-- 点击/输入/表单/滚动命令族（mixin；`timeout` 经 `_timeout_kw` 转给 Playwright，写坏了
-  报一句失败原因）→ `browser_agent/proxy_input.py`
+- 点击/输入/表单/滚动命令族（mixin；`timeout` 经 `timeouts.playwright_timeout_kw` 转给
+  Playwright，写坏了报一句失败原因）→ `browser_agent/proxy_input.py`
 - 多标签页（含收养用户标签页 `list_user_tabs` / `adopt_tab`、空闲回收 `close_idle_tabs`）/
   iframe / 持久化 / 断言 / 下载落点 → `browser_agent/proxy_tabs.py`（mixin）
 - 网络记录（配了 `record_har_path` 之后，服务登记过的页的接口调用实时记录 + `analyze_network`；
@@ -91,7 +93,8 @@ Python ≥ 3.10；Windows / macOS / Linux 三平台同一套代码，
   `browser_agent/utils.py`
 - 超时（纯函数与常量，不依赖项目内其他模块。每一步的时限 `step_timeout_ms`：哪些命令自己有
   超时（`PLAYWRIGHT_TIMEOUT_ACTIONS` / `WAIT_ACTIONS`）、步骤时限 = 命令自己的超时 + 缓冲、
-  降级链与宏指令子命令的时限 `sub_step_timeout_s`；Playwright 报错的读法 `playwright_error`
+  降级链与宏指令子命令的时限 `sub_step_timeout_s`、`navigate` 与交互命令转交 Playwright 的
+  `playwright_timeout_kw`；Playwright 报错的读法 `playwright_error`
   与线索表 `PLAYWRIGHT_CLUES`——挑出最关键的一行，并给出给调用方的原因与对策）
   → `browser_agent/timeouts.py`
 - 客户端 Python API（`BrowserAgentClient`：`started_by_me` 谁拉起谁清理的事实源；只下发
@@ -115,7 +118,7 @@ Python ≥ 3.10；Windows / macOS / Linux 三平台同一套代码，
 ## 回归验证
 
 ```bash
-pytest tests/ -q                            # 1017 单测（macOS 上 1013 通过，4 支 Windows 专属用例跳过）。
+pytest tests/ -q                            # 1040 单测（macOS 上 1036 通过，4 支 Windows 专属用例跳过）。
                                            #  台架：fake_browser（假浏览器栈）+ browser_harness / server_harness /
                                            #  session_harness（各自领域共用的运行态与替身）；用例按关注点分文件：
                                            #  会话模型/锁语义/dispatch 命名空间/路由 ContextVar/标签页键归属/
@@ -134,9 +137,11 @@ pytest tests/ -q                            # 1017 单测（macOS 上 1013 通�
                                            #  命令批的失败处理（test_fallback_chain：宏指令成败、if_error_then、
                                            #  stop_on_error、降级链记账、空白页自动导航；test_step_failures：步骤
                                            #  时限比命令自己的超时长、超时后的自愈（步骤到点 / Playwright 自己
-                                           #  报的）与失败提示）；失败报文说得出原因（test_timeouts：时限规则与
-                                           #  Playwright 报错的读法；test_proxy_dispatch_diagnostics：线索送到
-                                           #  调用方、未知命令的相近命令、交互命令的 timeout 转给 Playwright、
+                                           #  报的）与失败提示、navigate 的 timeout 经主循环 / 降级链 / 宏指令的
+                                           #  子命令送到调用方）；失败报文说得出原因（test_timeouts：时限规则、
+                                           #  转交 Playwright 的 timeout 与 Playwright 报错的读法；
+                                           #  test_proxy_dispatch_diagnostics：线索送到调用方、未知命令的相近命令、
+                                           #  navigate 与交互命令的 timeout 转给 Playwright、
                                            #  截图按 path 后缀定格式与元素截图的参数）；报告落盘（test_reports：
                                            #  错误原因转义、内嵌截图的 MIME）；登录确保的开工前否决（test_auth_ensure）；
                                            #  命令名单对着分发器的命令表核对（test_command_lists）；等锁期间会话被关
@@ -173,7 +178,7 @@ pytest tests/ -q                            # 1017 单测（macOS 上 1013 通�
                                            #  （test_server_lifecycle）；进程树辨认与回收（身份形状校验 / 启动时间 /
                                            #  纯函数 + 真进程链路 / 存活探测把僵尸算已退出 / 回收时进程表列两遍）；精确清理决策
                                            #  （没收干净时记录留着）/ 崩溃日志
-                                           #  （另有 92 个 E2E 用例默认跳过）
+                                           #  （另有 95 个 E2E 用例默认跳过）
 RUN_E2E=1 pytest tests/test_e2e_*.py -q --dist loadfile -n 4   # 全部 E2E 一起跑：按文件分给 4 个 worker 并行
 RUN_E2E=1 pytest tests/test_e2e_managed.py -v        # E2E 标的：managed 全命令面 + 并行证明（真并行/同会话保序/跨会话隔离）
                                                    #        + clip_screenshot 缺省落报告目录 + profile 默认加载路径的导航
@@ -182,7 +187,9 @@ RUN_E2E=1 pytest tests/test_e2e_managed.py -v        # E2E 标的：managed 全�
                                                    #        + 命令报失败后的 if_error_then 降级链
 RUN_E2E=1 pytest tests/test_e2e_diagnostics.py -v    # E2E 失败报文：点击超时的 error 带 Playwright 的原因（被谁挡住 /
                                                    #        不可见 / 还在等哪个元素）、未知命令的相近命令、
-                                                   #        截图按 path 后缀定格式与元素截图的参数
+                                                   #        navigate 的 timeout（到点的报文 / 配置的缺省超时 / 超时后
+                                                   #        页面里那次导航继续：紧挨着重试被中止、隔一个批的重试从头加载 /
+                                                   #        失败不等提示里的截图）、截图按 path 后缀定格式与元素截图的参数
 RUN_E2E=1 pytest tests/test_e2e_absorbed.py -v       # E2E：click_xy 真命中/scroll 方向/实例身份/maintenance 排水/页级回收
 RUN_E2E=1 pytest tests/test_e2e_attach.py -v         # E2E：attach 真机（CDP 附着 + 守卫 + 断开不杀浏览器 + 错误路径四分类 +
                                                    #        CLI attach 成功路径 + 挂死端点连接超时 + 连接不开标签页 +
@@ -463,11 +470,13 @@ scripts/release.sh          # 预检 → 版本一致性 → 发版闸 → tag �
     刚开出来、本批没有 `navigate`、且当前操作目标不是本批里某条命令自己选定的页
     （`new_tab` / `adopt_tab` / `load_profile` / `check_auth` / `switch_tab`…；选完又被
     关掉就不算）时做；收养的页原样使用。这一步是服务插的，不是调用方的命令：只等到
-    页面的 load 事件（不等 networkidle——持续轮询的页面永远等不到），最多等
+    页面的 load 事件（不等 networkidle——持续轮询的页面永远等不到），导航超时
     `utils.AUTO_NAV_TIMEOUT_MS`（8 秒——base_url 是个不通的主机时，不让每个新会话白等一个
-    完整的导航超时；降级链里的同一步同一个上限），打不开 `base_url` 时页面停在空白页，
+    完整的导航超时；它作为 `timeout` 转给 Playwright、到点由 Playwright 报，步骤时限在其上
+    加缓冲，降级链里的同一步同一个时限），打不开 `base_url` 时页面停在空白页，
     步骤带 `auto: true`、照记失败但不计入批的 `errors`，命令行也不把它当失败打印
-    （`/check` 前的同一次导航同理，打不开就在空白页上检验）
+    （`/check` 之前也先导航到 `base_url`、只等 load 事件，打不开就在空白页上检验；那一次
+    不走步骤时限这一套，由调用处的 8 秒时限兜住）
   - **收养只管它所在的这一批**：命令批结束（含中途出错，`session_batch` 的收尾）由
     `SessionPages.release_adopted_tabs` 把本会话这一批用过的收养页取消注册（别的会话的批
     还在用的留着；浏览器里的页原样不动，挂在它上面的 `mock_route` 拦截一并撤掉），会话的
@@ -683,15 +692,24 @@ scripts/release.sh          # 预检 → 版本一致性 → 发版闸 → tag �
   错误」的熔断。两个计时器同时到期时先到的是步骤超时，命令到点自己报的失败（带原因）
   就被取消了，调用方只剩一句「操作超时」。不带 `timeout` 的命令，步骤时限是 Playwright 的
   缺省超时（配置项 `timeout`，缺省 30 秒；`wait_for` 不低于 60 秒）加缓冲；
-  `PLAYWRIGHT_TIMEOUT_ACTIONS` 里的交互命令与 `WAIT_ACTIONS` 里的等待类命令带 `timeout` 时
-  是其值加缓冲——交互命令的 `timeout` 经 `proxy_input._timeout_kw` 转给 Playwright；其余
-  命令的 `timeout` 就是步骤时限。`timeout` 写坏了（不是正数，`timeouts.timeout_problem`）的
+  `PLAYWRIGHT_TIMEOUT_ACTIONS` 里的 `navigate` 与交互命令、`WAIT_ACTIONS` 里的等待类命令带
+  `timeout` 时是其值加缓冲——`navigate` 与交互命令的 `timeout` 经 `timeouts.playwright_timeout_kw`
+  转给 Playwright；其余命令的 `timeout` 就是步骤时限。`timeout` 写坏了（不是正数，`timeouts.timeout_problem`）的
   命令一律不执行：主循环、降级链、宏指令的子命令都报同一句「timeout 需为正数（毫秒）」。降级链
-  与宏指令的子命令时限不低于 30 秒（`extract` 不低于 15 秒），同一条命令在主循环里的时限更长
+  与宏指令的子命令时限不低于 30 秒（`extract` 不低于 15 秒；服务插入的空白页自动导航不套这个
+  下限，与它在主循环里同一个时限），同一条命令在主循环里的时限更长
   时跟着放长；子命令到时限被截断时报一句带时长的超时。失败原因经 `timeouts.playwright_error`
   取 Playwright 报错里最关键的一条线索（`PLAYWRIGHT_CLUES`，越靠前越接近根因；标记锚定行首，
   遮挡锚定行尾，选择器与元素预览里的同形文字撞不上），去掉终端转义序列；失败提示
-  `executor._timeout_hint` 的原因与对策按同一条线索给。自愈取文字选择器里的文字：引号内的
+  `executor._timeout_hint` 的原因与对策按同一条线索给。导航超时只是不再等，页面里那次导航
+  还在继续：紧挨着再 `navigate` 同一地址会被浏览器立刻中止（`net::ERR_ABORTED`——不是
+  超时报错，对不上线索表，失败提示是通用的网络那一条；实测隔 2 秒仍然如此，隔 3 秒就是一次
+  从头加载的新导航），所以导航超时的对策先让人 `wait_for` 等页面上的内容。主循环里记失败
+  一步要等提示里的截图（`executor.FAILURE_SHOT_TIMEOUT_MS`，5 秒：截图等页面稳定，页面卡在
+  导航里时不设上限会一路等到 Playwright 的缺省超时），重试落不进那个窗口；宏指令的子命令
+  之间是紧挨着的。
+  `test_e2e_diagnostics.py` 在真浏览器上守着这几件事，`test_step_failures.py` 守截图的上限。
+  自愈取文字选择器里的文字：引号内的
   整段（引号里的 `>>` 是文字），不带引号时到 `>>` 或闭合括号为止；`text=` 只认每一段选择器的
   开头，链式选择器里同时有 `has-text=` 时取 `text=` 那一段；改写后与原选择器相同就不重试。
 - **`ensure_auth` 只复用或续登带判定规则的已有 profile**（`proxy_auth.ensure_auth_blocker`）：

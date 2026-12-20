@@ -1,5 +1,5 @@
-"""分发器诊断 — 失败结果说得出原因：Playwright 报错的线索、未知命令的相近命令、交互命令的
-timeout 转给 Playwright；截图按 path 后缀定格式、元素截图的参数透传。
+"""分发器诊断 — 失败结果说得出原因：Playwright 报错的线索、未知命令的相近命令、navigate 与
+交互命令的 timeout 转给 Playwright；截图按 path 后缀定格式、元素截图的参数透传。
 
 直接调 BrowserProxy._dispatch，底下是记录调用参数的替身页。规则的纯函数在 test_timeouts.py，
 经执行器的用例在 test_step_failures.py，真实浏览器的链路在 test_e2e_diagnostics.py。
@@ -74,6 +74,12 @@ class _PlaywrightStub:
     async def uncheck(self, selector, **kw) -> None:
         self.record("uncheck", kw)
 
+    async def goto(self, url, **kw) -> None:
+        self.record("goto", kw)
+
+    async def title(self) -> str:
+        return "标题"
+
 
 def _dispatch(page, command: dict) -> dict:
     proxy = BrowserProxy(stealth_enabled=False)
@@ -121,9 +127,10 @@ def test_a_command_name_that_is_not_a_string_is_still_an_unknown_command(action)
     assert res["success"] is False and f"未知命令: '{action}'。支持: [" in res["error"]
 
 
-# ── 交互命令的 timeout ─────────────────────────────────────────
+# ── navigate 与交互命令的 timeout ──────────────────────────────
 
 _COMMANDS = {
+    "navigate": {"url": "http://x/"},
     "click": {"selector": "#a"},
     "click_text": {"text": "确定"},
     "click_nth": {"selector": "#a", "index": 1},
@@ -143,7 +150,7 @@ def test_the_timeout_list_names_commands_the_dispatcher_knows():
 
 
 @pytest.mark.parametrize("action", sorted(_COMMANDS))
-def test_input_commands_hand_the_timeout_to_playwright_only_when_given(action):
+def test_commands_that_own_a_timeout_hand_it_to_playwright_only_when_given(action):
     """名单里的每条命令：带了 timeout 就转给 Playwright 的动作调用（一条命令调几次就转几次），
     不带就不传——沿用 Playwright 的缺省超时。"""
     page = _PlaywrightStub()
@@ -155,10 +162,12 @@ def test_input_commands_hand_the_timeout_to_playwright_only_when_given(action):
     assert page.calls and all(kw.get("timeout") == 5000 for _, kw in page.calls), page.calls
 
 
+@pytest.mark.parametrize("command", [{"action": "click", "selector": "#a"},
+                                     {"action": "navigate", "url": "http://x/"}], ids=["click", "navigate"])
 @pytest.mark.parametrize("timeout", [0, -5, "5000", True, [5000]])
-def test_a_malformed_timeout_is_reported_in_one_line(timeout):
+def test_a_malformed_timeout_is_reported_in_one_line(command, timeout):
     page = _PlaywrightStub()
-    res = _dispatch(page, {"action": "click", "selector": "#a", "timeout": timeout})
+    res = _dispatch(page, {**command, "timeout": timeout})
     assert res == {"success": False, "error": "timeout 需为正数（毫秒）"}
     assert page.calls == []                        # 没有落到 Playwright 上
 
@@ -167,6 +176,9 @@ def test_a_fractional_timeout_is_handed_to_playwright_as_is():
     page = _PlaywrightStub()
     assert _dispatch(page, {"action": "click", "selector": "#a", "timeout": 2500.5})["success"] is True
     assert page.calls == [("click", {"button": "left", "click_count": 1, "delay": 0, "timeout": 2500.5})]
+    page = _PlaywrightStub()
+    assert _dispatch(page, {"action": "navigate", "url": "http://x/", "timeout": 2500.5})["success"] is True
+    assert page.calls == [("goto", {"wait_until": "networkidle", "timeout": 2500.5})]
 
 
 # ── 截图 ────────────────────────────────────────────────────────

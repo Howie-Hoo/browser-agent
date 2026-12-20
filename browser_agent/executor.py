@@ -58,6 +58,15 @@ def _timeout_hint(err_msg: str, selector, current_url: str, base_url: str) -> di
     return {"possible_cause": "选择器失效或页面尚未完成加载", "suggestion": "；".join(hints)}
 
 
+# 失败提示里的截图最多等多久（毫秒）。截图要等页面稳定下来；页面卡在一次导航里（目标迟迟不
+# 回应）时不设上限，就一路等到 Playwright 的缺省超时——navigate 带上 timeout 正是为了早点拿到
+# 结论，不能让这张图再把失败拖上几十秒。等不到就不附图。
+# 这个值另有一层用处，有测试守着：截图在页面卡着导航时会等满它，主循环里调用方的重试因此
+# 落在「紧挨着重试同一地址会被浏览器中止」的窗口（实测 3 秒左右）之外，被当成一次新的导航。
+# 调小它之前先看 AGENTS.md「步骤时限必须比命令自己的超时长」一条
+FAILURE_SHOT_TIMEOUT_MS = 5000
+
+
 async def _build_error_hint(proxy, action: str, err_msg: str, selector: str = None) -> dict:
     """根据错误类型和当前页面状态生成面向 AI 的结构化诊断提示。"""
     hint = {}
@@ -85,10 +94,12 @@ async def _build_error_hint(proxy, action: str, err_msg: str, selector: str = No
             hint["possible_cause"] = "未知错误"
             hint["suggestion"] = "调用 get_page_summary 了解当前页面状态后重新规划下一步"
 
-        # 自动截图，让 AI 直接看到失败现场（仅截 viewport，排除全页以控制大小）
+        # 自动截图，让 AI 直接看到失败现场（仅截 viewport，排除全页以控制大小）；最多等
+        # FAILURE_SHOT_TIMEOUT_MS，页面卡着时不为这张图久等
         try:
             import base64
-            screenshot_bytes = await proxy._page.screenshot(full_page=False)
+            screenshot_bytes = await proxy._page.screenshot(full_page=False,
+                                                             timeout=FAILURE_SHOT_TIMEOUT_MS)
             hint["screenshot_base64"] = base64.b64encode(screenshot_bytes).decode()
         except Exception:
             pass
@@ -363,7 +374,8 @@ _FALLBACK_FLOOR_S = 30.0             # 降级命令的时限下限（秒）
 async def _run_fallback_item(proxy, gate: "_PageGate", cmd: dict, label: str,
                              auto: bool = False) -> dict:
     """执行一条降级命令并返回它的步骤记录（各限至少 30 秒，命令自己的超时更长时跟着放长，
-    见 timeouts.sub_step_timeout_s；服务插入的自动导航限 AUTO_NAV_TIMEOUT_MS，步骤带 auto）。收养没成功之后它要用页、会话自己的页却开不出来时
+    见 timeouts.sub_step_timeout_s；服务插入的自动导航不套这个下限——与它在主循环里同一个
+    时限，步骤带 auto）。收养没成功之后它要用页、会话自己的页却开不出来时
     不下发：路由还停在收养的用户标签页上（见 _PageGate.refusal）。"""
     comment = cmd.get("comment") or cmd.get("action", "")
     record = {"step": label, "action": cmd.get("action", ""), "comment": "[降级] " + comment,
@@ -375,8 +387,8 @@ async def _run_fallback_item(proxy, gate: "_PageGate", cmd: dict, label: str,
         record.update(ok=False, error=refused["error"], data=refused)
         return record
     try:
-        limit = (AUTO_NAV_TIMEOUT_MS / 1000 if auto else
-                 sub_step_timeout_s(cmd, cmd.get("action", ""), _FALLBACK_FLOOR_S, of_proxy(proxy)))
+        limit = sub_step_timeout_s(cmd, cmd.get("action", ""), 0.0 if auto else _FALLBACK_FLOOR_S,
+                                   of_proxy(proxy))
         result = await asyncio.wait_for(proxy._dispatch(cmd), timeout=limit)
         record.update(ok=result_ok(result), data=result)
     except asyncio.TimeoutError:

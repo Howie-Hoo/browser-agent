@@ -35,6 +35,7 @@ from .proxy_auth import BrowserProxyAuth
 from .proxy_network import BrowserProxyNetwork
 from .proxy_lifecycle import BrowserProxyLifecycle
 from .proxy_dispatch import BrowserProxyDispatch
+from .timeouts import playwright_timeout_kw
 from .site_patterns import BrowserProxySites
 from .local_search import BrowserProxyLocalSearch
 from .utils import log, emit
@@ -257,10 +258,13 @@ class BrowserProxy(BrowserProxyDOM, BrowserProxyWait, BrowserProxyExtract, Brows
 
     # ── 导航 ──────────────────────────────────────────────
 
-    async def navigate(self, url: Optional[str] = None, wait_until: str = "networkidle") -> dict:
+    async def navigate(self, url: Optional[str] = None, wait_until: str = "networkidle",
+                       timeout: Optional[int] = None) -> dict:
+        """timeout（毫秒）：等到 wait_until 指定的加载阶段最多等多久，原样转给 Playwright；
+        不给就沿用它的缺省超时（配置项 timeout）。"""
         target = self._resolve_url(url)
         log(f"导航: {target}")
-        await self._page.goto(target, wait_until=wait_until)
+        await self._page.goto(target, wait_until=wait_until, **playwright_timeout_kw(timeout))
         title = await self._page.title()
         emit({"type": "navigate", "url": target, "title": title})
         return {"url": target, "title": title}

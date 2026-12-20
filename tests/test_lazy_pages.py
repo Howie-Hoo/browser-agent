@@ -179,9 +179,9 @@ def test_check_navigates_a_fresh_page_to_base_url_by_the_same_rule(monkeypatch, 
     seen = []
     original = fake_browser.Page.goto
 
-    async def goto(self, url, wait_until=None):
+    async def goto(self, url, wait_until=None, timeout=None):
         seen.append(wait_until)
-        return await original(self, url, wait_until)
+        return await original(self, url, wait_until, timeout)
 
     monkeypatch.setattr(fake_browser.Page, "goto", goto)
     out = _post(routes.handle_check, {"type": "dom", "session_id": "s"})

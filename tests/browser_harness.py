@@ -93,22 +93,29 @@ def unreachable(monkeypatch, url):
     """让某个地址打不开（base_url 没起服务的场景）。"""
     original = fake_browser.Page.goto
 
-    async def goto(self, target, wait_until=None):
+    async def goto(self, target, wait_until=None, timeout=None):
         if target == url:
             raise RuntimeError(f"net::ERR_CONNECTION_REFUSED at {url}")
-        return await original(self, target, wait_until)
+        return await original(self, target, wait_until, timeout)
 
     monkeypatch.setattr(fake_browser.Page, "goto", goto)
 
 
-def blackhole(monkeypatch, url):
-    """让某个地址变成不通的主机：连接既不被拒也不应答（goto 一直挂着）。"""
+def blackhole(monkeypatch, url, mute=False):
+    """让某个地址变成不通的主机：连接既不被拒也不应答。像 Playwright 一样，命令给了 timeout
+    就到点报导航超时（带 Call log，说得出在等哪个加载阶段）；没给就一直挂着，到点的是步骤
+    时限。mute=True：给了 timeout 也不报，一直挂着——底层抛不出错误、只能靠步骤时限兜住的
+    情景。"""
     original = fake_browser.Page.goto
 
-    async def goto(self, target, wait_until=None):
-        if target == url:
+    async def goto(self, target, wait_until=None, timeout=None):
+        if target != url:
+            return await original(self, target, wait_until, timeout)
+        if mute or timeout is None:
             await asyncio.sleep(3600)
-        return await original(self, target, wait_until)
+        await asyncio.sleep(timeout / 1000)
+        raise RuntimeError(f"Page.goto: Timeout {timeout}ms exceeded.\nCall log:\n"
+                           f"  - navigating to \"{target}\", waiting until \"{wait_until}\"\n")
 
     monkeypatch.setattr(fake_browser.Page, "goto", goto)
 

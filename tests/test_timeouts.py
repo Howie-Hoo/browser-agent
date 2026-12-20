@@ -9,12 +9,13 @@ import pytest
 
 from browser_agent import timeouts
 from browser_agent.timeouts import (BAD_TIMEOUT, PLAYWRIGHT_TIMEOUT_ACTIONS, WAIT_ACTIONS, clue_in,
-                                    playwright_error, step_timeout_ms, sub_step_timeout_s, timeout_problem)
+                                    playwright_error, playwright_timeout_kw, step_timeout_ms,
+                                    sub_step_timeout_s, timeout_problem)
 
 BUFFER = timeouts.STEP_BUFFER_MS
 DEFAULT = timeouts.PLAYWRIGHT_DEFAULT_TIMEOUT_MS
 OWNS_A_TIMEOUT = sorted(PLAYWRIGHT_TIMEOUT_ACTIONS | WAIT_ACTIONS)
-EVERY_COMMAND = OWNS_A_TIMEOUT + ["navigate", "get_text", "eval_js", "screenshot", "list_sites", "zzz"]
+EVERY_COMMAND = OWNS_A_TIMEOUT + ["get_text", "eval_js", "screenshot", "list_sites", "zzz"]
 
 
 # ── 每一步的时限 ────────────────────────────────────────────────────
@@ -26,7 +27,8 @@ def test_the_numbers_are_the_documented_ones():
 
 def test_commands_with_their_own_timeout_get_it_plus_the_buffer():
     """步骤时限是兜住「底层抛不出错误」的熔断，必须比命令自己的超时长：把 timeout 转给
-    Playwright 的交互命令、内部有等待的等待类命令，步骤时限 = timeout + 缓冲。"""
+    Playwright 的命令（navigate 与交互命令）、内部有等待的等待类命令，步骤时限 = timeout +
+    缓冲。"""
     for action in OWNS_A_TIMEOUT:
         assert step_timeout_ms({"action": action, "timeout": 5000}, action) == 5000 + BUFFER, action
         assert step_timeout_ms({"action": action, "timeout": 1}, action) == 1 + BUFFER, action
@@ -55,7 +57,7 @@ def test_a_configured_playwright_timeout_moves_the_default_limit():
 def test_on_other_commands_the_timeout_is_the_step_limit_itself():
     """不把 timeout 转出去的命令：显式给的 timeout 就是步骤时限。"""
     assert step_timeout_ms({"action": "get_text", "timeout": 5000}, "get_text") == 5000
-    assert step_timeout_ms({"action": "navigate", "timeout": 2500.5}, "navigate") == 2500.5
+    assert step_timeout_ms({"action": "eval_js", "timeout": 2500.5}, "eval_js") == 2500.5
 
 
 @pytest.mark.parametrize("timeout", [0, -5, "5000", True, [5000], {"ms": 5}, float("nan")])
@@ -78,6 +80,22 @@ def test_what_counts_as_a_timeout():
     limit = step_timeout_ms({"action": "click", "timeout": 5000.0}, "click")
     assert limit == 13000 and isinstance(limit, int)
     assert step_timeout_ms({"action": "get_text", "timeout": 2500.5}, "get_text") == 2500.5
+
+
+def test_the_timeout_reaches_playwright_only_when_given():
+    """navigate 与交互命令转给 Playwright 的那一下：没给就不传——沿用 Playwright 的缺省超时
+    （配置项 timeout）；给了原样转过去，带小数的、大得离谱的整数也还是数。"""
+    assert playwright_timeout_kw(None) == {}
+    assert playwright_timeout_kw(5000) == {"timeout": 5000}
+    assert playwright_timeout_kw(2500.5) == {"timeout": 2500.5}
+    assert playwright_timeout_kw(10 ** 400) == {"timeout": 10 ** 400}
+
+
+@pytest.mark.parametrize("timeout", [0, -5, "5000", True, [5000], {"ms": 5}, float("nan"), float("inf")])
+def test_a_malformed_timeout_never_reaches_playwright(timeout):
+    """写坏了的 timeout 不落到 Playwright 上：抛出来，由分发器包成一句原因。"""
+    with pytest.raises(ValueError, match="timeout 需为正数"):
+        playwright_timeout_kw(timeout)
 
 
 def test_sub_step_limits_keep_their_floor_and_follow_longer_timeouts():

@@ -377,7 +377,7 @@ browser:
   headless: false        # Linux 无显示环境下 managed 模式自动改 true
   base_url: "http://localhost:3000"   # 带协议头的完整地址（http:// https:// file: data:）
   viewport: {width: 1440, height: 900}
-  timeout: 30000         # 页面操作默认超时（毫秒）
+  timeout: 30000         # 页面操作与导航的默认超时（毫秒）；单条 navigate 要等更久就给它带 timeout
   slow_mo: 0
   ignore_https_errors: false   # 自签名证书的测试环境可设 true
   no_sandbox: false      # Chromium 沙箱默认开启；仅在环境确实不支持时才设 true
@@ -416,6 +416,10 @@ storage:
 //    接一个的页面等不到它，会撞上超时（缺省 30s）——这类页面写 domcontentloaded，再用
 //    wait_for / smart_wait 等具体内容
 {"action": "navigate", "url": "https://example.com", "wait_until": "networkidle"}
+//    页面本身加载得慢（缺省 30s 不够）：按命令放宽 timeout，不动服务的配置
+{"action": "navigate", "url": "https://example.com/slow", "timeout": 90000}
+//    导航超时只是不再等，页面里那次导航还在继续：先 wait_for 等页面上的内容——文档
+//    还没回来时 3 秒内再 navigate 同一地址会被中止（net::ERR_ABORTED），更晚的重试则从头加载
 
 // 2. 探测验证码（登录/提交前必查）
 {"action": "detect_captcha"}
@@ -495,7 +499,7 @@ browser-agent-client run '[{"action":"get_title"}]' --port=7788      # 命令行
 | 下载落点安全 | 页面给的文件名不可信：清洗后落在 `~/.browser-agent/downloads/` 内，同名不覆盖（加 `(2)`、`(3)`…），路径不可能越出该目录 |
 | 请求体字段校验 | 入口按端点校验字段（未知字段 / 类型不对 / 缺必填 → 400 并指明字段），坏请求体到不了业务层 |
 | AI 自愈 Selector | 点击 `text=` / `has-text=` 选择器超时时，自动改用其中的文字做模糊匹配重试一次（改写后与原选择器相同就不重试） |
-| 失败诊断截图 | 失败步骤自动附加截图 + possible_cause |
+| 失败诊断截图 | 失败步骤自动附加视口截图（`hint.screenshot_base64`；页面卡在一次导航里时最多等 5 秒，等不到就不附）+ possible_cause |
 | 超时原因 | 直接走 Playwright 的命令超时时，`error` 带它的原因：被哪个元素遮挡、不可见、未启用、还在等哪个元素，导航是在等哪个加载阶段；`hint.possible_cause` / `hint.suggestion` 跟着这条原因走（步骤时限比 Playwright 的超时长，留给它到点自己报） |
 | 未知命令 | `error` 带完整的支持名单；有相近的命令时 `ai_hint` 列出来 |
 | navigate 自动摘要 | 导航成功自动附加 page_summary；已积累域名附 site_experience |
