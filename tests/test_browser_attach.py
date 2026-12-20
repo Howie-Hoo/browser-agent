@@ -238,6 +238,34 @@ def test_endpoint_port():
     assert ba.endpoint_port("ws://127.0.0.1:notaport/x") is None
 
 
+def test_port_listening_retries_any_failure_but_a_refusal(monkeypatch):
+    """被拒绝之外的超时不是「没在监听」的确定答案：重试一次，第二次连上就算在监听；两次都
+    失败才算没探到，也不再试第三次。被拒绝才是确定答案：立刻返回，不重试。"""
+    import contextlib
+    import socket as _socket
+
+    def _probe(outcomes):
+        calls = []
+
+        def _connect(address, timeout):
+            calls.append(timeout)
+            outcome = outcomes[len(calls) - 1]
+            if isinstance(outcome, BaseException):
+                raise outcome
+            return contextlib.nullcontext()            # 连上了：with 语句直接走完
+        monkeypatch.setattr(ba.socket, "create_connection", _connect)
+        return ba.port_listening(9222, timeout=0.5), calls
+
+    ok, calls = _probe([_socket.timeout("timed out"), None])
+    assert ok is True and len(calls) == 2
+    ok, calls = _probe([_socket.timeout("timed out"), _socket.timeout("timed out"), None])
+    assert ok is False and len(calls) == 2             # 两次都失败：不试第三次
+    ok, calls = _probe([OSError(48, "Too many open files"), None])   # 一时的系统错误同理
+    assert ok is True and len(calls) == 2
+    ok, calls = _probe([ConnectionRefusedError(61, "Connection refused"), None])
+    assert ok is False and len(calls) == 1             # 被拒绝：确定没在监听
+
+
 def test_port_listening_true_then_false():
     import socket
     with socket.socket() as s:
@@ -480,6 +508,14 @@ def test_discover_enabled_only_when_port_really_listens(tmp_path):
         d = _fake_browser(tmp_path, "Chrome", port=port)
         found = ba.discover_browsers([("Chrome", str(d))])
         rd = found[0]["remote_debugging"]
+        if rd["enabled"] is not True:
+            # 失败时带上「此刻直接再探一次」的结果：分得清是探测一时失败，还是别的原因
+            try:
+                with socket.create_connection(("127.0.0.1", port), timeout=1.0):
+                    again = "连得上"
+            except OSError as e:
+                again = f"{type(e).__name__} errno={e.errno}"
+            raise AssertionError(f"discover 报 {rd}；此刻直接再探：{again}")
         assert rd["enabled"] is True and rd["port"] == port and rd["detail"] == ""
         assert rd["endpoint"].startswith(f"ws://127.0.0.1:{port}")
 

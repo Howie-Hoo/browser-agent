@@ -469,7 +469,8 @@ def validate_attach_dir(raw: str) -> dict:
 def _resolve_dir(target_dir: str) -> dict:
     """解析指定数据目录 → 端点（happy path 不做全盘扫描，失败才带 candidates）。
 
-    探测走 _describe_browser_dir 单点实现（读文件 + TCP 各一次），不在本函数重探。
+    探测走 _describe_browser_dir 单点实现（读一次文件、探一次端口——被拒绝之外的失败再探
+    一次），不在本函数重探。
     """
     if not is_browser_data_dir(target_dir):
         return error_response(
@@ -652,12 +653,25 @@ def endpoint_port(endpoint: str) -> Optional[int]:
         return None
 
 
+# TCP 探测在「被拒绝」之外的失败上的探测次数（含第一次）
+_PROBE_ATTEMPTS = 2
+
+
 def port_listening(port: int, host: str = "127.0.0.1", timeout: float = 1.0) -> bool:
     """TCP 层探测端口在监听（只建 TCP 连接，不建 WebSocket——
-    不触发浏览器的远程调试授权弹窗）。"""
-    try:
-        with socket.create_connection((host, port), timeout=timeout):
-            return True
-    except OSError:
-        return False
+    不触发浏览器的远程调试授权弹窗）。
+
+    被拒绝是「没在监听」的确定答案，立刻返回；别的失败不是——超时多半是一时的
+    （机器忙、探测被推迟），只凭一次失败报「未在监听」会把开着调试端口的浏览器说成
+    没开。再探一次，两次都没连上才算没探到。
+    """
+    for _ in range(_PROBE_ATTEMPTS):
+        try:
+            with socket.create_connection((host, port), timeout=timeout):
+                return True
+        except ConnectionRefusedError:
+            return False
+        except OSError:
+            continue
+    return False
 
