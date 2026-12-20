@@ -43,20 +43,18 @@ def chrome():
     stop_chrome(c)
 
 
-# 这一套服务的 Playwright 缺省超时（配置文件 browser.timeout；缺省 30 秒）。等待上限不是断言：
-# 慢无妨，起不来才失败。重负载的 runner（macOS runner 只有 3 核，跑 E2E 时负载均值到两位数）上，
-# 浏览器起新进程与页面里的求值都以十秒计——并发那支用例里后开的一页要等浏览器新起渲染
-# 进程，先开的那页里的求值也要排 CPU，30 秒的导航超时会偶发不够
-SLOW_RUNNER_PLAYWRIGHT_TIMEOUT_MS = 90000
+# 并发那支用例里导航的 timeout（毫秒）。等待上限不是断言：慢无妨，起不来才失败。重负载的
+# runner（macOS runner 只有 3 核，跑 E2E 时负载均值到两位数）上，浏览器起新进程与页面里的
+# 求值都以十秒计——两个会话同时开页时后开的一页要等浏览器新起渲染进程，缺省 30 秒的导航
+# 超时会偶发不够。按命令放宽，这一套服务的配置不动（其余用例用的就是缺省值）
+SLOW_RUNNER_NAVIGATE_TIMEOUT_MS = 90000
 # 并发批的客户端超时：要盖过「开页（没有步骤时限）+ 一步导航的时限（上面的超时 + 8 秒）」
-CONCURRENT_BATCH_CLIENT_TIMEOUT_SEC = SLOW_RUNNER_PLAYWRIGHT_TIMEOUT_MS / 1000 + 30
+CONCURRENT_BATCH_CLIENT_TIMEOUT_SEC = SLOW_RUNNER_NAVIGATE_TIMEOUT_MS / 1000 + 30
 
 
 @pytest.fixture(scope="module")
 def svc(chrome, pages):
     home = fresh_home("ba-attach-home-")
-    with open(os.path.join(home, "browser_agent.yaml"), "w", encoding="utf-8") as f:
-        f.write("browser:\n  timeout: %d\n" % SLOW_RUNNER_PLAYWRIGHT_TIMEOUT_MS)
     s = Service(18712, home,
                 extra_args=["--attach", f"--attach-dir={chrome['dir']}", f"--url={pages}"])
     s.start()
@@ -253,7 +251,7 @@ def test_concurrent_user_sessions_share_context(svc, chrome, pages):
 
     def _write(sid, marker):
         results[sid] = svc.run([
-            {"action": "navigate", "url": pages},
+            {"action": "navigate", "url": pages, "timeout": SLOW_RUNNER_NAVIGATE_TIMEOUT_MS},
             {"action": "eval_js", "script": f"document.cookie='c_{marker}=1;path=/'"},
             {"action": "wait_ms", "ms": 1200},         # 等待期间另一会话在跑
         ], sid=sid, context="user", timeout=CONCURRENT_BATCH_CLIENT_TIMEOUT_SEC)

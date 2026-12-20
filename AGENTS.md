@@ -229,7 +229,7 @@ E2E 都列全 `test_e2e_*.py`、各文件的端口两两不相交。并行时机
 （macOS runner 只有 3 核，跑 E2E 时负载均值到两位数）：浏览器起新进程——冷启动、并发开页时
 后开的那一页要等新渲染进程——与页面里的求值都以十秒计，等不到才是失败，慢不算。测试自己起的
 服务，客户端的超时要盖过服务端这一步的上限（冷连接最长 120 秒）；要等比缺省 30 秒更久的
-导航时，经服务的配置文件 `browser.timeout` 放宽（`tests/test_e2e_attach.py` 的服务夹具）。
+导航时，给那条 `navigate` 带 `timeout`（`tests/test_e2e_attach.py` 的并发用例）。
 managed 用 Playwright Chromium，attach 用 runner 自带的 Chrome；进程清理各条路径在每个平台真跑；Linux runner 无显示——验证「无显示
 自动无头」，macOS / Windows runner 有桌面——验证默认有头。
 
