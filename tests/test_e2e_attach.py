@@ -377,6 +377,15 @@ def test_the_tab_in_front_is_adopted_with_active(pages):
 
 
 HAR_ATTACH_PORT = 18742
+# 收养页上的接口调用是异步记的（响应事件到了之后另起任务读响应体）：一批里隔一会儿读一次
+# analyze_network，读满这些间隔为止（合计约 4 秒，越往后间隔越长）。记录要过一会儿才落得到，
+# 重负载的 runner 上尤其如此——只等一小会儿就读，读到的是空的
+NETWORK_POLL_WAITS_MS = (300, 300, 600, 1200, 1600)
+
+
+def _pings(step) -> int:
+    """一次 analyze_network 读到的 /api/ping 调用条数。"""
+    return sum(1 for c in step["data"]["api_calls"] if "/api/ping" in c["url"])
 
 
 def test_re_adopting_a_user_tab_does_not_stack_network_listeners(pages):
@@ -397,16 +406,18 @@ def test_re_adopting_a_user_tab_does_not_stack_network_listeners(pages):
         s.start()
         _open_user_tab(chrome, pages, "net-probe")
         _wait_for_title(s, "net-probe")
-        counts = []
+        polling = [step for ms in NETWORK_POLL_WAITS_MS
+                   for step in ({"action": "wait_ms", "ms": ms}, {"action": "analyze_network"})]
+        readings = []
         for n in range(2):
             r = s.run([{"action": "adopt_tab", "title": "net-probe", "name": "probe"},
                        {"action": "eval_js", "script": f"fetch('/api/ping?n={n}').then(r => r.status)"},
-                       {"action": "wait_ms", "ms": 300},
-                       {"action": "analyze_network"}], sid="net")
+                       *polling], sid="net")
             assert r["ok"], [x.get("error") for x in r["steps"] if not x["ok"]]
-            calls = ok_step(r, 3)["api_calls"]
-            counts.append(sum(1 for c in calls if "/api/ping" in c["url"]))
-        assert counts == [1, 1], counts
+            readings.append([_pings(step) for step in r["steps"] if step["action"] == "analyze_network"])
+        assert all(max(seen) <= 1 for seen in readings), readings      # 同一个响应不记两份
+        # 每批都记到了它自己那一次调用。没记到时带上服务日志末尾：临时 HOME 随夹具收尾就删
+        assert [seen[-1] for seen in readings] == [1, 1], f"{readings}\n" + log_tail(s.home, s.port, 40)
     finally:
         s.shutdown()
         cleanup_home(home)
