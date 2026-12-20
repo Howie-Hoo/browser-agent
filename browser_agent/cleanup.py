@@ -19,14 +19,16 @@
 （proc_tree / records 模块）。没有登记就不回收。
 
 处理范围：
-- 机器上**已死**实例的残留：一律回收并清理记录（它们确定无人认领）；
+- 机器上**已死**实例的残留：一律回收，确认收干净了才清理记录（它们确定无人认领；
+  还有没终止成功的成员、或进程表读不到时，记录留着，下一次清理接着收）；
 - **在运行**的实例只处理明确指定的那一台：`--port` 给了就是它，没给就是配置里的
   端口（默认 7788）。其余在跑的实例不动——同机可能有别的会话正在用；
 - `--orphans-only`：兜底模式（会话收尾 hook 用）——绝不关停活服务：服务已死就回收
-  其进程树残留并清记录，服务在跑则什么都不动。
+  其进程树残留（收干净才清记录），服务在跑则什么都不动。
 
 对目标实例：优雅关停（带 instance_id 的 POST /shutdown）→ 等待退出 → 仍在则对
-进程树 SIGTERM → SIGKILL。Windows 用 `taskkill /T` 树杀。
+进程树 SIGTERM → SIGKILL。Windows 用 `taskkill /T` 树杀。按登记回收时进程表列两遍：
+等过一轮之后再列一遍，第一遍之后才被浏览器拉起的子进程也收走。
 幂等：无残留即空操作；清理结果恒退出 0（它只是兜底，不该成为新的失败源），
 只有命令行本身写错了才退出 2——且不执行任何清理（不认识的参数不许被悄悄忽略）。
 唯一的例外是问用法：命令行里带 -h / --help（任意位置，先于一切校验）时只打印本说明
@@ -40,6 +42,7 @@ from __future__ import annotations
 
 import json
 import sys
+import time
 import urllib.request
 
 from . import SERVICE_NAME as _SERVICE_NAME
@@ -56,6 +59,8 @@ use_utf8_stdio()
 # 退出」的服务误判成挂死，白走一遍强杀
 _GRACEFUL_WAIT_SEC = SERVICE_EXIT_STUCK_SEC
 _TERM_WAIT_SEC = 5.0
+# 回收之后还在的成员多半是跟着主进程退的「晚辈」：给它们这点时间自己消失，再决定记录的去留
+_SETTLE_SEC = 3.0
 
 # 本机回环请求必须绕过任何代理环境变量（http_proxy 等）：走代理探测 127.0.0.1
 # 会把身份核对降级成命令行核对、把优雅关停降级成强杀
@@ -164,17 +169,31 @@ def _reap_recorded_tree(info: dict | None) -> list:
 
 
 def _reap_and_drop(port: int, info: dict | None) -> None:
-    """「这台实例已不在」出口的统一收尾：回收登记的残留 + 删记录。
+    """「这台实例已不在」出口的统一收尾：回收登记的残留，确认收干净了才删记录。
+
+    记录一删，残留就无人认领：回收之后还有没退的成员，或者进程表读不到、无从确认时，
+    记录留着——它还指得出该收谁，下一次清理接着收（与服务退出时的收尾同一个口径）。
+    还在的成员先等一小会儿：浏览器临死前才拉起的子进程通常跟着主进程自己退出。
 
     删记录带着它的实例 id 做比对：从判定「已死」到收尾的这段时间里，端口上可能已经
     起了新的实例（client.restart_service 就是这个节奏）——新实例的记录不能被这里顺手删掉。
     """
     _reap_recorded_tree(info)
+    tree = _tree_of(info)
+    left = proc_tree.tree_leftovers(tree)
+    deadline = time.monotonic() + _SETTLE_SEC
+    while left and time.monotonic() < deadline:
+        time.sleep(0.2)
+        left = proc_tree.tree_leftovers(tree)
+    if left is None or left:
+        state = f"仍有残留 {[p.pid for p in left]}" if left else "无法确认已回收（进程表读不到）"
+        _say(f"端口 {port}：登记在案的进程树{state}，实例记录保留，留给下一次清理")
+        return
     records.remove(port, str((info or {}).get("instance_id") or ""))
 
 
 def _stop_server_process(port: int, pid: int, info: dict, status: dict | None) -> None:
-    """优雅关停优先，超时或无响应依次升级为进程树终止与强制终止，最后回收并删记录。"""
+    """优雅关停优先，超时或无响应依次升级为进程树终止与强制终止，最后回收、确认收干净才删记录。"""
     if _graceful_shutdown(port, status):
         _say("已请求优雅关停（排水 → 关浏览器 → 退出），等待退出…")
         if proc_tree.wait_gone(pid, _GRACEFUL_WAIT_SEC):
@@ -202,7 +221,7 @@ def _clean_record(port: int, info: dict | None, target: int | None, orphans_only
     try:
         pid = int(info["pid"])
     except (KeyError, TypeError, ValueError):
-        _say(f"端口 {port}：实例记录损坏（pid 不可解析）——删除记录，不据此杀任何服务进程")
+        _say(f"端口 {port}：实例记录损坏（pid 不可解析）——不据此杀任何服务进程，只回收登记在案的树")
         _reap_and_drop(port, info)
         return
 
@@ -212,7 +231,7 @@ def _clean_record(port: int, info: dict | None, target: int | None, orphans_only
             _say(f"端口 {port}：实例在运行（pid {pid}），不是清理目标，不动它"
                  f"（要处理它用 --port {port}）")
         else:
-            _say(f"端口 {port}：实例（pid {pid}）已退出，回收其进程树残留并清理记录")
+            _say(f"端口 {port}：实例（pid {pid}）已退出，回收其进程树残留")
             _reap_and_drop(port, info)
         return
 
@@ -225,7 +244,7 @@ def _clean_record(port: int, info: dict | None, target: int | None, orphans_only
     if not is_alive(pid):
         # 实例本体已死：它拉起的 driver / Chromium 可能成了孤儿——这正是清理工具
         # 存在的理由；只回收记录里登记在案的那一棵
-        _say(f"端口 {port}：pid {pid} 已退出，回收其进程树残留，清理残留记录")
+        _say(f"端口 {port}：pid {pid} 已退出，回收其进程树残留")
         _reap_and_drop(port, info)
         return
 

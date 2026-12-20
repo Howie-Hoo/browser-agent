@@ -279,6 +279,79 @@ def test_reap_reports_only_what_actually_disappeared(monkeypatch) -> None:
 
 
 @pytest.mark.real_reaper
+def test_reap_lists_the_process_table_twice_after_waiting_to_catch_late_children(monkeypatch) -> None:
+    """第一遍列进程表之后浏览器才拉起的子进程（它临死前还在起进程）：等过一轮再列一遍，
+    列到就强杀、等到它确实消失、一并汇报。只回收一次就删记录的话，没跟着主进程退出的
+    那个从此无人认领。"""
+    tree = {"driver_pid": 101, "browser_pid": 102, "profile_dir": PROFILE}
+    late_child = pt.Proc(105, 102, HELPER_CMD)
+    state = {"waited": False}
+    alive, signals, listed, waited = {101, 102, 105}, [], [], []
+
+    def _list():
+        listed.append(1)
+        # 第二遍在第一遍等过一轮之后才列：那时 105 才被拉起、出现在进程表里
+        return [p for p in TABLE if p.pid in (101, 102)] + ([late_child] if state["waited"] else [])
+
+    def _terminate(pid, force=False):
+        signals.append((pid, force))
+        alive.discard(pid)
+
+    def _wait_gone(pid, timeout):
+        waited.append(pid)
+        state["waited"] = True
+        return pid not in alive
+
+    monkeypatch.setattr(pt, "list_processes", _list)
+    monkeypatch.setattr(pt, "terminate_tree", _terminate)
+    monkeypatch.setattr(pt, "is_alive", lambda pid: pid in alive)
+    monkeypatch.setattr(pt, "wait_gone", _wait_gone)
+    reaped = pt.reap_tree(tree)
+    assert sorted(pid for pid, _ in reaped) == [101, 102, 105]
+    assert len(listed) == 2                                           # 列了两遍，不再多列
+    assert (105, True) in signals and (105, False) not in signals    # 新成员直接强杀
+    assert waited.count(105) == 1                                     # 新成员也等到确实消失
+
+
+@pytest.mark.real_reaper
+def test_reap_treats_a_reused_pid_as_a_new_member(monkeypatch) -> None:
+    """第一遍的成员退出后，它的 pid 恰好被同一棵树新拉起的子进程复用：按「pid + 启动时间」认人，
+    新成员照收——只按 pid 跳过的话它就漏网了。"""
+    tree = {"browser_pid": 102, "profile_dir": PROFILE}
+    first, second = pt.Proc(102, 101, BROWSER_CMD, "t1"), pt.Proc(102, 101, HELPER_CMD, "t2")
+    state, alive, signals = {"list": 0}, {102}, []
+
+    def _list():
+        state["list"] += 1
+        if state["list"] > 1:
+            alive.add(102)                           # 第二遍列之前 pid 已被新成员复用：又活了
+        return [first] if state["list"] == 1 else [second]
+
+    def _terminate(pid, force=False):
+        signals.append(force)
+        alive.discard(pid)                           # 收到信号就退
+
+    monkeypatch.setattr(pt, "list_processes", _list)
+    monkeypatch.setattr(pt, "terminate_tree", _terminate)
+    monkeypatch.setattr(pt, "is_alive", lambda pid: pid in alive)
+    monkeypatch.setattr(pt, "wait_gone", lambda pid, timeout: pid not in alive)
+    reaped = pt.reap_tree(tree)
+    assert len(signals) == 2 and signals[-1] is True      # 新成员直接强杀
+    assert [cmd for _, cmd in reaped][-1] == HELPER_CMD[:80]   # 也算收走的（同一个 pid 报两次）
+
+
+@pytest.mark.real_reaper
+def test_reap_lists_the_process_table_once_when_nothing_is_left(monkeypatch) -> None:
+    """第一遍没人可收：不列第二遍（Windows 上列一次进程表要起 PowerShell，1–3 秒）。"""
+    listed = []
+    monkeypatch.setattr(pt, "list_processes", lambda: listed.append(1) or [])
+    monkeypatch.setattr(pt, "terminate_tree",
+                        lambda pid, force=False: pytest.fail("没有残留不该终止任何人"))
+    assert pt.reap_tree({"driver_pid": 101, "profile_dir": PROFILE}) == []
+    assert listed == [1]
+
+
+@pytest.mark.real_reaper
 @pytest.mark.parametrize("tree", [
     {},                                                   # 什么都没有
     {"driver_pid": 0, "browser_pid": 0, "profile_dir": ""},   # 空树：服务启动时 / 认不出进程树时写的

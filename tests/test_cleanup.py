@@ -88,6 +88,63 @@ def test_dead_instance_reaps_its_recorded_tree_and_drops_the_record(record, monk
     assert "回收 1 个本服务残留的浏览器进程" in out and "901" in out
 
 
+def test_record_is_dropped_only_after_the_tree_is_confirmed_gone(record, monkeypatch, capsys):
+    """回收之后再核对一遍登记在案的树：确实没有人了才删记录。"""
+    path = record(tree=TREE)
+    monkeypatch.setattr(cleanup, "is_alive", lambda pid: False)
+    _spy_reaper(monkeypatch, [(900, "node …playwright/driver/… run-driver")])
+    checked, real = [], proc_tree.tree_leftovers
+    monkeypatch.setattr(proc_tree, "tree_leftovers",
+                        lambda tree, procs=None: checked.append(dict(tree)) or real(tree, procs))
+    assert cleanup.cleanup() == 0
+    assert not path.exists() and checked == [TREE]
+    assert "实例记录保留" not in _out(capsys)
+
+
+def test_record_is_kept_while_a_recorded_member_survives(record, monkeypatch, capsys):
+    """终止没成功的成员还在：记录不能删——删了它就无人认领；下一次清理接着收。"""
+    path = record(tree=TREE)
+    monkeypatch.setattr(cleanup, "is_alive", lambda pid: False)
+    _spy_reaper(monkeypatch, [(900, "node …playwright/driver/… run-driver")])
+    monkeypatch.setattr(proc_tree, "tree_leftovers",
+                        lambda tree, procs=None: [proc_tree.Proc(901, 900, "chrome --user-data-dir=…")])
+    monkeypatch.setattr(cleanup, "_SETTLE_SEC", 0)                  # 等待窗口另有一支用例
+    assert cleanup.cleanup() == 0
+    assert path.exists()
+    out = _out(capsys)
+    assert "回收 1 个本服务残留的浏览器进程" in out            # 收走的照实报
+    assert "仍有残留 [901]" in out and "实例记录保留" in out   # 没收走的点名，记录留着
+
+
+def test_record_is_dropped_once_stragglers_disappear_on_their_own(record, monkeypatch, capsys):
+    """回收之后还有几个没退的——浏览器临死前才拉起的子进程通常跟着主进程自己退。等一小会儿，
+    它们自己消失了就删记录：不至于为了晚退几十毫秒的进程把记录留给下一次清理。"""
+    path = record(tree=TREE)
+    monkeypatch.setattr(cleanup, "is_alive", lambda pid: False)
+    _spy_reaper(monkeypatch, [(900, "node …playwright/driver/… run-driver")])
+    straggler = proc_tree.Proc(901, 900, "chrome --user-data-dir=…")
+    checks = iter([[straggler], [straggler], []])                   # 头两次核对还在，第三次没了
+    monkeypatch.setattr(proc_tree, "tree_leftovers", lambda tree, procs=None: next(checks, []))
+    monkeypatch.setattr(cleanup.time, "sleep", lambda s: None)
+    assert cleanup.cleanup() == 0
+    assert not path.exists() and "实例记录保留" not in _out(capsys)
+
+
+def test_record_is_kept_when_the_process_table_cannot_be_read(record, monkeypatch, capsys):
+    """进程表读不到 ≠ 没有残留：无从确认时同样留着记录。"""
+    path = record(tree=TREE)
+    monkeypatch.setattr(cleanup, "is_alive", lambda pid: False)
+    _spy_reaper(monkeypatch)
+    checks = []
+    monkeypatch.setattr(proc_tree, "tree_leftovers", lambda tree, procs=None: checks.append(1) or None)
+    monkeypatch.setattr(cleanup.time, "sleep", lambda s: None)
+    assert cleanup.cleanup() == 0
+    assert path.exists()
+    out = _out(capsys)
+    assert "无法确认已回收" in out and "实例记录保留" in out
+    assert len(checks) == 1        # 无从确认不是「等一等就能确认」：不进等待窗口
+
+
 def test_dead_instance_without_tree_record_has_nothing_to_reap(record, monkeypatch, capsys):
     """没有树登记（浏览器从没拉起来过）：只清记录。"""
     path = record()

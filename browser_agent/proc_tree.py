@@ -486,14 +486,27 @@ def wait_gone(pid: int, timeout: float) -> bool:
     return not is_alive(pid)
 
 
+def _alive_members(tree: dict, skip: set) -> list:
+    """登记在案的树里此刻还活着、且 (pid, 启动时间) 不在 skip 里的成员（进程表读不到 = 没有）。"""
+    return [p for p in (tree_leftovers(tree) or [])
+            if (p.pid, p.started) not in skip and is_alive(p.pid)]
+
+
 def reap_tree(tree: dict) -> list:
     """回收记录在案的进程树残留，返回确认已消失的 [(pid, 命令行摘要)]。
 
     先 SIGTERM（给浏览器正常退出的机会；Windows 直接 taskkill /F），仍在的强杀。
+    进程表列两遍：第一遍列到谁就终止谁；等过一轮之后再列一遍——第一遍列进程表之后
+    才被浏览器拉起的子进程（它临死前还在起进程）不在第一份名单里，Windows 上也不一定
+    赶得上 taskkill /T 的子树名单，回收一次就删记录的话，它们里头万一有一个没跟着
+    主进程退出，就从此无人认领。第二遍列到的新成员直接强杀（主进程已经被终止过，
+    不再给它优雅退出的机会），与第一遍没退的一起等到确实消失。第一遍成员的等待不变；
+    列到新成员时各多等一轮（强杀生效就一次轮询）、进程表多列一次。第一遍没人可收就
+    不列第二遍。
     只动「列出来的那一刻确实还活着」的进程，也只报真收走的：终止失败的不算，
     列表与终止之间自己退出的也不算——汇报必须与实际发生的事一致。
     """
-    targets = [p for p in (tree_leftovers(tree) or []) if is_alive(p.pid)]
+    targets = _alive_members(tree, set())
     if not targets:
         return []
     # Windows 没有面向后台进程的优雅信号：不带 /F 的 taskkill 对它们无效，直接强杀
@@ -501,8 +514,9 @@ def reap_tree(tree: dict) -> list:
     for p in targets:
         terminate_tree(p.pid, force=first_pass_force)
     pending = [p for p in targets if not wait_gone(p.pid, GRACE_SEC)]
-    for p in pending:
+    late = _alive_members(tree, {(p.pid, p.started) for p in targets})
+    for p in pending + late:
         terminate_tree(p.pid, force=True)
-    for p in pending:
+    for p in pending + late:
         wait_gone(p.pid, GRACE_SEC)
-    return [(p.pid, p.cmdline[:80]) for p in targets if not is_alive(p.pid)]
+    return [(p.pid, p.cmdline[:80]) for p in targets + late if not is_alive(p.pid)]
