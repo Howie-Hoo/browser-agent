@@ -115,7 +115,8 @@ _ID_HINT = "编号是 get_interactive_elements 的清单 / get_annotated_dom 的
 # find_and_act 的 act 能对元素做的动作
 _FOUND_ACTIONS = frozenset({"click", "fill", "check"})
 # find_and_act 在多大的范围里找、认不准时怎么办
-_FIND_LIMIT = 1000              # 在整页的可交互元素里找（get_interactive_elements 缺省只列前 50 个）
+_FIND_LIMIT = 5000              # 在整页的可交互元素里找（get_interactive_elements 缺省只列前 50 个）；
+                                # 实测 1500 个元素的页面列一次清单不到 100 毫秒
 _SHOW_LIMIT = 60                # 对不上时回给调用方的清单最多列这么多项
 _MIN_SCORE = 30                 # 最高的分不到它（只是单个词碰巧对上）就不动手
 _CANDIDATE_LIMIT = 5            # 认不准时列出的候选上限

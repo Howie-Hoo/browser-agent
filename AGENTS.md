@@ -765,7 +765,7 @@ scripts/release.sh          # 预检 → 版本一致性 → 发版闸 → tag �
   CSS transform 时坐标换算会偏；scroll-behavior: smooth 的滚动容器不出帧时滚不到位。
   页面上任何按位置 / 编号寻址的新命令都遵守这一条
 - **语义匹配认不准就不动手**（`proxy_act.find_and_act`）：在整页的可交互元素里找
-  （`_FIND_LIMIT`；`get_interactive_elements` 缺省只列前 50 个），匹配源是元素的文字 / label /
+  （`_FIND_LIMIT`，5000；`get_interactive_elements` 缺省只列前 50 个），匹配源是元素的文字 / label /
   aria-label / placeholder / title。一个源对得上的程度从高到低：与描述相同；描述是它的一部分；
   它与描述有一段不小的公共文字（带拉丁字母或数字的按整词，其余看最长公共子串占两边较短一方的
   比例，`_MIN_OVERLAP`——中文没有词边界，「登录」对得上「登录按钮」）；只有描述里的某个词出现
