@@ -209,7 +209,7 @@ def test_cli_attach_unreachable_target_exits_2(monkeypatch):
         cleanup_home(home)
 
 
-def test_go_back_and_jpeg_screenshot(svc, pages):
+def test_go_back_and_jpeg_screenshot(svc, pages, tmp_path):
     svc.run([{"action": "navigate", "url": pages},
              {"action": "navigate", "url": f"{pages}/second"}])
     r = svc.run([{"action": "go_back"}, {"action": "get_url"}])
@@ -219,7 +219,7 @@ def test_go_back_and_jpeg_screenshot(svc, pages):
     # JPEG vs PNG 的体积对比要在照片型内容上做（噪点页）：纯色 / 文字页上 PNG
     # 可能反而更小——Windows runner 上的纯文本页就出现过 PNG 22KB < JPEG 25KB
     svc.run([{"action": "navigate", "url": f"{pages}/noise"}])
-    tmp = tempfile.mkdtemp(prefix="ba-shot-")
+    tmp = str(tmp_path)                      # pytest 管它的清理：自己 mkdtemp 的目录用例结束后会留在系统临时目录里
     png = os.path.join(tmp, "s.png")
     jpg = os.path.join(tmp, "s.jpeg")
     svc.run([{"action": "screenshot", "path": png, "full_page": False}])
@@ -231,8 +231,8 @@ def test_go_back_and_jpeg_screenshot(svc, pages):
     assert len(jpeg) * 3 < os.path.getsize(png), "照片型内容上 JPEG 应远小于 PNG（省 token）"
 
 
-def test_upload_file_multi(svc, pages):
-    tmp = tempfile.mkdtemp(prefix="ba-up-")
+def test_upload_file_multi(svc, pages, tmp_path):
+    tmp = str(tmp_path)
     a = os.path.join(tmp, "a.txt"); open(a, "w").write("A")
     b = os.path.join(tmp, "b.txt"); open(b, "w").write("B")
     svc.run([{"action": "navigate", "url": f"{pages}/upload"}])

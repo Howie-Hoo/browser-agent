@@ -11,7 +11,6 @@
 import json
 import os
 import sys
-import tempfile
 import time
 
 import httpx
@@ -462,11 +461,12 @@ def test_shutdown_service_keeps_browser(svc, chrome):
 
 # ── 错误路径（无需真实可连浏览器）────────────────────────
 
-def test_attach_dir_without_debug_port_hard_errors(pages):
+def test_attach_dir_without_debug_port_hard_errors(pages, tmp_path):
     """有 Local State、无 DevToolsActivePort → 首个会话请求硬错并给出处理步骤。"""
     home = fresh_home("ba-attach-nodbg-")
-    fake = tempfile.mkdtemp(prefix="ba-fake-browser-")
-    open(os.path.join(fake, "Local State"), "w").write("{}")
+    fake = tmp_path / "browser"               # pytest 管它的清理：自己 mkdtemp 的目录用例结束后会留在系统临时目录里
+    fake.mkdir()
+    (fake / "Local State").write_text("{}")
     s = Service(18713, home, extra_args=["--attach", f"--attach-dir={fake}"])
     s.start()  # attach 惰性连接：HTTP 服务应正常就绪
     try:
@@ -478,13 +478,14 @@ def test_attach_dir_without_debug_port_hard_errors(pages):
         cleanup_home(home)
 
 
-def test_attach_dead_port_fails_with_clear_error(pages):
+def test_attach_dead_port_fails_with_clear_error(pages, tmp_path):
     """端口文件存在但无人监听 → 连接失败信息可读（连接拒绝，快速失败）。"""
     home = fresh_home("ba-attach-dead-")
-    fake = tempfile.mkdtemp(prefix="ba-fake-dead-")
-    open(os.path.join(fake, "Local State"), "w").write("{}")
+    fake = tmp_path / "browser"
+    fake.mkdir()
+    (fake / "Local State").write_text("{}")
     # 端口 9：特权端口几乎必然无人监听
-    open(os.path.join(fake, "DevToolsActivePort"), "w").write("9\n/devtools/browser/x\n")
+    (fake / "DevToolsActivePort").write_text("9\n/devtools/browser/x\n")
     s = Service(18714, home, extra_args=["--attach", f"--attach-dir={fake}"])
     s.start()
     try:
