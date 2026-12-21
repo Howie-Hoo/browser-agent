@@ -124,7 +124,7 @@ Python ≥ 3.10；Windows / macOS / Linux 三平台同一套代码，
 ## 回归验证
 
 ```bash
-pytest tests/ -q                            # 1219 单测（macOS 上 1215 通过，4 支 Windows 专属用例跳过）。
+pytest tests/ -q                            # 1223 单测（macOS 上 1219 通过，4 支 Windows 专属用例跳过）。
                                            #  台架：fake_browser（假浏览器栈）+ browser_harness / server_harness /
                                            #  session_harness（各自领域共用的运行态与替身）；用例按关注点分文件：
                                            #  会话模型/锁语义/dispatch 命名空间/路由 ContextVar/标签页键归属/
@@ -773,8 +773,9 @@ scripts/release.sh          # 预检 → 版本一致性 → 发版闸 → tag �
   页面上任何按位置 / 编号寻址的新命令都遵守这一条
 - **语义匹配认不准就不动手**（`proxy_act.find_and_act`）：在整页的可交互元素里找
   （`_FIND_LIMIT`，5000；`get_interactive_elements` 缺省只列前 50 个），匹配源是元素的文字 / label /
-  aria-label / placeholder / title。一个源对得上的程度从高到低：与描述相同（100）；描述是它的
-  一部分；它与描述有一段不小的公共文字（封顶 99，比不过完全相同的）——带拉丁字母或数字的按
+  aria-label / placeholder / title（评分放到线程里算，不占服务的事件循环）。一个源对得上的程度
+  从高到低：与描述相同（100）；描述是它的一部分（占得越多越高，在文字开头的再加一点——
+  「登录/注册」压过「退出登录」）；它与描述有一段不小的公共文字（封顶 99，比不过完全相同的）——带拉丁字母或数字的按
   整词，其余看最长公共子串占两边较短一方的比例（`_MIN_OVERLAP`：中文没有词边界，「登录」对得上
   「登录按钮」），只对上一部分时描述开头的两个字得在公共段里（「删除好友」不拿去点
   「添加好友」）；只有描述里的某个词出现在它里面。得分取到小数点后 6 位再比同分。最高的分不够
@@ -795,8 +796,8 @@ scripts/release.sh          # 预检 → 版本一致性 → 发版闸 → tag �
   报告不在了就删（`reports._cleanup_reports`），不自己攒
 - **失败提示里的原因**（`executor._record_failed_step`）：命令自己报的失败（结果不是分发器包
   异常的形状 `{success, error}`）原因就是 `error` 那句——不按关键词猜，描述与页面文字会原样
-  出现在 `error` 里；报文是浏览器报错的形状（「<api>: Timeout …」「<api>: Error: …」）或带着
-  网络错误码时才照线索表读（`timeouts.reported_cause`）；未知命令仍归「使用了不存在的命令
+  出现在 `error` 里；报文是浏览器报错的形状（「<api>: Timeout …」「<api>: Error: …」，前面可以
+  套着「登录命令第 2 条（fill_form）失败: #user:」这样的前缀）或带着网络错误码时才照线索表读（`timeouts.reported_cause`）；未知命令仍归「使用了不存在的命令
   名称」。抛出来的报错先按类型归类，认不出类型时原因也是报错
   那句，不写「未知错误」。被拦下不执行的命令（收养没成功之后的）只带它自己给的那句
 - **命令返回 `ok: false` 时顶层必须带 `error`**：执行器把 `result["error"]` 当这一步的

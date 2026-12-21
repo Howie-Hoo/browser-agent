@@ -207,7 +207,7 @@ def _overlap(source_text: str, description: str) -> float:
 def _candidate(score: float, el: dict, source: str) -> dict:
     """认不准时回给调用方的一个候选：text 是对得上的那段文字（元素自己的文字，或占位 / 标签这类
     名字）——原样给 click_by_id 的 text 就核对得过；带 selector 的还能直接 click。"""
-    return {"id": el["id"], "text": el.get("text") or el.get(source), "type": el.get("type"),
+    return {"id": el["id"], "text": el.get(source) or el.get("text"), "type": el.get("type"),
             "selector": el.get("selector"), "score": score, "source": source}
 
 
@@ -370,15 +370,16 @@ class BrowserProxyAct:
     def _score_match(description: str, source_text, weight: float) -> float:
         """一个匹配源对得上多少分（0 = 对不上），乘以该源的权重，取到小数点后 6 位（同分比较不被浮点
         误差搅了）。description 已统一写法。从高到低：与描述完全相同；描述是这段文字的一部分（占得
-        越多越高）；两者有一段不小的公共文字（共有得越多、这段文字越长越具体越高，封顶 99——比不过
-        一个完全相同的）；只有描述里的某个词出现在这段文字里。"""
+        越多越高，在文字开头的再加一点）；两者有一段不小的公共文字（共有得越多、这段文字越长越
+        具体越高，封顶 99——比不过一个完全相同的）；只有描述里的某个词出现在这段文字里。"""
         text = _norm(source_text)
         if not text:
             return 0
         if text == description:
             base = 100
         elif description in text:
-            base = 50 + int(len(description) / len(text) * 50)
+            # 描述在文字开头的更可信（「登录/注册」），前面还挂着别的字的差一截（「退出登录」）
+            base = min(99, 50 + int(len(description) / len(text) * 50) + (10 if text.startswith(description) else 0))
         else:
             overlap = _overlap(text, description)
             if overlap >= _MIN_OVERLAP and overlap * min(len(text), len(description)) >= 2:
@@ -418,7 +419,9 @@ class BrowserProxyAct:
         # 不读缓存：编号是清单里的位置，清单必须是此刻的——上一步刚改过页面时，两秒内的缓存
         # 已经不对了
         items = (await self.get_interactive_elements(limit=_FIND_LIMIT, _use_cache=False)).get("elements", [])
-        ranked = self._rank_candidates(items, _norm(description))
+        # 评分是纯计算，放到线程里：大页面 / 病态页面上它要算一两秒，别把服务的事件循环（别的会话的
+        # 命令）一起卡住
+        ranked = await asyncio.to_thread(self._rank_candidates, items, _norm(description))
         emit({"type": "find_and_act", "description": description, "found": bool(ranked)})
         if not ranked:
             return _not_found(description, items)

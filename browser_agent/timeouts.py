@@ -353,8 +353,11 @@ def net_suggestion(suggestion: str, url: str) -> str:
 
 # 浏览器 / Playwright 报错的形状：「Page.hover: Timeout 3000ms exceeded.」「Element click: Timeout 1500ms
 # exceeded. —— <线索>」「Page.hover: Error: …」。fill_form、ensure_auth 这类复合命令把它接在选择器或
-# 「第几条」后面（「#nope: Locator.wait_for: Timeout …」），用「; 」拼起来
-_BROWSER_ERROR = re.compile(r"(?:^|; )(?:[^:;\n]*: )?[A-Za-z][\w. ]*?: (?:Timeout \d+ms exceeded|Error\b)")
+# 「第几条」后面，还会套起来（「登录命令第 2 条（fill_form）失败: #user: Locator.fill: Timeout …」），
+# 几个字段之间用「; 」拼——所以前面的部分可以带冒号，到分号为止
+# api 名都是大写开头的（Page.hover、Locator.wait_for、Element click）：命令自己写的句子里引用的文字
+# （「匹配「x: y: Error z」」）撞不上
+_BROWSER_ERROR = re.compile(r"(?:^|; )(?:[^;\n]*: )?[A-Z][A-Za-z0-9_. ]*?: (?:Timeout \d+ms exceeded|Error\b)")
 
 
 def reported_cause(message: str) -> Optional[str]:

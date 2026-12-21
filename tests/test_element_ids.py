@@ -10,6 +10,7 @@ tests/test_e2e_element_ids.py。
 import asyncio
 import os
 import sys
+import threading
 import time
 
 import pytest
@@ -364,6 +365,25 @@ def test_a_label_that_shares_its_head_with_the_description_matches(text, descrip
     assert _touched(page) == [("x", "click", (), {})]
 
 
+def test_a_label_that_starts_with_the_description_outranks_one_that_ends_with_it():
+    """描述「登录」：「登录/注册」与「退出登录」里都有它——在文字开头的更可信，何况点错了是退出。"""
+    proxy, page = _proxy({"tag": "a", "text": "退出登录", "id": "out", "href": "#"},
+                         {"tag": "a", "text": "登录/注册", "id": "in", "href": "#"})
+    res = _dispatch(proxy, {"action": "find_and_act", "description": "登录"})
+    assert res["ok"] and res["matched_element"]["id"] == 2 and _touched(page) == [("in", "click", (), {})]
+    proxy, page = _proxy({"tag": "button", "text": "登录", "id": "exact"}, {"tag": "a", "text": "登录 >", "id": "arrow", "href": "#"})
+    assert _dispatch(proxy, {"action": "find_and_act", "description": "登录"})["matched_element"]["id"] == 1   # 完全相同的仍然最高
+
+
+def test_a_candidate_shows_the_text_that_matched_not_the_controls_own_value():
+    """复选框自己的文字回落成 value（「on」）：候选给对得上的 label，读得出谁是谁。"""
+    proxy, _ = _proxy({"tag": "input", "type": "checkbox", "text": "on", "label": "同意协议", "id": "a"},
+                      {"tag": "input", "type": "checkbox", "text": "on", "label": "同意协议", "id": "b"})
+    res = _dispatch(proxy, {"action": "find_and_act", "description": "同意协议"})
+    assert res["ok"] is False
+    assert [c["text"] for c in res["candidates"]] == ["同意协议", "同意协议"] and "on" not in res["error"]
+
+
 def test_an_exact_match_outranks_a_longer_one_that_contains_the_description():
     proxy, page = _proxy({"tag": "button", "text": "Submit the order and pay now", "id": "exact"},
                          {"tag": "button", "text": "Submit the order and pay", "id": "longer"})
@@ -425,6 +445,21 @@ def test_a_clear_best_match_wins_though_others_score_lower():
 
 def _filler(count):
     return [{"tag": "a", "text": f"导航链接{i}", "id": f"n{i}", "href": "#"} for i in range(count)]
+
+
+def test_scoring_runs_off_the_service_event_loop(monkeypatch):
+    """大页面 / 病态页面上评分要算一两秒：放到线程里算，不把服务的事件循环（别的会话的命令）卡住。"""
+    seen = []
+    original = proxy_act.BrowserProxyAct._rank_candidates
+
+    def spy(self, items, description):
+        seen.append(threading.current_thread() is threading.main_thread())
+        return original(self, items, description)
+
+    monkeypatch.setattr(proxy_act.BrowserProxyAct, "_rank_candidates", spy)
+    proxy, page = _proxy(EDIT)
+    assert _dispatch(proxy, {"action": "find_and_act", "description": "编辑"})["ok"]
+    assert seen == [False] and _touched(page) == [("edit", "click", (), {})]
 
 
 def test_the_whole_page_is_searched_not_only_its_first_sixty_elements():
@@ -540,6 +575,8 @@ def test_a_step_without_a_page_is_not_called_an_unknown_error(monkeypatch):
     "pointer events",
     "Element click: Timeout 1500ms exceeded. — <div id=\"mask\"> intercepts pointer events",
     "Page.hover: Timeout 3000ms exceeded.",
+    "登录命令第 2 条（fill_form）失败: #user: Locator.fill: Timeout 800ms exceeded. — <div></div> intercepts "
+    "pointer events",
     "导航失败: net::ERR_CONNECTION_REFUSED at http://x.example/",
 ])
 def test_a_browser_error_passed_through_by_a_command_is_still_read_by_its_clue(message):
