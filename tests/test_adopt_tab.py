@@ -197,7 +197,7 @@ def test_several_readable_tabs_are_listed_not_guessed(monkeypatch):
     first.state, second.state, third.state = True, True, None
     out = _adopt(proxy, active=True)
     assert out["ok"] is False
-    assert out["error"] == "浏览器里有 2 个标签页，认不出正在看的是哪一个，不猜"
+    assert out["error"] == "读得了页面状态的标签页有 2 个，认不出正在看的是哪一个，不猜"
     assert [t["index"] for t in out["candidates"]] == [0, 1]
     assert "index" in out["ai_hint"] and "url / title" in out["ai_hint"] and not proxy._adopted_tabs
 
@@ -216,7 +216,7 @@ def test_nothing_in_front_is_reported_with_the_other_ways_to_pick(monkeypatch):
         page.state = None                               # 页面状态都读不了
     out = _adopt(proxy, active=True)
     assert out["ok"] is False and "没有正在显示" in out["error"]
-    assert len(out["tabs"]) == 3 and "index" in out["ai_hint"]
+    assert len(out["tabs"]) == 3 and out["ai_hint"] == "改用 index / url / title 指认"   # 切到前台改变不了什么
 
 
 # ── 没挑中时把候选摆出来 ───────────────────────────────────────

@@ -128,7 +128,8 @@ class Page:
 
     def _desc(self, e: dict) -> dict:
         return {"tag": e.get("tag", "button"), "text": e.get("text", ""), "id_attr": e.get("id"),
-                "classes": e.get("cls", ""), "type": e.get("type"), "ariaLabel": e.get("ariaLabel")}
+                "classes": e.get("cls", ""), "type": e.get("type"), "ariaLabel": e.get("ariaLabel"),
+                "placeholder": e.get("placeholder"), "title": e.get("title"), "label": e.get("label")}
 
     async def bring_to_front(self):
         self.front += 1

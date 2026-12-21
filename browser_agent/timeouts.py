@@ -349,3 +349,20 @@ def net_suggestion(suggestion: str, url: str) -> str:
     if url:
         return suggestion.format(url=url)
     return suggestion.replace("{url}", "目标地址").replace(" 目标地址 ", "目标地址")
+
+
+# 浏览器 / Playwright 报错的形状：「Page.hover: Timeout 3000ms exceeded.」「Element click: Timeout 1500ms
+# exceeded. —— <线索>」「Page.hover: Error: …」。fill_form、ensure_auth 这类复合命令把它接在选择器或
+# 「第几条」后面（「#nope: Locator.wait_for: Timeout …」），用「; 」拼起来
+_BROWSER_ERROR = re.compile(r"(?:^|; )(?:[^:;\n]*: )?[A-Za-z][\w. ]*?: (?:Timeout \d+ms exceeded|Error\b)")
+
+
+def reported_cause(message: str) -> Optional[str]:
+    """命令自己报的失败（带着 ok 回来的）该写什么原因。命令自己写的句子，原因就是它那句话——不按关键词
+    猜：描述与页面文字会原样出现在 error 里，「未找到匹配 'Timeout settings' 的元素」不是超时。报文是
+    浏览器 / Playwright 的报错（命令原样透传出来的，或带着网络错误码）时回 None：那种照线索表读。"""
+    if _BROWSER_ERROR.search(message) or net_failure(message):
+        return None
+    if message.startswith("未知命令: "):          # 分发器自己写的这句：归类比照搬整份名单有用
+        return "使用了不存在的命令名称"
+    return message

@@ -44,8 +44,8 @@ Python ≥ 3.10；Windows / macOS / Linux 三平台同一套代码，
   - 批级宏指令 `loop` / `multi_page_batch`（在分发器之外执行：模板替换、没有页面时的报文、
     子命令或单个 URL 失败算这一步失败；子命令的时限与主循环同一规则；`result_ok` /
     `first_line` 是各处共用的成败判定）→ `browser_agent/batch_macros.py`
-  - 报告落盘（命令批的执行报告与检验报告，Markdown；目录里只留最新的一份定数；错误原因
-    转义后写入，内嵌截图按后缀选 MIME）→ `browser_agent/reports.py`
+  - 报告落盘（命令批的执行报告与检验报告，Markdown；目录里只留最新的一份定数，命令行落下的
+    失败截图跟着报告走；错误原因转义后写入，内嵌截图按后缀选 MIME）→ `browser_agent/reports.py`
   - 关停流程（实例门 → 排水 → 收尾 → SIGTERM；`exit_cleanup` 幂等）→ `browser_agent/shutdown.py`
   - 入口校验（来源校验 + 按路由的请求体字段 schema；判定都是纯函数）→ `browser_agent/http_guard.py`
 - 浏览器操作内核（构造参数、标签页路由——并发模型：操作目标页由任务级 router 决定、
@@ -124,7 +124,7 @@ Python ≥ 3.10；Windows / macOS / Linux 三平台同一套代码，
 ## 回归验证
 
 ```bash
-pytest tests/ -q                            # 1187 单测（macOS 上 1183 通过，4 支 Windows 专属用例跳过）。
+pytest tests/ -q                            # 1219 单测（macOS 上 1215 通过，4 支 Windows 专属用例跳过）。
                                            #  台架：fake_browser（假浏览器栈）+ browser_harness / server_harness /
                                            #  session_harness（各自领域共用的运行态与替身）；用例按关注点分文件：
                                            #  会话模型/锁语义/dispatch 命名空间/路由 ContextVar/标签页键归属/
@@ -156,7 +156,8 @@ pytest tests/ -q                            # 1187 单测（macOS 上 1183 通�
                                            #  语义匹配：元素自己的文字出现在描述里就算对上（中文按最长公共子串、拉丁按整词）、
                                            #  整页里找、同分与单个词对上的不动手、清单缓存按 limit 截）；
                                            #  报告落盘（test_reports：
-                                           #  错误原因转义、内嵌截图的 MIME）；登录确保的开工前否决与登录链路的失败报文（test_auth_ensure：
+                                           #  错误原因转义、内嵌截图的 MIME、清理时失败截图跟着报告走）；
+                                           #  登录确保的开工前否决与登录链路的失败报文（test_auth_ensure：
                                            #  哪条登录命令没做成、到时限被截断、origin 打不开判不了、手写 profile 的
                                            #  错误原因）；
                                            #  命令名单对着分发器的命令表核对（test_command_lists）；等锁期间会话被关
@@ -295,6 +296,10 @@ HOME，并对该端口上的服务先关停、再以 attach 模式重启——�
   认得出（有头、无头一样）。浏览器里只留一页时执行下面这条：stdout 的 JSON 里 `get_url`
   一步回那一页的地址，浏览器里没有多出标签页；开着两个以上标签页时报「认不出正在看的是
   哪一个」并列出候选。
+- **连接期间浏览器不节流任何标签页**（要有头浏览器；页面自己用 `navigator.sendBeacon` 向测试页
+  服务汇报，不依赖调试连接）：开两个标签页让一个留在后台，页面里数每 2 秒 `setTimeout(0)` 链
+  触发了多少次——服务连上之前（后台页被节流）只有两三次，连上之后几百次，服务断开后回到
+  两三次；`visibilityState` 同步从 hidden 变 visible 再变回 hidden。
 
   ```bash
   browser-agent-client run '[{"action":"adopt_tab","active":true},{"action":"get_url"}]' --port=18870
@@ -753,7 +758,9 @@ scripts/release.sh          # 预检 → 版本一致性 → 发版闸 → tag �
   位置，只对列出清单那一刻的页面有效：`find_and_act` 自己重列、不读两秒内的元素缓存；取到
   元素之后先核对它还是清单里的那一项（标签、类型与文字；三样都相同的元素之间不区分），换了就
   报错不动它；`description` 为空的 `find_and_act` 不执行。`click_by_id` 只拿得到调用方给的编号：
-  调用方把清单里那一项的 `text` 一起带上时同样先核对（只比文字），对不上不动。对元素的动作走
+  调用方把清单里那一项的 `text` 一起带上时同样先核对，对不上不动：`text` 得是那个元素的名字之一
+  （自己的文字、占位文字、aria-label、title、关联的 label——输入框自己的文字是空的；
+  `find_and_act` 的候选给的 `text` 原样能用）。对元素的动作走
   真实输入，不用页面脚本合成事件——被遮罩挡住时才报得出被谁挡住。出帧时交给 Playwright
   （句柄的 click / fill / check，经可操作性检查）；页面不出帧时（少见：
   Playwright 等「稳定」靠动画帧，帧不来就等到超时；后台标签页不在其列，见下面「焦点模拟」一条）
@@ -766,14 +773,17 @@ scripts/release.sh          # 预检 → 版本一致性 → 发版闸 → tag �
   页面上任何按位置 / 编号寻址的新命令都遵守这一条
 - **语义匹配认不准就不动手**（`proxy_act.find_and_act`）：在整页的可交互元素里找
   （`_FIND_LIMIT`，5000；`get_interactive_elements` 缺省只列前 50 个），匹配源是元素的文字 / label /
-  aria-label / placeholder / title。一个源对得上的程度从高到低：与描述相同；描述是它的一部分；
-  它与描述有一段不小的公共文字（带拉丁字母或数字的按整词，其余看最长公共子串占两边较短一方的
-  比例，`_MIN_OVERLAP`——中文没有词边界，「登录」对得上「登录按钮」）；只有描述里的某个词出现
-  在它里面。最高的分不够（`_MIN_SCORE`）或同分的有好几个都回失败并列出 `candidates`——不点
-  第一个碰运气。对不上时 `all_elements` 只列前 `_SHOW_LIMIT` 项。清单缓存里那份可能比这次要的
-  长，命中时按 `limit` 截
+  aria-label / placeholder / title。一个源对得上的程度从高到低：与描述相同（100）；描述是它的
+  一部分；它与描述有一段不小的公共文字（封顶 99，比不过完全相同的）——带拉丁字母或数字的按
+  整词，其余看最长公共子串占两边较短一方的比例（`_MIN_OVERLAP`：中文没有词边界，「登录」对得上
+  「登录按钮」），只对上一部分时描述开头的两个字得在公共段里（「删除好友」不拿去点
+  「添加好友」）；只有描述里的某个词出现在它里面。得分取到小数点后 6 位再比同分。最高的分不够
+  （`_MIN_SCORE`）或同分的有好几个都回失败并列出 `candidates`——不点第一个碰运气；候选的 `text`
+  是对得上的那段名字，原样给 `click_by_id` 的 `text`。对不上时 `all_elements` 只列前
+  `_SHOW_LIMIT` 项。清单缓存里那份可能比这次要的长，命中时按 `limit` 截
 - **attach 连接期间浏览器不节流任何标签页**：Playwright 经 CDP 连上时给每个标签页开焦点模拟
-  （`Emulation.setFocusEmulationEnabled`），后台标签页照常出帧、定时器不降频，
+  （`Emulation.setFocusEmulationEnabled`），后台标签页照常出帧、定时器不降频（页面里的
+  `setTimeout(0)` 链与前台页一样快），
   `document.visibilityState` 是 visible、`document.hasFocus()` 为真；服务断开即恢复。所以页面
   自报的前台状态分不出真假：`adopt_tab` 的 `active: true` 只在浏览器里只有一个读得了的标签页
   时认得出，更多时列候选不猜。它的公开接口关不掉这个模拟（开在 Playwright 自己的 CDP 会话上；
@@ -781,9 +791,14 @@ scripts/release.sh          # 预检 → 版本一致性 → 发版闸 → tag �
 - **命令行的 `run` / `check` 与 HTTP 回同一份应答**（`cli._emit_report`、`client.report_for_output`）：
   stdout 上只有一份 JSON（成功步骤的数据、失败步骤的 `error` / `hint` / 候选清单都在），过程
   信息走 stderr；失败步骤的截图落成文件（`hint.screenshot_path`），HTTP 应答与 Python API 的
-  返回值里仍是 `hint.screenshot_base64`
-- 命令自己报的失败（带着 `ok` 回来的）`hint.possible_cause` 就是 `error` 那句
-  （`executor._record_failed_step` 的 `reported`），不标「未知错误」
+  返回值里仍是 `hint.screenshot_base64`。落下的截图（`report_<名>_stepN.png`）跟着报告保留：
+  报告不在了就删（`reports._cleanup_reports`），不自己攒
+- **失败提示里的原因**（`executor._record_failed_step`）：命令自己报的失败（结果不是分发器包
+  异常的形状 `{success, error}`）原因就是 `error` 那句——不按关键词猜，描述与页面文字会原样
+  出现在 `error` 里；报文是浏览器报错的形状（「<api>: Timeout …」「<api>: Error: …」）或带着
+  网络错误码时才照线索表读（`timeouts.reported_cause`）；未知命令仍归「使用了不存在的命令
+  名称」。抛出来的报错先按类型归类，认不出类型时原因也是报错
+  那句，不写「未知错误」。被拦下不执行的命令（收养没成功之后的）只带它自己给的那句
 - **命令返回 `ok: false` 时顶层必须带 `error`**：执行器把 `result["error"]` 当这一步的
   `error`，没有它调用方只能拿到一句「操作返回了失败状态但未提供详细信息」。复合命令
   （`find_and_act` / `fill_form` / `ensure_auth`）把没做成的那一步的原因放到顶层，细节留在

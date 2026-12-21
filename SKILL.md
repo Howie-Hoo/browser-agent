@@ -511,7 +511,7 @@ browser-agent-client run '[{"action":"get_title"}]' --port=7788      # 与上面
 | 失败诊断截图 | 失败步骤自动附加视口截图（`hint.screenshot_base64`；页面卡在一次导航里时最多等 5 秒，等不到就不附）+ possible_cause |
 | 超时原因 | 直接走 Playwright 的命令超时时，`error` 带它的原因：被哪个元素遮挡、不可见、未启用、还在等哪个元素，导航是在等哪个加载阶段；`hint.possible_cause` / `hint.suggestion` 跟着这条原因走（步骤时限比 Playwright 的超时长，留给它到点自己报） |
 | 目标打不开 | `navigate` 的 `error` 带浏览器的错误码（`net::ERR_…`、`Download is starting`）；`hint` 按错误码说原因与对策：连接被拒、域名解析不了、证书有问题、被另一次导航顶替（先 `get_url` 看页面停在哪）、目标是个文件（`wait_for_download` 取落点）。要检查的地址是 `error` 里点名的那个，不是页面当前停着的上一页 |
-| 命令报失败 | `error` 一定说得出是哪一条、为什么：复合命令（`find_and_act` / `fill_form` / `ensure_auth`）把没做成的那一步的原因放在顶层 `error`，细节在 `action_result` / `results` / `steps` 里；命令自己报的失败（没找到、认不准）`hint.possible_cause` 就是 `error` 那句 |
+| 命令报失败 | `error` 一定说得出是哪一条、为什么：复合命令（`find_and_act` / `fill_form` / `ensure_auth`）把没做成的那一步的原因放在顶层 `error`，细节在 `action_result` / `results` / `steps` 里；命令自己报的失败（没找到、认不准）`hint.possible_cause` 就是 `error` 那句，不按关键词猜 |
 | 未知命令 | `error` 带完整的支持名单；有相近的命令时 `ai_hint` 列出来 |
 | navigate 自动摘要 | 导航成功自动附加 page_summary；已积累域名附 site_experience |
 | 强制 200 响应 | 业务端点恒返 200（成败看 ok 字段）；协议级拒绝（请求体 400、来源校验 403/415、关停实例门 409）用真实状态码 |

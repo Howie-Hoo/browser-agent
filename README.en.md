@@ -87,7 +87,8 @@ with BrowserAgentClient(base_url="http://localhost:3000") as client:
 ```bash
 browser-agent-client run '[{"action":"get_title"},{"action":"find_and_act","description":"Sign in","act":"click"}]' --port=7788
 # stdout = the POST /run response (one JSON document: every step's data / error / hint), the same shape the
-# Python API returns; progress lines (service start, summary, report path) go to stderr. Same for check
+# Python API returns (except the failure screenshot, saved to a file: hint.screenshot_path); progress lines
+# (service start, summary, report path) go to stderr. Same for check
 ```
 
 All 92 commands (plus the two batch-level macros `loop` / `multi_page_batch`) and the HTTP endpoints: [docs/command-reference.md](docs/command-reference.md) (in Chinese). More install options (plugin channel, one line to your AI) under [Install](#install).

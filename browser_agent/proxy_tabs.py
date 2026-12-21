@@ -81,10 +81,10 @@ async def _pick_front_tab(entries: list) -> dict:
     if len(shown) == 1:
         return {"ok": True, "entry": shown[0], "index": shown[0]["index"]}
     if not shown:
-        return {"ok": False, "error": "没有正在显示的标签页（页面状态都读不了）",
+        return {"ok": False, "error": "没有正在显示的标签页（页面状态都读不了：chrome:// 这类内部页，或页面已经关了）",
                 "tabs": _tab_listing(entries),
-                "ai_hint": "把浏览器窗口切到前台后重试，或改用 index / url / title 指认"}
-    return {"ok": False, "error": f"浏览器里有 {len(shown)} 个标签页，认不出正在看的是哪一个，不猜",
+                "ai_hint": "改用 index / url / title 指认"}
+    return {"ok": False, "error": f"读得了页面状态的标签页有 {len(shown)} 个，认不出正在看的是哪一个，不猜",
             "candidates": _tab_listing(shown),
             "ai_hint": "服务连着浏览器时每个标签页都自报在前台，认不出正在看的那个："
                        "用 candidates 里的 index 指认，或换 url / title 关键词"}

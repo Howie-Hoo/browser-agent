@@ -23,8 +23,8 @@ from . import site_patterns
 from .reports import write_check_report, write_run_report
 from .logs import service as _log   # 服务日志：stdout + 全生命周期日志文件（单点实现在 logs）
 from .batch_macros import MACRO_RUNNERS, first_line, result_ok
-from .timeouts import (BAD_TIMEOUT, clue_in, net_failure, net_suggestion, of_proxy, step_timeout_ms,
-                        sub_step_timeout_s)
+from .timeouts import (BAD_TIMEOUT, clue_in, net_failure, net_suggestion, of_proxy, reported_cause,
+                        step_timeout_ms, sub_step_timeout_s)
 from .utils import AUTO_NAV_TIMEOUT_MS, BATCH_MACROS, command_needs_page, no_page_result
 
 
@@ -67,7 +67,6 @@ def _timeout_hint(err_msg: str, selector, current_url: str, base_url: str) -> di
 # 落在「紧挨着重试同一地址会被浏览器中止」的窗口（实测 3 秒左右）之外，被当成一次新的导航。
 # 调小它之前先看 AGENTS.md「步骤时限必须比命令自己的超时长」一条
 FAILURE_SHOT_TIMEOUT_MS = 5000
-_UNKNOWN_CAUSE = "未知错误"      # _build_error_hint 认不出原因时用的那句
 
 
 async def _build_error_hint(proxy, action: str, err_msg: str, selector: str = None) -> dict:
@@ -96,7 +95,7 @@ async def _build_error_hint(proxy, action: str, err_msg: str, selector: str = No
             hint["possible_cause"] = "使用了不存在的命令名称"
             hint["suggestion"] = "调用 get_page_summary 查看当前状态，检查命令拼写是否正确"
         else:
-            hint["possible_cause"] = _UNKNOWN_CAUSE
+            hint["possible_cause"] = err_msg          # 认不出类型：报错那句就比「未知错误」有用
             hint["suggestion"] = "调用 get_page_summary 了解当前页面状态后重新规划下一步"
 
         # 自动截图，让 AI 直接看到失败现场（仅截 viewport，排除全页以控制大小）；最多等
@@ -546,7 +545,7 @@ async def _run_command_step(run: _BatchRun, cmd: dict, step_no: int, t0: float,
             return False
         return await _record_failed_step(run, cmd, step_no, err_msg, dur, is_auto, refused=refused,
                                          details=_failure_details(result),
-                                         reported=isinstance(result, dict) and "ok" in result)
+                                         reported=isinstance(result, dict) and not {"success", "error"} >= set(result))
     except (asyncio.TimeoutError, Exception) as e:
         return await _handle_step_exception(run, cmd, step_no, t0, is_auto, e)
 
@@ -592,8 +591,9 @@ async def _record_failed_step(run: _BatchRun, cmd: dict, step_no: int, err_msg: 
     # 被拦下不执行的命令不碰任何页：失败提示只带命令自己给的那句
     hint = {} if refused else await _build_error_hint(
         run.proxy, cmd.get("action", ""), err_msg, cmd.get("selector"))
-    if reported and hint.get("possible_cause") == _UNKNOWN_CAUSE:
-        hint["possible_cause"] = err_msg        # 原因命令已经说了，别再说「未知错误」
+    cause = reported_cause(err_msg) if reported and not refused else None    # 被拦下的命令只带它自己那句
+    if cause is not None:
+        hint["possible_cause"] = cause              # 命令自己报的：原因就是它这句，不按关键词猜
     # 命令自己给出的细节（候选清单、可用项、ai_hint）留在步骤里：只留一句 error，
     # 「列了候选让调用方指认」就送不到调用方手上
     if details and details.get("ai_hint"):

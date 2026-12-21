@@ -86,7 +86,8 @@ with BrowserAgentClient(base_url="http://localhost:3000") as client:
 
 ```bash
 browser-agent-client run '[{"action":"get_title"},{"action":"find_and_act","description":"登录按钮","act":"click"}]' --port=7788
-# 标准输出 = POST /run 的应答（一份 JSON：每一步的 data / error / hint），与 Python API 的返回值同形；
+# 标准输出 = POST /run 的应答（一份 JSON：每一步的 data / error / hint），与 Python API 的返回值同形
+# （只是失败截图换成落盘路径 hint.screenshot_path）；
 # 起服务、摘要、报告路径这些过程信息在标准错误上。check 同理
 ```
 

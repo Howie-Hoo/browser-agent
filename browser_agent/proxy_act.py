@@ -134,11 +134,18 @@ def _element_number(element_id) -> tuple:
     return element_id, None
 
 
+# 元素的名字：自己的文字、占位文字、aria-label、title、关联的 label（清单里的匹配源；占位文字这类
+# 输入框自己没有文字的元素，名字只在别处）
+_ELEMENT_NAMES = ("text", "placeholder", "ariaLabel", "title", "label")
+
+
 def _is_listed_element(desc: dict, listed: dict) -> bool:
-    """页面上的这个元素（desc）是不是清单里的那一项：文字对得上；那一项带了类型时类型也要对得上
-    （click_by_id 只拿得到调用方给的 text）。同一页面上这几样都相同的元素之间不区分——编号是
+    """页面上的这个元素（desc）是不是清单里的那一项：清单那一项的文字是它的名字之一——输入框自己的
+    文字是空的，对上它的可能是占位文字，所以名字的每一处都算；那一项带了类型时类型也要对得上
+    （click_by_id 只拿得到调用方给的 text）。同一页面上名字与类型都相同的元素之间不区分——编号是
     位置，不是身份。"""
-    if desc["text"] != listed.get("text"):
+    given = listed.get("text")
+    if not isinstance(given, str) or given not in tuple(desc.get(name) for name in _ELEMENT_NAMES):
         return False
     if "type" not in listed:
         return True
@@ -164,35 +171,42 @@ def _norm(text) -> str:
     return " ".join(str(text or "").lower().split())
 
 
-def _longest_common_run(a: str, b: str) -> int:
-    """两段文字最长的一段公共子串有几个字。"""
+def _longest_common_run(a: str, b: str) -> str:
+    """两段文字最长的一段公共子串（一样长的取 a 里先出现的那段）；没有公共部分是空串。"""
     row = [0] * (len(b) + 1)
-    best = 0
+    best_end, best_len = 0, 0
     for i, left in enumerate(a, 1):
         diagonal = 0
         for j, right in enumerate(b, 1):
             above = row[j]
             row[j] = diagonal + 1 if left == right else 0
-            best = max(best, row[j])
+            if row[j] > best_len:
+                best_end, best_len = i, row[j]
             diagonal = above
-    return best
+    return a[best_end - best_len:best_end]
 
 
 def _overlap(source_text: str, description: str) -> float:
     """元素这一段文字（已统一写法）与描述共有的程度，0 = 没有公共部分。带拉丁字母或数字的文字按整词比：
     整段文字作为完整的词出现在描述里才算（否则 no 会算对上 Note）。其余文字（中文没有词边界）看最长
-    的一段公共子串占两边较短一方的比例：「登录」对「登录按钮」是 1，「请输入手机号」对「手机号输入框」是 0.5。"""
+    的一段公共子串占两边较短一方的比例：「登录」对「登录按钮」是 1，「请输入手机号」对「手机号输入框」是 0.5。
+    只对上一部分时还要求描述开头的两个字在公共段里：中文的控件名动词 / 主体在前（「手机号输入框」），
+    共有的偏偏不是开头那两个字（「删除好友」对「添加好友」），多半是动作相反的两个按钮。"""
     if re.search(_WORD_CHAR, source_text):
         whole = rf"(?<!{_WORD_CHAR}){re.escape(source_text)}(?!{_WORD_CHAR})"
         return 1.0 if re.search(whole, description) else 0
     if (len(source_text) > _OVERLAP_TEXT_LIMIT or len(description) > _OVERLAP_TEXT_LIMIT * 4
             or not set(source_text) & set(description)):
         return 0
-    return _longest_common_run(source_text, description) / min(len(source_text), len(description))
+    common = _longest_common_run(source_text, description)
+    if len(common) < len(source_text) and description[:2] not in common:
+        return 0            # 只对上一部分时，描述开头的两个字得在公共段里：「删除好友」与「添加好友」共有的只是宾语
+    return len(common) / min(len(source_text), len(description))
 
 
 def _candidate(score: float, el: dict, source: str) -> dict:
-    """认不准时回给调用方的一个候选：带编号与文字就能 click_by_id，带 selector 就能 click。"""
+    """认不准时回给调用方的一个候选：text 是对得上的那段文字（元素自己的文字，或占位 / 标签这类
+    名字）——原样给 click_by_id 的 text 就核对得过；带 selector 的还能直接 click。"""
     return {"id": el["id"], "text": el.get("text") or el.get(source), "type": el.get("type"),
             "selector": el.get("selector"), "score": score, "source": source}
 
@@ -209,7 +223,7 @@ def _undecided(group: list, low: bool) -> dict:
         names = "、".join(f"#{c['id']} {c['text']}" for c in shown) + ("…" if len(group) > len(shown) else "")
         error = f"同分匹配到 {len(group)} 个元素，不猜是哪一个：{names}"
         hint = ("换一个能把它们区分开的描述（带上各自的文字），或从 candidates 里挑一个："
-                "click_by_id 带 id 与 text，或 click 带 selector")
+                "click_by_id 带 id 与 text（text 原样用候选的 text），或 click 带 selector")
     return {"ok": False, "error": error, "candidates": shown, "ai_hint": hint}
 
 
@@ -354,22 +368,24 @@ class BrowserProxyAct:
 
     @staticmethod
     def _score_match(description: str, source_text, weight: float) -> float:
-        """一个匹配源对得上多少分（0 = 对不上），乘以该源的权重。description 已统一写法。从高到低：
-        与描述完全相同；描述是这段文字的一部分（占得越多越高）；两者有一段不小的公共文字
-        （共有得越多、这段文字越长越具体越高）；只有描述里的某个词出现在这段文字里。"""
+        """一个匹配源对得上多少分（0 = 对不上），乘以该源的权重，取到小数点后 6 位（同分比较不被浮点
+        误差搅了）。description 已统一写法。从高到低：与描述完全相同；描述是这段文字的一部分（占得
+        越多越高）；两者有一段不小的公共文字（共有得越多、这段文字越长越具体越高，封顶 99——比不过
+        一个完全相同的）；只有描述里的某个词出现在这段文字里。"""
         text = _norm(source_text)
         if not text:
             return 0
         if text == description:
-            return 100 * weight
-        if description in text:
-            return (50 + int(len(description) / len(text) * 50)) * weight
-        overlap = _overlap(text, description)
-        if overlap >= _MIN_OVERLAP and overlap * min(len(text), len(description)) >= 2:
-            return (40 + 40 * overlap + min(len(text), 20)) * weight
-        if any(word in text for word in description.split() if len(word) > 1):
-            return 20 * weight
-        return 0
+            base = 100
+        elif description in text:
+            base = 50 + int(len(description) / len(text) * 50)
+        else:
+            overlap = _overlap(text, description)
+            if overlap >= _MIN_OVERLAP and overlap * min(len(text), len(description)) >= 2:
+                base = 40 + 40 * overlap + min(len(text), 19)
+            else:
+                base = 20 if any(word in text for word in description.split() if len(word) > 1) else 0
+        return round(base * weight, 6)
 
     def _rank_candidates(self, items: list, description: str) -> list:
         """页面上对得上的可交互元素，按得分从高到低（同分保持清单顺序）：[(得分, 元素, 来源)]。"""

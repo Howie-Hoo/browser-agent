@@ -18,6 +18,8 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
 from browser_agent import proxy_act, proxy_dom  # noqa: E402
 from browser_agent.proxy import BrowserProxy  # noqa: E402
+from browser_agent.utils import no_page_result  # noqa: E402
+from browser_agent import timeouts  # noqa: E402
 from browser_agent.proxy_dom import (ANNOTATED_DOM_JS, ELEMENT_AT_JS, INTERACTIVE_ELEMENTS_JS,  # noqa: E402
                                      INTERACTIVE_SEL)
 from browser_harness import (  # noqa: E402
@@ -90,8 +92,9 @@ def test_the_annotation_numbers_the_elements_the_listing_numbers(monkeypatch, tm
 def test_click_by_id_acts_on_the_numbered_element_and_says_which():
     proxy, page = _proxy(EDIT, DELETE)
     res = _dispatch(proxy, {"action": "click_by_id", "id": 2})
-    assert res["ok"] and res["clicked"] == {"tag": "button", "text": "删除", "id_attr": "del",
-                                            "classes": "", "type": None, "ariaLabel": None}
+    assert res["ok"] and res["clicked"] == {"tag": "button", "text": "删除", "id_attr": "del", "classes": "",
+                                            "type": None, "ariaLabel": None, "placeholder": None,
+                                            "title": None, "label": None}
     assert _touched(page) == [("del", "click", (), {})]
     assert page.actions[0][0].disposed                  # 句柄用完即放
 
@@ -152,6 +155,42 @@ def test_click_by_id_without_a_number_says_what_it_needs():
     proxy, page = _proxy(EDIT, DELETE)
     res = _dispatch(proxy, {"action": "click_by_id"})
     assert res["ok"] is False and res["error"].startswith("id 需为正整数") and page.actions == []
+
+
+@pytest.mark.parametrize("source, element, name", [
+    ("placeholder", {"tag": "input", "type": "text", "placeholder": "手机号", "id": "a"}, "手机号"),
+    ("ariaLabel", {"tag": "button", "id": "a", "ariaLabel": "关闭"}, "关闭"),
+    ("label", {"tag": "input", "type": "checkbox", "id": "a", "label": "同意"}, "同意"),
+    ("title", {"tag": "a", "id": "a", "href": "#", "title": "返回上一页"}, "返回上一页"),
+])
+def test_a_candidate_names_its_element_however_the_element_is_named(source, element, name):
+    """输入框自己的文字是空的、图标按钮的名字在 aria-label 上：候选的 text 是对得上的那段名字，
+    原样给 click_by_id 的 text 就核对得过——不是报「页面变了」。"""
+    proxy, page = _proxy(element, {**element, "id": "b"})
+    res = _dispatch(proxy, {"action": "find_and_act", "description": name})
+    assert res["ok"] is False and res["error"] == f"「{name}」同分匹配到 2 个元素，不猜是哪一个：#1 {name}、#2 {name}"
+    first = res["candidates"][0]
+    assert (first["text"], first["source"], first["selector"]) == (name, source, "#a")
+    assert _dispatch(proxy, {"action": "click_by_id", "id": first["id"], "text": first["text"]})["ok"]
+    assert _touched(page) == [("a", "click", (), {})]
+    # 清单之后页面上换了别的元素：名字对不上照样不动
+    page.set_elements({"tag": "button", "text": "别的", "id": "c"}, {"tag": "button", "text": "别的", "id": "d"})
+    moved = _dispatch(proxy, {"action": "click_by_id", "id": 1, "text": first["text"]})
+    assert moved["ok"] is False and moved["error"].startswith("编号 [1] 现在是另一个元素（「别的」）")
+
+
+def test_click_by_id_text_may_be_any_of_the_elements_names():
+    """click_by_id 的 text 是清单里那一项的文字：输入框没有自己的文字时那是它的占位文字。"""
+    proxy, page = _proxy({"tag": "input", "type": "text", "placeholder": "请输入手机号", "id": "phone",
+                          "ariaLabel": "手机", "title": "电话", "label": "联系方式"})
+    for name in ("请输入手机号", "手机", "电话", "联系方式"):
+        assert _dispatch(proxy, {"action": "click_by_id", "id": 1, "text": name})["ok"], name
+    assert _dispatch(proxy, {"action": "click_by_id", "id": 1, "text": "邮箱"})["ok"] is False
+    assert len(_touched(page)) == 4
+
+
+def test_the_listing_and_the_element_description_read_a_label_the_same_way():
+    assert proxy_dom._LABEL_JS in proxy_dom.ELEMENT_DESC_JS and proxy_dom._LABEL_JS in proxy_dom.INTERACTIVE_ELEMENTS_JS
 
 
 def test_find_and_act_without_a_description_key_says_what_it_needs():
@@ -304,6 +343,40 @@ def test_a_label_that_shares_only_its_core_loses_to_one_that_is_fully_in_the_des
     assert res["ok"] and res["matched_element"]["id"] == 1 and _touched(page) == [("login", "click", (), {})]
 
 
+@pytest.mark.parametrize("text, description", [
+    ("添加好友", "删除好友"), ("提交订单", "取消订单"), ("加入购物车", "移除购物车"),
+    ("删除好友", "添加好友"), ("启用通知", "关闭通知"),
+])
+def test_a_button_that_shares_only_the_object_of_the_description_is_not_a_match(text, description):
+    """只对上一部分、而描述开头的两个字（动作）不在公共段里：「删除好友」对上「添加好友」就点反了。
+    这样算没找到。"""
+    proxy, page = _proxy({"tag": "button", "text": text, "id": "x"})
+    res = _dispatch(proxy, {"action": "find_and_act", "description": description})
+    assert res["ok"] is False and res["error"] == f"未找到匹配 '{description}' 的元素" and page.actions == []
+
+
+@pytest.mark.parametrize("text, description", [("请选择收货城市", "收货城市下拉框"), ("查看订单", "订单列表"),
+                                               ("更多精彩内容", "精彩内容专区")])
+def test_a_label_that_shares_its_head_with_the_description_matches(text, description):
+    """描述开头的两个字在公共段里：对的是同一个东西。"""
+    proxy, page = _proxy({"tag": "button", "text": text, "id": "x"})
+    assert _dispatch(proxy, {"action": "find_and_act", "description": description})["ok"]
+    assert _touched(page) == [("x", "click", (), {})]
+
+
+def test_an_exact_match_outranks_a_longer_one_that_contains_the_description():
+    proxy, page = _proxy({"tag": "button", "text": "Submit the order and pay now", "id": "exact"},
+                         {"tag": "button", "text": "Submit the order and pay", "id": "longer"})
+    res = _dispatch(proxy, {"action": "find_and_act", "description": "Submit the order and pay now"})
+    assert res["ok"] and res["match_score"] == 100 and _touched(page) == [("exact", "click", (), {})]
+
+
+def test_scores_are_compared_free_of_floating_point_noise():
+    """84 × 0.9 在浮点里是 75.60000000000001：同分比较前取到小数点后 6 位。"""
+    score = proxy_act.BrowserProxyAct._score_match("提交订单并付款", "提交订单", 0.9)
+    assert score == 75.6
+
+
 def test_the_more_specific_of_two_named_elements_wins():
     proxy, page = _proxy({"tag": "button", "text": "登录", "id": "login"}, {"tag": "button", "text": "微信登录", "id": "wx"})
     res = _dispatch(proxy, {"action": "find_and_act", "description": "用微信登录"})
@@ -422,6 +495,76 @@ def test_a_refusal_the_command_itself_reported_is_not_called_an_unknown_error(mo
     step = _run([{"action": "find_and_act", "description": "结算"}])["steps"][0]
     assert step["hint"]["possible_cause"] == "未找到匹配 '结算' 的元素"
     assert proxy._pages["s"].actions == []                    # 两次都没动页面上任何元素
+
+
+@pytest.mark.parametrize("description", ["Timeout settings", "Security 选项", "连接 Connection 的设置",
+                                    "not found 按钮在哪"])
+def test_the_cause_of_a_reported_failure_is_its_sentence_even_if_the_description_has_a_keyword(
+        monkeypatch, description):
+    """描述被原样引在 error 里：不能因为里面有 timeout / security / connection / not found 就按关键词
+    归类成「选择器失效」「跨域安全限制」——命令自己报的失败，原因就是它那句话。"""
+    state, proxy = _wired(monkeypatch)
+    _run([{"action": "navigate", "url": "http://target.example/"}])
+    proxy._pages["s"].set_elements(EDIT)
+    step = _run([{"action": "find_and_act", "description": description}])["steps"][0]
+    assert step["hint"]["possible_cause"] == f"未找到匹配 '{description}' 的元素"
+
+
+def test_a_reported_failure_that_passes_on_a_browser_clue_keeps_the_clue(monkeypatch):
+    """命令透传的浏览器报错带着线索（被谁挡住）：原因与对策跟着线索走。"""
+    state, proxy = _wired(monkeypatch)
+    _run([{"action": "navigate", "url": "http://target.example/"}])
+    proxy._pages["s"].set_elements({**DELETE, "error": RuntimeError(_COVERED_CLICK)})
+    step = _run([{"action": "find_and_act", "description": "删除", "timeout": 800}])["steps"][0]
+    assert step["hint"]["possible_cause"] == COVERED_CAUSE and "eval_js" in step["hint"]["suggestion"]
+
+
+def test_a_step_without_a_page_is_not_called_an_unknown_error(monkeypatch):
+    """「无可用页面」是服务端自己报的、最常见的失败：原因就是那句话。"""
+    state, proxy = _wired(monkeypatch)
+
+    async def no_page():                                      # 分发器在没有页面时回的就是这个形状
+        return no_page_result()
+    proxy.get_title = no_page
+    step = _run([{"action": "get_title"}])["steps"][-1]
+    assert step["error"].startswith("无可用页面"), step
+    assert step["hint"]["possible_cause"] == step["error"]
+    assert step["hint"]["suggestion"] == step["data"]["ai_hint"]        # 对策还是命令自己给的那句
+
+
+@pytest.mark.parametrize("message", [
+    '#nope: Locator.wait_for: Timeout 800ms exceeded. — waiting for locator("#nope").first',
+    "#a: Locator.fill: Timeout 800ms exceeded. — <div></div> intercepts pointer events; #b: Locator.fill: "
+    "Timeout 800ms exceeded. — element is not editable",
+    "登录命令第 1 条（click）失败: Page.click: Timeout 30000ms exceeded. — <div id=\"mask\"></div> intercepts "
+    "pointer events",
+    "Element click: Timeout 1500ms exceeded. — <div id=\"mask\"> intercepts pointer events",
+    "Page.hover: Timeout 3000ms exceeded.",
+    "导航失败: net::ERR_CONNECTION_REFUSED at http://x.example/",
+])
+def test_a_browser_error_passed_through_by_a_command_is_still_read_by_its_clue(message):
+    """命令透传的浏览器报错（形状是「<api>: Timeout …」「<api>: Error: …」，或带网络错误码）照旧按线索表
+    读——那不是命令自己写的一句话。"""
+    assert timeouts.reported_cause(message) is None
+
+
+def test_an_unknown_command_keeps_its_short_cause_and_the_close_names(monkeypatch):
+    state, proxy = _wired(monkeypatch)
+    step = _run([{"action": "click_by_idx"}])["steps"][-1]
+    assert step["error"].startswith("未知命令: 'click_by_idx'。支持: [")
+    assert step["hint"]["possible_cause"] == "使用了不存在的命令名称"      # 不是把整份名单当原因
+    assert step["hint"]["suggestion"].startswith("相近命令：") and "click_by_id" in step["hint"]["suggestion"]
+
+
+def test_an_exception_nobody_can_classify_reports_its_own_message(monkeypatch):
+    state, proxy = _wired(monkeypatch)
+    _run([{"action": "navigate", "url": "http://target.example/"}])
+    async def boom():
+        raise RuntimeError("Target page, context or browser has been closed")
+    proxy.get_title = boom                                   # 命令自己抛的异常：分发器把它包成失败结果
+    step = _run([{"action": "get_title"}])["steps"][0]
+    assert step["error"] == "Target page, context or browser has been closed"
+    assert step["hint"]["possible_cause"] == step["error"]
 
 
 def test_a_click_by_id_step_that_cannot_find_its_number_carries_the_reason(monkeypatch):

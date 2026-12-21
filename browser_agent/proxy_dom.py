@@ -33,8 +33,23 @@ _COLLECT_JS = """[...document.querySelectorAll('__SEL__')].filter(el => {
             })""".replace("__SEL__", INTERACTIVE_SEL)
 
 
+# 元素关联的 label（for=id，其次包着它的 label）：清单与按编号取到的元素的描述（ELEMENT_DESC_JS）
+# 同一套取法——click_by_id 的 text 对得上清单里的哪一段，就得对得上页面上那个元素的哪一段
+_LABEL_JS = """(() => {
+                    try {
+                        if (el.id) {
+                            const labelEl = document.querySelector('label[for="' + el.id + '"]');
+                            if (labelEl) return (labelEl.innerText || '').trim().slice(0, 60);
+                        }
+                        const closestLabel = el.closest('label');
+                        if (closestLabel && closestLabel !== el) return (closestLabel.innerText || '').trim().slice(0, 60);
+                    } catch(e) {}
+                    return null;
+                })()"""
+
+
 def _with_rule(script: str) -> str:
-    return script.replace("__COLLECT__", _COLLECT_JS)
+    return script.replace("__COLLECT__", _COLLECT_JS).replace("__LABEL__", _LABEL_JS)
 
 
 # 清单：前 limit 个元素的编号、类型、文字与匹配源字段（id 是它在整份清单里的位置，从 1 数）
@@ -54,18 +69,8 @@ INTERACTIVE_ELEMENTS_JS = _with_rule("""
                 const placeholder = el.placeholder || null;
                 const ariaLabel = el.getAttribute('aria-label') || null;
                 const title = el.getAttribute('title') || null;
-                // 关联 label：通过 for=id 或 closest('label')
-                let label = null;
-                try {
-                    if (el.id) {
-                        const labelEl = document.querySelector('label[for="' + el.id + '"]');
-                        if (labelEl) label = (labelEl.innerText || '').trim().slice(0, 60);
-                    }
-                    if (!label) {
-                        const closestLabel = el.closest('label');
-                        if (closestLabel && closestLabel !== el) label = (closestLabel.innerText || '').trim().slice(0, 60);
-                    }
-                } catch(e) {}
+                // 关联 label：__LABEL_JS__
+                const label = __LABEL__;
                 return { id: i+1, type, text, placeholder, ariaLabel, title, label, selector, href: el.href || null };
             });
         }
@@ -126,17 +131,20 @@ ELEMENT_AT_JS = _with_rule("""
         }
         """)
 
-# 元素的描述（点之前读，回给调用方；也用来核对它还是清单里的那一项）。不是元素（null）时也是 null
-ELEMENT_DESC_JS = """
-        el => el ? ({
+# 元素的描述（点之前读，回给调用方；也用来核对它还是清单里的那一项）。不是元素（null）时也是 null。
+# 名字段与清单同一套取法：click_by_id 的 text 对得上其中任何一个，就算还是清单里的那一项
+ELEMENT_DESC_JS = _with_rule("""el => el ? ({
             tag: el.tagName.toLowerCase(),
             text: (el.innerText || el.value || '').trim().slice(0, 80),
             id_attr: el.id || null,
             classes: typeof el.className === 'string' ? el.className : null,
             type: el.type || null,
+            placeholder: el.placeholder || null,
             ariaLabel: el.getAttribute('aria-label') || null,
+            title: el.getAttribute('title') || null,
+            label: __LABEL__,
         }) : null
-        """
+        """)
 
 _ELEMENTS_HINT = ("编号就是 get_annotated_dom 截图上同一个元素的标注号：有 selector 的元素直接 "
                   "click / fill；没有 selector 的用 click_by_id 按编号操作，或用 find_and_act 按描述定位")

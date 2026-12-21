@@ -22,9 +22,9 @@
 | `click` | `selector`, `button?=left`, `click_count?=1`, `delay?=0`, `position?` | CSS 选择器精确点击（底层，永远可用） |
 | `click_xy` | `x`, `y`, `button?=left`, `click_count?=1`, `delay?=0` | 按视口坐标真实鼠标点击（move → down → up）；canvas/地图/视频/滑块等无 selector 目标，坐标取 `get_bounding_box` 中心，命中与否需事后核对 |
 | `click_text` | `text`, `exact` | 按文字内容点击 |
-| `click_by_id` | `id`(数字), `timeout?`, `text?` | 按 `get_interactive_elements` 清单 / `get_annotated_dom` 截图上的序号点击：三处按同一条规则取元素，编号指的是同一个元素。`text` 给清单里那一项的文字（非空字符串）时先核对是不是它——编号是清单里的位置，清单之后页面变了、编号挪了位，对不上就不动。真实鼠标点击（经 Playwright 的可操作性检查：被挡住、不可见、不可用时到点报原因；`timeout` 转给 Playwright）。页面不出帧时（少见）不等那套检查，按坐标发真实鼠标事件，结果里带 `note`，被挡住的照样报得出。`clicked` 是实际点中的元素。编号只对列出清单那一刻的页面有效，页面变了要重新取 |
+| `click_by_id` | `id`(数字), `timeout?`, `text?` | 按 `get_interactive_elements` 清单 / `get_annotated_dom` 截图上的序号点击：三处按同一条规则取元素，编号指的是同一个元素。`text` 给清单里那一项的文字（非空字符串；输入框自己的文字是空的，给它的占位文字 / label / aria-label / title 也算）时先核对是不是它——编号是清单里的位置，清单之后页面变了、编号挪了位，对不上就不动。真实鼠标点击（经 Playwright 的可操作性检查：被挡住、不可见、不可用时到点报原因；`timeout` 转给 Playwright）。页面不出帧时（少见）不等那套检查，按坐标发真实鼠标事件，结果里带 `note`，被挡住的照样报得出。`clicked` 是实际点中的元素。编号只对列出清单那一刻的页面有效，页面变了要重新取 |
 | `click_nth` | `selector`, `index?=0` | 点击 selector 匹配到的第 index 个元素（从 0 数） |
-| `find_and_act` | `description`, `act?=click`, `value?`, `timeout?` | 语义匹配（元素的文字 / label / aria-label / placeholder / title 多源评分，无需 selector）并执行 `act`：`click` / `fill`（带 `value`）/ `check` / `get_text`。在整个页面的可交互元素里找；描述写元素上能看到的文字就对得上——元素叫「登录」，写「登录」「登录按钮」「点击登录」都行。认不准就不动手：同分匹配到多个、或只是单个词碰巧对上时 `ok: false`，`error` 说为什么，`candidates` 列出候选（带 `id`、`text`、`selector`），用 `click_by_id`（带 `text`）或 `click`（带 `selector`）指认。动作落在匹配到的那个元素上——真实输入事件，元素有没有 selector 都行；`timeout` 转给 Playwright。页面不出帧时（少见）不等 Playwright 的可操作性检查，按坐标发真实输入，`action_result` 里带 `note`，被挡住的照样报得出。整页都对不上时 `all_elements` 列出清单的前 60 项；动作没做成时 `error` 是原因（被谁挡住、不可见……），`action_result` 是细节 |
+| `find_and_act` | `description`, `act?=click`, `value?`, `timeout?` | 语义匹配（元素的文字 / label / aria-label / placeholder / title 多源评分，无需 selector）并执行 `act`：`click` / `fill`（带 `value`）/ `check` / `get_text`。在整个页面的可交互元素里找；描述写元素上能看到的文字就对得上——元素叫「登录」，写「登录」「登录按钮」「点击登录」都行；动作相反的不算，页面上只有「添加好友」时「删除好友」是没找到，不会去点它。认不准就不动手：同分匹配到多个、或只是单个词碰巧对上时 `ok: false`，`error` 说为什么，`candidates` 列出候选（带 `id`、`text`、`selector`；`text` 是对得上的那段名字），用 `click_by_id`（`id` 加候选的 `text`）或 `click`（带 `selector`）指认。动作落在匹配到的那个元素上——真实输入事件，元素有没有 selector 都行；`timeout` 转给 Playwright。页面不出帧时（少见）不等 Playwright 的可操作性检查，按坐标发真实输入，`action_result` 里带 `note`，被挡住的照样报得出。整页都对不上时 `all_elements` 列出清单的前 60 项；动作没做成时 `error` 是原因（被谁挡住、不可见……），`action_result` 是细节 |
 
 ### 输入与表单
 
@@ -317,8 +317,9 @@ POST /shutdown        维护端点，实例门控：body 须带当前 instance_i
 名单在 `error` 里），`hint.possible_cause` / `hint.suggestion` 是给 AI 的原因与对策（超时类
 失败跟着报文里的线索走；目标没打开时按 Chromium 的错误码说原因——连接被拒、域名解析不了、
 证书有问题、被另一次导航顶替、目标是个文件——要检查的地址取自 `error`；其余按错误类型给；
-命令自己报的失败（没找到、认不准、参数不对）`possible_cause` 就是 `error` 那句；命令自己给了
-建议时 `suggestion` 用它的）。命令抛出异常时 `error` 是报错的首行（首行只是个
+命令自己报的失败（没找到、认不准、参数不对、无可用页面）`possible_cause` 就是 `error` 那句——
+不按关键词猜，报文里带着浏览器透传的线索或网络错误码时才跟着那条走；认不出类型的报错也是
+报错那句；命令自己给了建议时 `suggestion` 用它的）。命令抛出异常时 `error` 是报错的首行（首行只是个
 以冒号结尾的开头时接上下一行）；带 Call log 的 Playwright 报错再附最关键的一条线索（被哪个
 元素遮挡、不可见、未启用、还在等哪个元素、导航在等哪个加载阶段）。`hint.screenshot_base64`
 是尽力附上的视口截图：截图要等页面稳定、字体加载完，最多等 5 秒，等不到就不附。
@@ -346,7 +347,8 @@ browser-agent-client attach --probe <应用数据根目录下的文件夹>   # �
 browser-agent-client run '<命令数组的JSON | JSON文件路径>' --port 7788
                        # 执行命令批：入参直接是 [{"action": …}, …]，或单条 {"action": …}
                        # 标准输出 = POST /run 的应答（一份 JSON，一行，原样可解析）；check 同理回 /check 的应答。
-                       #   失败步骤的截图落成文件放在报告旁，应答里 hint.screenshot_path 是它的路径
+                       #   失败步骤的截图落成文件放在报告旁（跟着报告保留、报告清理时一并删），
+                       #   应答里 hint.screenshot_path 是它的路径
                        #   （应答里原是 hint.screenshot_base64）。起服务、摘要、报告路径、哪一步失败这些
                        #   过程信息走标准错误；退出码不变
                        # 不要包一层 {"commands": …}（那是 HTTP 请求体的形状）；带 BOM 的 JSON 文件也认（UTF-8 / UTF-16）

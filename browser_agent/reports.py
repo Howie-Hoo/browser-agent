@@ -9,6 +9,7 @@ MAX_REPORT_FILES 份，多的从旧的删起。
 from __future__ import annotations
 
 import os
+import re
 from datetime import datetime
 
 from .logs import service as _log   # 服务日志：stdout + 全生命周期日志文件（单点实现在 logs）
@@ -17,21 +18,27 @@ from .logs import service as _log   # 服务日志：stdout + 全生命周期日
 # 报告生成
 # ─────────────────────────────────────────────────────────
 MAX_REPORT_FILES = 200
+# 命令行给失败步骤落下的截图（client.report_for_output）：报告名加 _stepN。它跟着报告走
+_FAILURE_SHOT = re.compile(r"report_.+_\d{8}_\d{6}_step\d+\.png")
 
 
 def _cleanup_reports(out_dir: str, max_files: int = MAX_REPORT_FILES):
-    """清理旧报告文件，保留最新的 max_files 个。"""
+    """清理旧报告文件，保留最新的 max_files 个。失败截图（report_<名>_stepN.png）跟着它的报告走：
+    报告不在了——被这个上限清掉，或调用方没留报告——就一并删掉，否则只增不减。"""
     try:
         files = sorted(
             [f for f in os.listdir(out_dir) if f.endswith('.md')],
             key=lambda f: os.path.getmtime(os.path.join(out_dir, f))
         )
-        if len(files) > max_files:
-            for f in files[:len(files) - max_files]:
-                try:
-                    os.remove(os.path.join(out_dir, f))
-                except OSError:
-                    pass
+        cut = max(0, len(files) - max_files)
+        kept = {os.path.splitext(f)[0] for f in files[cut:]}
+        doomed = files[:cut] + [f for f in os.listdir(out_dir)
+                                if _FAILURE_SHOT.fullmatch(f) and f.rsplit("_step", 1)[0] not in kept]
+        for f in doomed:
+            try:
+                os.remove(os.path.join(out_dir, f))
+            except OSError:
+                pass
     except Exception:
         pass
 
