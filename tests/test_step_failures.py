@@ -17,6 +17,7 @@ import pytest
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
+import fake_browser  # noqa: E402
 from browser_agent import batch_macros, executor, timeouts  # noqa: E402
 from browser_agent.executor import _selector_text  # noqa: E402
 from browser_harness import actions, run_batch, wired  # noqa: E402
@@ -286,7 +287,9 @@ def test_a_navigation_timeout_reaches_the_caller_with_its_reason(monkeypatch):
     # 慢再放宽 timeout
     for advice in ("先 wait_for", "ERR_ABORTED", "domcontentloaded", "timeout"):
         assert advice in hint["suggestion"], advice
-    assert report["steps"][0]["duration_ms"] >= STEP_TIMEOUT + 30
+    # 等到 timeout 过后才报（不是一进命令就失败），也没等到步骤时限。Windows 上 Python ≤ 3.12 的
+    # 时钟分辨率约 15.6 毫秒，sleep 会早醒一个刻度：下限留出这个余量
+    assert STEP_TIMEOUT - 20 <= report["steps"][0]["duration_ms"] < STEP_TIMEOUT + BUFFER
     assert seen == [(SLOW_URL, "networkidle", STEP_TIMEOUT)]
 
 
@@ -502,6 +505,135 @@ def test_the_failure_hint_stays_generic_when_the_error_carries_no_clue(monkeypat
     _stub_command(proxy, "click", hang_if=lambda s: True)
     step_timeout = run_batch([_times_out(action="click", selector="#nope")])["steps"][0]["hint"]
     assert step_timeout["possible_cause"] == "选择器失效或页面尚未完成加载"
+
+
+def test_a_target_that_cannot_be_reached_names_the_target_and_why(monkeypatch):
+    """navigate 打不开目标：原因按错误码说；让人去检查的是报文点名的目标地址——页面当前停着的
+    地址是上一页（或浏览器的错误页），不是打不开的那个，不该出现在对策里。"""
+    state, proxy, page = _opened(monkeypatch)
+    page.unreachable = ("http://dead.example/",)
+    step = run_batch([{"action": "navigate", "url": "http://dead.example/"}])["steps"][0]
+    assert step["error"] == "net::ERR_CONNECTION_REFUSED at http://dead.example/"
+    assert step["hint"]["possible_cause"] == "目标端口上没有服务在听：服务没启动，或端口 / 协议头写错了（https 的地址写成了 http）"
+    assert step["hint"]["suggestion"] == "确认 http://dead.example/ 的服务已经启动、端口与协议头没写错"
+    assert step["hint"]["current_url"] == PAGE_URL and PAGE_URL not in step["hint"]["suggestion"]
+
+
+@pytest.mark.parametrize("error, cause, advice", [
+    ("Page.goto: net::ERR_ABORTED at http://target.example/slow", "这次导航被中止", "get_url"),
+    ("Page.goto: Download is starting", "目标地址返回的是文件", "wait_for_download"),
+    ("Page.goto: net::ERR_NAME_NOT_RESOLVED at http://nope.invalid/", "域名解析不了", "http://nope.invalid/"),
+])
+def test_other_navigation_failures_get_their_own_cause(monkeypatch, error, cause, advice):
+    state, proxy, page = _opened(monkeypatch)
+
+    async def goto(self, url, **kwargs):
+        raise RuntimeError(error)
+
+    monkeypatch.setattr(fake_browser.Page, "goto", goto)
+    hint = run_batch([{"action": "navigate", "url": "http://nope.invalid/"}])["steps"][0]["hint"]
+    assert hint["possible_cause"].startswith(cause) and advice in hint["suggestion"]
+    assert "网络连接失败" not in hint["possible_cause"] and "未知错误" not in hint["possible_cause"]
+
+
+# ── fill_form：有字段没填上 ─────────────────────────────────────────
+
+class _Field:
+    """表单里的一个字段（替身定位器）：读得出标签与类型；error 给了就对它做的动作抛这个错。"""
+    def __init__(self, tag="input", kind="text", error=None):
+        self.tag, self.kind, self.error, self.done, self.kws = tag, kind, error, [], []
+        self.first = self
+
+    async def wait_for(self, state, **kw):
+        await self._act(f"wait_for:{state}", kw)
+
+    async def evaluate(self, script, *args):
+        return [self.tag, self.kind]
+
+    async def _act(self, name, kw, *args):
+        self.kws.append(kw)
+        if self.error is not None:
+            raise self.error
+        self.done.append((name, *args))
+
+    async def fill(self, value, **kw):
+        await self._act("fill", kw, value)
+
+    async def select_option(self, value, **kw):
+        await self._act("select_option", kw, value)
+
+    async def check(self, **kw):
+        await self._act("check", kw)
+
+    async def uncheck(self, **kw):
+        await self._act("uncheck", kw)
+
+
+def _form(page, **fields):
+    """页面上这些选择器（#名字）对应的字段。"""
+    page.locator = lambda selector: fields[selector.lstrip("#")]
+
+
+def test_a_field_that_cannot_be_filled_names_itself_and_why(monkeypatch):
+    """fill_form 有字段填不上：步骤的 error 说是哪个字段、为什么（Playwright 的线索），提示跟着
+    线索走；能填的照填，results 里逐个记成败。"""
+    state, proxy, page = _opened(monkeypatch)
+    invisible = RuntimeError('Locator.wait_for: Timeout 30000ms exceeded.\nCall log:\n  - waiting for locator("#gone")\n'
+                             '    - waiting for element to be visible\n      - element is not visible\n')
+    _form(page, ok=_Field(), gone=_Field(error=invisible))
+    step = run_batch([{"action": "fill_form", "fields": {"#ok": "a", "#gone": "b"}}])["steps"][0]
+    reason = "Locator.wait_for: Timeout 30000ms exceeded. — element is not visible"
+    assert step["ok"] is False and step["error"] == f"#gone: {reason}"
+    assert step["hint"]["possible_cause"] == "元素在页面上，但不可见"
+    assert step["hint"]["suggestion"].startswith("有字段没填上") and "只重填这几个字段" in step["hint"]["suggestion"]
+    assert step["data"]["results"] == [{"selector": "#ok", "ok": True},
+                                       {"selector": "#gone", "ok": False, "error": reason}]
+
+
+def test_fill_form_keeps_filling_and_picks_the_right_action_for_each_field(monkeypatch):
+    state, proxy, page = _opened(monkeypatch)
+    text, select, agree, other = _Field(), _Field(tag="select"), _Field(kind="checkbox"), _Field(kind="radio")
+    _form(page, text=text, select=select, agree=agree, other=other)
+    step = run_batch([{"action": "fill_form", "fields": {"#text": "a", "#select": "sh", "#agree": True,
+                                                         "#other": False}}])["steps"][0]
+    assert step["ok"] is True and step["data"]["ok"] is True and "error" not in step["data"]
+    assert (text.done, select.done, agree.done, other.done) == (
+        [("wait_for:attached",), ("fill", "a")], [("wait_for:attached",), ("select_option", "sh")],
+        [("wait_for:attached",), ("check",)], [("wait_for:attached",), ("uncheck",)])
+    assert all(field.kws == [{}, {}] for field in (text, select, agree, other))   # 不带 timeout：沿用 Playwright 的缺省
+
+
+def test_the_fill_form_timeout_is_each_fields_own_wait(monkeypatch):
+    """带了 timeout：每个字段各转一次给 Playwright，步骤时限按字段数累加——三个字段都要等，
+    也轮得到 Playwright 自己报原因，不是整条命令到点变成一句「操作超时」。"""
+    state, proxy, page = _opened(monkeypatch)
+    text, gone, other = _Field(), _Field(error=RuntimeError("boom")), _Field()
+    _form(page, text=text, gone=gone, other=other)
+    report = run_batch([{"action": "fill_form", "timeout": 2500, "fields": {"#text": "a", "#gone": "b", "#other": "c"}}])
+    step = report["steps"][0]
+    assert step["ok"] is False and step["error"] == "#gone: boom"
+    assert step["data"]["results"][0]["ok"] and text.done == [("wait_for:attached",), ("fill", "a")]
+    assert other.done == [("wait_for:attached",), ("fill", "c")] and gone.done == []
+    waited, acted = {"timeout": 2500}, {"timeout": 2500}
+    assert text.kws == other.kws == [waited, acted] and gone.kws == [waited]   # 等出现与动作各一次；没等到就停
+
+
+def test_a_malformed_fill_form_timeout_touches_no_field(monkeypatch):
+    state, proxy, page = _opened(monkeypatch)
+    text = _Field()
+    _form(page, text=text)
+    report = run_batch([{"action": "fill_form", "timeout": "1500", "fields": {"#text": "a"}}])
+    assert report["steps"][0]["error"] == "timeout 需为正数（毫秒）" and text.done == []
+
+
+@pytest.mark.parametrize("fields", [
+    [{"selector": "#a", "value": "x"}], "#a", ["#a"], {"": "x"}],
+    ids=["数组", "字符串", "选择器数组", "空选择器"])
+def test_fields_written_as_something_else_is_refused_in_one_line(monkeypatch, fields):
+    state, proxy, page = _opened(monkeypatch)
+    step = run_batch([{"action": "fill_form", "fields": fields}])["steps"][0]
+    assert step["ok"] is False and step["error"] == "fields 需为 {selector: value} 字典"
+    assert step["hint"]["suggestion"] == '例如 {"#phone": "13800138000", "#pwd": "secret"}'
 
 
 # ── 命令抛异常之后的记账 ────────────────────────────────────────────

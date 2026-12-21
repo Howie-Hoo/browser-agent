@@ -40,8 +40,31 @@ class _LocatorStub:
         self._page.record("locator.nth.click", kw)
 
 
+class _ElementStub:
+    """替身元素句柄（按编号取到的那个）：动作记到页的那份清单上。"""
+    def __init__(self, page: "_PlaywrightStub") -> None:
+        self._page = page
+
+    async def evaluate(self, script) -> dict:
+        return {"tag": "button", "text": "确定", "id_attr": None, "classes": "", "type": None,
+                "ariaLabel": None}
+
+    async def click(self, **kw) -> None:
+        self._page.record("element.click", kw)
+
+    async def fill(self, value, **kw) -> None:
+        self._page.record("element.fill", kw)
+
+    async def check(self, **kw) -> None:
+        self._page.record("element.check", kw)
+
+    async def dispose(self) -> None:
+        pass
+
+
 class _PlaywrightStub:
     """替身页：记下命令最终调到的 Playwright 方法与关键字参数。"""
+    url = "http://x/"
 
     def __init__(self) -> None:
         self.calls: list[tuple[str, dict]] = []
@@ -76,6 +99,12 @@ class _PlaywrightStub:
 
     async def goto(self, url, **kw) -> None:
         self.record("goto", kw)
+
+    async def evaluate(self, script, *args):
+        return [{"id": 1, "type": "button", "text": "确定"}]      # 可交互元素清单：描述「确定」命中 1 号
+
+    async def evaluate_handle(self, script, index):
+        return _ElementStub(self)
 
     async def title(self) -> str:
         return "标题"
@@ -127,11 +156,13 @@ def test_a_command_name_that_is_not_a_string_is_still_an_unknown_command(action)
     assert res["success"] is False and f"未知命令: '{action}'。支持: [" in res["error"]
 
 
-# ── navigate 与交互命令的 timeout ──────────────────────────────
+# ── navigate 与交互命令的 timeout（按编号 / 语义点击把它转给取到的那个元素）────────
 
 _COMMANDS = {
     "navigate": {"url": "http://x/"},
     "click": {"selector": "#a"},
+    "click_by_id": {"id": 1},
+    "find_and_act": {"description": "确定"},
     "click_text": {"text": "确定"},
     "click_nth": {"selector": "#a", "index": 1},
     "type": {"selector": "#a", "text": "x"},
@@ -163,7 +194,10 @@ def test_commands_that_own_a_timeout_hand_it_to_playwright_only_when_given(actio
 
 
 @pytest.mark.parametrize("command", [{"action": "click", "selector": "#a"},
-                                     {"action": "navigate", "url": "http://x/"}], ids=["click", "navigate"])
+                                     {"action": "navigate", "url": "http://x/"},
+                                     {"action": "click_by_id", "id": 1},
+                                     {"action": "find_and_act", "description": "确定"}],
+                         ids=["click", "navigate", "click_by_id", "find_and_act"])
 @pytest.mark.parametrize("timeout", [0, -5, "5000", True, [5000]])
 def test_a_malformed_timeout_is_reported_in_one_line(command, timeout):
     page = _PlaywrightStub()

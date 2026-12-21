@@ -3,9 +3,15 @@
 给「真实 BrowserProxy + 真实运行态 + 真实执行器」的单测用：底下不碰 Playwright
 （conftest 禁止单测起真的 driver）。接口与真实对象被调用到的那一部分一致——
 注册页面时挂监听、设超时；命令会 goto / title / evaluate；收养会读页面的前台状态。
+页面上的可交互元素是一份清单（Page.set_elements）：列清单、标注、按编号取元素这三段脚本
+按脚本本身认（proxy_dom 里的常量），取到的元素是 Element（假句柄，能 click / fill / check）。
 """
 import asyncio
+from types import SimpleNamespace
+
 import playwright.async_api
+
+from browser_agent import proxy_act, proxy_dom
 
 
 class Page:
@@ -27,6 +33,14 @@ class Page:
         self.visible_text = ""        # 页面上能找到的文字（get_by_text 据此数个数，自愈路径用）
         self.unreachable = ()         # goto 到这些地址时抛错（导航失败的场景）
         self.title_hangs = False      # title() 永不返回（页面卡住的场景）
+        self.elements = []            # 页面上渲染出来的可交互元素（set_elements 给的那一份）
+        self.listing_override = None  # 清单脚本改为回这一份（列出清单之后页面变了、清单已经过时的情景）
+        self.listings = 0             # 清单脚本被执行了几回
+        self.actions = []             # 对元素做过的动作：[(元素, 动作名, 位置参数, 关键字参数)]
+        self.handles = []            # 按编号交出去过的元素句柄
+        self.frames_running = True   # 页面现在出不出帧（不出帧时按编号 / 语义操作走「不等稳定」的那条路）
+        self.mouse_clicks = []       # 按坐标发过的真实鼠标点击：[(x, y)]
+        self.typed = []              # 键盘插进去过的文字
 
     async def goto(self, url, wait_until=None, timeout=None):
         if url in self.unreachable:
@@ -49,6 +63,15 @@ class Page:
         return TextLocator(self, text)
 
     async def evaluate(self, script, *args):
+        if script == proxy_act._FRAMES_RUNNING_JS:
+            return self.frames_running
+        if script == proxy_dom.INTERACTIVE_ELEMENTS_JS:
+            self.listings += 1
+            return [dict(entry) for entry in (self.listing_override or self._listing())[:args[0]]]
+        if script == proxy_dom.ANNOTATED_DOM_JS:
+            return [{"id": e["id"], "tag": e["type"].split("[")[0], "text": e["text"]} for e in self._listing()]
+        if "__ai_anno_box" in script:
+            return None               # 标注画完之后的清理
         if script.startswith("ping: "):
             return script              # 把脚本原样回出来：测试据此看到模板替换后的文本
         if "visibilityState" in script:
@@ -56,6 +79,54 @@ class Page:
                 raise RuntimeError("Execution context was destroyed")
             return {"visible": self.state[0], "focused": self.state[1]}
         raise AssertionError(f"测试没打算让页面执行脚本: {script[:60]}")
+
+    async def mouse_click(self, x, y):
+        self.mouse_clicks.append((x, y))
+
+    async def insert_text(self, text):
+        self.typed.append(text)
+
+    @property
+    def mouse(self):
+        return SimpleNamespace(click=self.mouse_click)
+
+    @property
+    def keyboard(self):
+        return SimpleNamespace(insert_text=self.insert_text)
+
+    async def evaluate_handle(self, script, index):
+        """按编号取元素：清单里这个编号上有元素就是它（假句柄），没有就是一个「空句柄」。"""
+        assert script == proxy_dom.ELEMENT_AT_JS, "测试没打算让页面执行这段脚本"
+        if isinstance(index, int) and 1 <= index <= len(self.elements):
+            element = self.elements[index - 1]
+            handle = Element(self, self._desc(element))
+            handle.error = element.get("error")
+            for name in ("point", "fill_prep", "checkable", "checked"):    # 用例对检查脚本答案的设定
+                if name in element:
+                    setattr(handle, name, element[name])
+        else:
+            handle = NullHandle()
+        self.handles.append(handle)
+        return handle
+
+    def set_elements(self, *elements: dict) -> None:
+        """页面上的可交互元素（文档顺序）：每项写 tag、text，可再写 id / type / cls 与匹配源字段
+        （placeholder / ariaLabel / title / label / name / testid / href）。"""
+        self.elements = [dict(e) for e in elements]
+
+    def _listing(self) -> list:
+        return [self._entry(e, i) for i, e in enumerate(self.elements)]
+
+    def _entry(self, e: dict, index: int) -> dict:
+        tag, kind = e.get("tag", "button"), e.get("type")
+        selector = (f"#{e['id']}" if e.get("id") else f"[name=\"{e['name']}\"]" if e.get("name") else None)
+        return {"id": index + 1, "type": f"{tag}[{kind}]" if kind else tag, "text": e.get("text", ""),
+                "placeholder": e.get("placeholder"), "ariaLabel": e.get("ariaLabel"), "title": e.get("title"),
+                "label": e.get("label"), "selector": e.get("selector", selector), "href": e.get("href")}
+
+    def _desc(self, e: dict) -> dict:
+        return {"tag": e.get("tag", "button"), "text": e.get("text", ""), "id_attr": e.get("id"),
+                "classes": e.get("cls", ""), "type": e.get("type"), "ariaLabel": e.get("ariaLabel")}
 
     async def bring_to_front(self):
         self.front += 1
@@ -100,6 +171,59 @@ class Page:
     async def unroute(self, pattern):
         if pattern in self.routes:
             self.routes.remove(pattern)
+
+
+class Element:
+    """页面上一个元素的假句柄（按编号取到的那个）：能 click / fill / check，动作记到页面的
+    actions 上；error 给一个异常时动作抛它（被遮罩挡住、元素已经不在了……的情景）。"""
+
+    def __init__(self, page, desc):
+        self.page, self.desc, self.error, self.disposed = page, desc, None, False
+        # 页面不出帧时那套检查脚本的答案：点得到（给出主视口坐标）/ 可以填 / 是不是复选框、勾没勾
+        self.point = {"x": 10.0, "y": 20.0}
+        self.fill_prep = {"ready": True}
+        self.checkable, self.checked = True, False
+        self.checks = 0                     # 不出帧时被检查过几回
+
+    async def evaluate(self, script, *args):
+        answers = {proxy_dom.ELEMENT_DESC_JS: lambda: dict(self.desc),
+                   proxy_act._ELEMENT_POINT_JS: lambda: dict(self.point),
+                   proxy_act._FILL_PREP_JS: lambda: dict(self.fill_prep),
+                   proxy_act._CHECKABLE_JS: lambda: self.checkable,
+                   proxy_act._CHECKED_JS: lambda: self.checked}
+        assert script in answers, "测试没打算在元素上执行这段脚本"
+        if script is not proxy_dom.ELEMENT_DESC_JS:
+            self.checks += 1
+        return answers[script]()
+
+    async def _act(self, name, *args, **kwargs):
+        self.page.actions.append((self, name, args, kwargs))
+        if self.error is not None:
+            raise self.error
+
+    async def click(self, **kwargs):
+        await self._act("click", **kwargs)
+
+    async def fill(self, value, **kwargs):
+        await self._act("fill", value, **kwargs)
+
+    async def check(self, **kwargs):
+        await self._act("check", **kwargs)
+
+    async def dispose(self):
+        self.disposed = True
+
+
+class NullHandle:
+    """编号上没有元素：读描述得到 None。"""
+
+    disposed = False
+
+    async def evaluate(self, script, *args):
+        return None
+
+    async def dispose(self):
+        self.disposed = True
 
 
 class Request:

@@ -8,7 +8,7 @@
 
 | 命令 | 参数 | 说明 |
 | --- | --- | --- |
-| `navigate` | `url?`, `wait_until?=networkidle`, `timeout?` | 导航到 URL（不给 `url` 则去 `base_url`；相对路径按 `base_url` 拼接），自动附加 page_summary。`timeout`（毫秒）是最多等到 `wait_until` 指定的加载阶段多久，转给 Playwright；不带时是它的缺省超时（配置项 `timeout`，缺省 30 秒）。到点超时，`error` 注明在等哪个加载阶段。`networkidle` 要求 500ms 内没有网络请求：长轮询、请求一个接一个的页面等不到它——这类页面写 `domcontentloaded`，再用 `wait_for` / `smart_wait` 等具体内容；页面本身加载得慢就带上更大的 `timeout`。超时只是不再等，页面里那次导航还在继续：先 `wait_for` 等页面上的内容——文档还没回来时 3 秒内再 `navigate` 同一地址会被中止（`net::ERR_ABORTED`），更晚的重试则从头加载 |
+| `navigate` | `url?`, `wait_until?=networkidle`, `timeout?` | 导航到 URL（不给 `url` 则去 `base_url`；相对路径按 `base_url` 拼接），自动附加 page_summary。`timeout`（毫秒）是最多等到 `wait_until` 指定的加载阶段多久，转给 Playwright；不带时是它的缺省超时（配置项 `timeout`，缺省 30 秒）。到点超时，`error` 注明在等哪个加载阶段。`networkidle` 要求 500ms 内没有网络请求：长轮询、请求一个接一个的页面等不到它——这类页面写 `domcontentloaded`，再用 `wait_for` / `smart_wait` 等具体内容；页面本身加载得慢就带上更大的 `timeout`。超时只是不再等，页面里那次导航还在继续：先 `wait_for` 等页面上的内容——文档还没回来时 3 秒内再 `navigate` 同一地址会被中止（`net::ERR_ABORTED`），更晚的重试则从头加载。目标打不开时（连接被拒、域名解析不了、证书有问题、被另一次导航顶替、目标是个文件）`error` 带浏览器的错误码，`hint` 按它说原因与对策，要检查的地址就是 `error` 里点名的那个 |
 | `reload` | `wait_until?=networkidle` | 刷新页面 |
 | `go_back` | `wait_until?="load"` | 后退一页；无历史时 `went_back: false` 如实回报（不报错） |
 | `get_title` | — | 页面 title |
@@ -22,9 +22,9 @@
 | `click` | `selector`, `button?=left`, `click_count?=1`, `delay?=0`, `position?` | CSS 选择器精确点击（底层，永远可用） |
 | `click_xy` | `x`, `y`, `button?=left`, `click_count?=1`, `delay?=0` | 按视口坐标真实鼠标点击（move → down → up）；canvas/地图/视频/滑块等无 selector 目标，坐标取 `get_bounding_box` 中心，命中与否需事后核对 |
 | `click_text` | `text`, `exact` | 按文字内容点击 |
-| `click_by_id` | `id`(数字) | 按 get_annotated_dom 序号点击 |
+| `click_by_id` | `id`(数字), `timeout?`, `text?` | 按 `get_interactive_elements` 清单 / `get_annotated_dom` 截图上的序号点击：三处按同一条规则取元素，编号指的是同一个元素。`text` 给清单里那一项的文字（非空字符串）时先核对是不是它——编号是清单里的位置，清单之后页面变了、编号挪了位，对不上就不动。真实鼠标点击（经 Playwright 的可操作性检查：被挡住、不可见、不可用时到点报原因；`timeout` 转给 Playwright）。页面不出帧时（后台标签页就是这样）不等那套检查，按坐标发真实鼠标事件，结果里带 `note`，被挡住的照样报得出。`clicked` 是实际点中的元素。编号只对列出清单那一刻的页面有效，页面变了要重新取 |
 | `click_nth` | `selector`, `index?=0` | 点击 selector 匹配到的第 index 个元素（从 0 数） |
-| `find_and_act` | `description`, `act?=click`, `value?` | 语义匹配（无需 selector） |
+| `find_and_act` | `description`, `act?=click`, `value?`, `timeout?` | 语义匹配（文字 / label / aria-label / placeholder / title 多源评分，无需 selector）并执行 `act`：`click` / `fill`（带 `value`）/ `check` / `get_text`。动作落在匹配到的那个元素上——真实输入事件，元素有没有 selector 都行；`timeout` 转给 Playwright。页面不出帧时（后台标签页）不等 Playwright 的可操作性检查，按坐标发真实输入，`action_result` 里带 `note`，被挡住的照样报得出。没匹配到时 `all_elements` 列出清单；低置信度匹配（<30%）在 `ai_hint` 里提醒；动作没做成时 `error` 是原因（被谁挡住、不可见……），`action_result` 是细节 |
 
 ### 输入与表单
 
@@ -34,7 +34,7 @@
 | `type` | `selector`, `text`, `delay?=0`, `clear_first?=true` | 逐字输入（`clear_first: false` 时接着已有的内容输入） |
 | `clear` | `selector` | 清空输入框 |
 | `press_key` | `key`, `selector?` | 按键（Playwright 键名，如 `Enter` / `Escape` / `Control+a`）；给 `selector` 时先聚焦该元素再按 |
-| `fill_form` | `fields`({selector: value}) | 批量填表 |
+| `fill_form` | `fields`({selector: value}), `timeout?` | 批量填表（下拉框选值，复选 / 单选按真值勾选）。`timeout`（毫秒）逐个转给 Playwright——每个字段等它出现、做动作各最多这么久（通常只用到其中一段），步骤时限是它乘字段数再加 8 秒。字段很多时步骤时限跟着变长：命令行客户端一次请求最多等 120 秒，Python API 给 `BrowserAgentClient(timeout=…)` 放宽。能填的都填；有字段没填上时 `ok: false`，`error` 列出是哪几个、为什么（带 Playwright 的线索），`results` 逐个记成败 |
 | `form_analyze` | `form_selector?=form` | 分析表单结构，返回 fill_guide |
 | `select` | `selector`, `value/label/index` | 下拉选择 |
 | `check` / `uncheck` | `selector`（`check` 另有 `force?`） | 勾选 / 取消勾选复选框 |
@@ -68,8 +68,8 @@
 | 命令 | 参数 | 说明 |
 | --- | --- | --- |
 | `get_a11y_tree` | `root_selector`, `interesting_only` | 无障碍语义树（SPA 首选） |
-| `get_interactive_elements` | `limit` | 可交互元素清单 |
-| `get_annotated_dom` | — | 可交互元素标注截图 |
+| `get_interactive_elements` | `limit?=50` | 可交互元素清单（当前渲染出来的链接、按钮、输入框、下拉框与 role=button / link / tab / menuitem）。每项的 `id` 是它的序号，与 `get_annotated_dom` 的标注号、`click_by_id` 的编号是同一个；`selector` 是最可靠的选择器推荐，没有就为 null（用 `find_and_act` 或 `click_by_id`）。编号只对列出清单那一刻的页面有效 |
+| `get_annotated_dom` | — | 可交互元素标注截图；`elements` 里的 `id` 就是图上标的编号，与 `get_interactive_elements` 一致 |
 | `extract` | `schema`, `wait_timeout` | 多框架结构化提取 |
 | `snapshot_dom` / `get_dom_diff` | `get_dom_diff` 带 `snapshot` | DOM 快照；`get_dom_diff` 把 `snapshot_dom` 返回的快照与当前 DOM 对比，给出变化 |
 
@@ -149,12 +149,12 @@ profile 机制与项目接入写法见 [`SKILL.md`](../SKILL.md)「认证会话�
 | 命令 | 参数 | 说明 |
 | --- | --- | --- |
 | `save_profile` | `name`, `include_auth?` | 把当前活跃 context 的 storage_state 落盘为命名 profile（保留旧 auth 规则） |
-| `load_profile` | `name`, `into?="new"`, `navigate?=true` | 加载登录态；`into="new"`（推荐，原子注入）建隔离 context 并把操作目标切到它的新页上（`navigate: false` 则停在空白页），`into="current"` 注入当前页。`into="new"` 建的 context 以 profile 名为键（`profile::<名字>`），不随会话关闭；它那一页在没有会话把它当操作目标之后由页级空闲回收关闭 |
+| `load_profile` | `name`, `into?="new"`, `navigate?=true` | 加载登录态；`into="new"`（推荐，原子注入）建隔离 context 并把操作目标切到它的新页上（`navigate: false` 则停在空白页），`into="current"` 注入当前页。`into="new"` 建的 context 以 profile 名为键（`profile::<名字>`），不随会话关闭；它那一页在没有会话把它当操作目标之后由页级空闲回收关闭。要导航且 profile 有 `auth.origin` 时结果带 `navigated`：`false` 是登录态注入了、但 origin 没打开，`navigation_error` 是原因 |
 | `has_profile` | `name` | 查询 profile 是否存在 |
 | `list_profiles` | — | 列出所有 profile 元数据（**绝不返回 token 内容**） |
 | `delete_profile` | `name` | 删除 profile |
-| `check_auth` | `name?` | 按 `auth.check` 判定登录态是否有效（不给 name 则查当前活跃 profile） |
-| `ensure_auth` | `name?`, `login_commands?` | `name` 是已有的 profile 时：按它的 `auth.check` 判定，有效就复用并把操作目标切到它的页上；失效就在 profile 自己的隔离 context 里执行 `login_commands`（任意命令序列）→ 再判定 → 通过则落盘。profile 不存在、文件读不出来、或没有 `auth.check` 时直接失败、什么都不执行（判不了登录态）：新登录态在登录后用 `save_profile` 存，判定规则写进 profile 文件的 `auth.check`。不给 `name` 时只在当前页上执行 `login_commands` |
+| `check_auth` | `name?` | 按 `auth.check` 判定登录态是否有效（不给 name 则查当前活跃 profile）。规则要读页面（`js` / `url_pattern`）而 profile 的 `origin` 打不开时判不了：`ok: false`、`authenticated: null`、`error` 说打不开的原因（不是登录态失效）；`cookie_exists` 不读页面，照常判定 |
+| `ensure_auth` | `name?`, `login_commands?` | `name` 是已有的 profile 时：按它的 `auth.check` 判定，有效就复用并把操作目标切到它的页上；失效就在 profile 自己的隔离 context 里执行 `login_commands`（任意命令序列）→ 再判定 → 通过则落盘。profile 不存在、文件读不出来、或没有 `auth.check` 时直接失败、什么都不执行（判不了登录态）：新登录态在登录后用 `save_profile` 存，判定规则写进 profile 文件的 `auth.check`。不给 `name` 时只在当前页上执行 `login_commands`。登录命令一条没做成就停：`result` 是 `login_failed`，`error` 说是第几条、为什么，`steps` 是每条登录命令的成败（每条的时限与命令批里的同一条规则）；登录命令都成功了但没通过判定是 `unauthenticated`，`origin` 打不开判不了是 `check_failed`，登录了但 profile 没存上是 `save_failed`。作为命令放进命令批时整条受步骤时限约束（缺省 38 秒），流程长就走 `POST /auth/ensure` 或给它带 `timeout` |
 
 ### 站点经验（site-patterns）
 
@@ -216,7 +216,7 @@ CLI 等价：`browser-agent-client find-url [关键词…] [--only …] [--brows
 | `comment` | 步骤备注 |
 | `max_response_chars` | 限制响应大小（防上下文爆炸） |
 | `if_error_then` | 步骤失败后执行的备用命令链（命令报失败、步骤超时都算），每个降级命令至少限 30 秒（时限同主循环那一步的规则，见 `timeout`）；全部成功时原步骤的失败不计入批的 `errors`，批仍可 `ok`；没有全部成功时这一步算失败 |
-| `timeout` | 命令超时（毫秒），须为正数。不带它：步骤时限只做兜底，缺省配置下是 38 秒（`wait_for` 68 秒）——Playwright 的缺省超时（配置项 `timeout`，缺省 30 秒）先到点，由它报失败，`error` 带原因（被哪个元素遮挡、不可见、未启用、还在等哪个元素、导航在等哪个加载阶段）。带了它：`navigate` / `wait_for` / `wait_for_text` / `smart_wait` / `watch_for_change` / `wait_for_stable` 与交互命令（`click` / `click_text` / `click_nth` / `type` / `fill` / `clear` / `select` / `check` / `uncheck` / `hover`）的步骤时限是其值加 8 秒，其余命令的步骤时限就是它。`navigate` 与交互命令的 `timeout` 转给 Playwright，到点同样带原因。写坏了的（不是正数）命令不执行，报「timeout 需为正数（毫秒）」 |
+| `timeout` | 命令超时（毫秒），须为正数。不带它：步骤时限只做兜底，缺省配置下是 38 秒（`wait_for` 68 秒）——Playwright 的缺省超时（配置项 `timeout`，缺省 30 秒）先到点，由它报失败，`error` 带原因（被哪个元素遮挡、不可见、未启用、还在等哪个元素、导航在等哪个加载阶段）。带了它：`navigate` / `wait_for` / `wait_for_text` / `smart_wait` / `watch_for_change` / `wait_for_stable` 与交互命令（`click` / `click_text` / `click_nth` / `click_by_id` / `find_and_act` / `type` / `fill` / `clear` / `select` / `check` / `uncheck` / `hover`）的步骤时限是其值加 8 秒，其余命令的步骤时限就是它。`navigate` 与交互命令的 `timeout` 转给 Playwright，到点同样带原因；`fill_form` 的 `timeout` 逐个字段转给 Playwright，步骤时限是它乘字段数再加 8 秒。写坏了的（不是正数）命令不执行，报「timeout 需为正数（毫秒）」 |
 
 `stop_on_error`、`if_error_then`、`comment` 对两个批级宏指令同样生效；`timeout` 与
 `max_response_chars` 不作用于宏指令本身。`if_error_then` 链里的降级命令只认 `comment`；
@@ -311,8 +311,10 @@ POST /shutdown        维护端点，实例门控：body 须带当前 instance_i
 命令失败时，步骤记录除 `error` 外还带命令自己给出的细节（`data`：如 `adopt_tab` 的
 候选清单 `candidates` / `tabs`；未知命令时有相近的命令就在 `ai_hint` 里列出来，完整的支持
 名单在 `error` 里），`hint.possible_cause` / `hint.suggestion` 是给 AI 的原因与对策（超时类
-失败跟着报文里的线索走，其余按错误类型给；命令自己给了建议时 `suggestion` 用它的）。命令
-抛出异常时 `error` 是报错的首行；带 Call log 的 Playwright 报错再附最关键的一条线索（被哪个
+失败跟着报文里的线索走；目标没打开时按 Chromium 的错误码说原因——连接被拒、域名解析不了、
+证书有问题、被另一次导航顶替、目标是个文件——要检查的地址取自 `error`；其余按错误类型给；
+命令自己给了建议时 `suggestion` 用它的）。命令抛出异常时 `error` 是报错的首行（首行只是个
+以冒号结尾的开头时接上下一行）；带 Call log 的 Playwright 报错再附最关键的一条线索（被哪个
 元素遮挡、不可见、未启用、还在等哪个元素、导航在等哪个加载阶段）。`hint.screenshot_base64`
 是尽力附上的视口截图：截图要等页面稳定、字体加载完，最多等 5 秒，等不到就不附。
 

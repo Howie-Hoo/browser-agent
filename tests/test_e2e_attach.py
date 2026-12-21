@@ -206,6 +206,19 @@ def test_user_session_full_flow(svc, pages):
     svc.post("/session/stop", {"session_id": "att-flow"})
 
 
+def test_a_page_that_stops_producing_frames_is_still_clickable(svc, pages):
+    """attach 模式下操作目标常在后台：页面不出帧时真实点击不等 Playwright 的稳定检查（它靠动画帧），
+    按坐标发鼠标事件——点得到，也说明走了这条路。"""
+    r = svc.run([
+        {"action": "navigate", "url": pages},
+        {"action": "eval_js", "script": "window.requestAnimationFrame = () => 0; 1"},
+        {"action": "find_and_act", "description": "计数", "act": "click", "timeout": 10000},
+        {"action": "get_text", "selector": "#count"},
+    ], sid="att-frames")
+    assert r["ok"], [s.get("error") for s in r["steps"] if not s["ok"]]
+    assert ok_step(r, 2)["action_result"]["note"].startswith("页面当前不出帧") and ok_step(r, 3)["text"] == "1"
+
+
 # ── 守卫：用户上下文拒绝清除 ───────────────────────────────
 
 def test_guards_in_user_context(svc, pages):

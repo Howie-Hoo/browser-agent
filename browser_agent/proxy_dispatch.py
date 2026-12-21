@@ -33,10 +33,10 @@ def _unknown_command_result(action, known: list) -> dict:
 
 # 改变页面状态的操作之后清元素缓存
 _CACHE_INVALIDATING_ACTIONS = {
-    "navigate", "click", "click_xy", "click_text", "click_nth", "fill", "type",
-    "select", "check", "uncheck", "scroll", "scroll_to_element",
+    "navigate", "click", "click_xy", "click_text", "click_nth", "click_by_id", "fill", "type",
+    "select", "check", "uncheck", "fill_form", "scroll", "scroll_to_element",
     "reload", "switch_tab", "switch_frame", "switch_to_main_frame",
-    "new_tab", "drag_and_drop", "drag_drop", "hover", "load_profile",
+    "new_tab", "drag_and_drop", "drag_drop", "hover", "find_and_act", "load_profile",
 }
 
 
@@ -179,12 +179,13 @@ class BrowserProxyDispatch:
     def _automation_handlers(self, p: dict) -> dict:
         """语义动作与智能等待。"""
         return {
-            "fill_form":         lambda: self.fill_form(p["fields"]),
+            "fill_form":         lambda: self.fill_form(p["fields"], p.get("timeout")),
             "wait_for_stable":   lambda: self.wait_for_stable(p.get("timeout", 10000)),
-            "click_by_id":       lambda: self.click_by_id(p["id"]),
+            "click_by_id":       lambda: self.click_by_id(p.get("id"), p.get("timeout"), p.get("text")),
             "extract":           lambda: self.extract(p["schema"], p.get("wait_timeout", 3000)),
             "scroll_until_found": lambda: self.scroll_until_found(p["selector"], p.get("max_scrolls", 10), p.get("scroll_step", 800), p.get("timeout_per_scroll", 1000)),
-            "find_and_act":      lambda: self.find_and_act(p["description"], p.get("act", "click"), p.get("value")),
+            "find_and_act":      lambda: self.find_and_act(p.get("description"), p.get("act", "click"), p.get("value"),
+                                             p.get("timeout")),
             "detect_captcha":    lambda: self.detect_captcha(),
             "form_analyze":      lambda: self.form_analyze(p.get("form_selector", "form")),
             "watch_for_change":  lambda: self.watch_for_change(p["conditions"], p.get("timeout", 10000), p.get("poll_interval", 500)),

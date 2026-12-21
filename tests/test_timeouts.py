@@ -1,6 +1,6 @@
 """超时规则 — 每一步的时限怎么定（step_timeout_ms / sub_step_timeout_s），以及 Playwright 的
-报错怎么读（playwright_error / clue_in）。都是纯函数；经分发器与执行器的用例在
-test_proxy_dispatch_diagnostics.py 与 test_step_failures.py。
+报错怎么读（playwright_error / clue_in；目标没打开时读错误码 net_failure）。都是纯函数；经分发器
+与执行器的用例在 test_proxy_dispatch_diagnostics.py 与 test_step_failures.py。
 运行：pytest tests/test_timeouts.py -q
 """
 from __future__ import annotations
@@ -9,8 +9,8 @@ import pytest
 
 from browser_agent import timeouts
 from browser_agent.timeouts import (BAD_TIMEOUT, PLAYWRIGHT_TIMEOUT_ACTIONS, WAIT_ACTIONS, clue_in,
-                                    playwright_error, playwright_timeout_kw, step_timeout_ms,
-                                    sub_step_timeout_s, timeout_problem)
+                                    net_failure, net_suggestion, playwright_error, playwright_timeout_kw,
+                                    step_timeout_ms, sub_step_timeout_s, timeout_problem)
 
 BUFFER = timeouts.STEP_BUFFER_MS
 DEFAULT = timeouts.PLAYWRIGHT_DEFAULT_TIMEOUT_MS
@@ -58,6 +58,18 @@ def test_on_other_commands_the_timeout_is_the_step_limit_itself():
     """不把 timeout 转出去的命令：显式给的 timeout 就是步骤时限。"""
     assert step_timeout_ms({"action": "get_text", "timeout": 5000}, "get_text") == 5000
     assert step_timeout_ms({"action": "eval_js", "timeout": 2500.5}, "eval_js") == 2500.5
+
+
+def test_fill_form_times_each_field_separately():
+    """fill_form 的 timeout 是每个字段的上限（逐个转给 Playwright）：步骤时限按字段数累加，
+    每个字段才都轮得到 Playwright 自己报原因；降级链与宏指令的子命令同一条规则。"""
+    form = {"action": "fill_form", "timeout": 10000, "fields": {"#a": "1", "#b": "2", "#c": "3"}}
+    assert step_timeout_ms(form, "fill_form") == 3 * 10000 + BUFFER
+    assert sub_step_timeout_s(form, "fill_form", 30.0) == (3 * 10000 + BUFFER) / 1000 and \
+        sub_step_timeout_s({**form, "timeout": 5000}, "fill_form", 30.0) == 30.0      # 不低于下限
+    assert step_timeout_ms({**form, "fields": {"#a": "1"}}, "fill_form") == 10000 + BUFFER
+    assert step_timeout_ms({**form, "fields": "不是字典"}, "fill_form") == 10000 + BUFFER   # 命令自己会报它
+    assert step_timeout_ms({"action": "fill_form", "fields": {"#a": "1"}}, "fill_form") == DEFAULT + BUFFER
 
 
 @pytest.mark.parametrize("timeout", [0, -5, "5000", True, [5000], {"ms": 5}, float("nan")])
@@ -251,6 +263,18 @@ def test_an_error_whose_first_line_already_says_it_gets_no_clue():
     assert error == head
 
 
+def test_a_first_line_that_is_only_a_heading_brings_the_next_line_along():
+    """首行只是个开头、以冒号结尾（Browser.new_context: Error setting storage state:）：原因在下一行，
+    要带上；带 Call log 的报错与真的只有一行的报错照旧。"""
+    error = playwright_error(RuntimeError("Browser.new_context: Error setting storage state:\n"
+                                          "Cookie should have a url or a domain/path pair"))
+    assert error == ("Browser.new_context: Error setting storage state: "
+                     "Cookie should have a url or a domain/path pair")
+    with_log = playwright_error(RuntimeError('Page.check: Error:\nCall log:\n  - locator resolved to <b>x</b>\n'))
+    assert with_log == "Page.check: Error: — locator resolved to <b>x</b>"
+    assert playwright_error(RuntimeError("只有一行，以冒号结尾:")) == "只有一行，以冒号结尾:"
+
+
 def test_an_error_without_a_call_log_is_its_first_line():
     assert playwright_error(RuntimeError("net::ERR_CONNECTION_REFUSED at http://x/")) \
         == "net::ERR_CONNECTION_REFUSED at http://x/"
@@ -305,3 +329,96 @@ def test_the_hint_names_the_same_clue_the_error_carries():
     assert clue_in("Page.click: Error: Element is not enabled") is None
     assert clue_in("timeout 需为正数（毫秒）") is None
     assert clue_in('Page.check: Error: x — locator resolved to <div title="element is not enabled">y</div>') is None
+
+
+# ── 目标没打开：错误码、目标地址、原因与对策 ────────────────────────
+
+# 报文首行采自真实 Chromium（navigate 经服务下发）
+_REFUSED = "Page.goto: net::ERR_CONNECTION_REFUSED at http://127.0.0.1:9/"
+_ABORTED = "Page.goto: net::ERR_ABORTED at http://127.0.0.1:18751/slow?sec=6"
+_DOWNLOAD = "Page.goto: Download is starting"
+_INVALID = "Page.goto: Protocol error (Page.navigate): Cannot navigate to invalid URL"
+
+
+def test_a_network_failure_names_the_target_from_the_error_and_explains_the_code():
+    failure = net_failure(_REFUSED)
+    assert failure == ("ERR_CONNECTION_REFUSED", "http://127.0.0.1:9/",
+                       "目标端口上没有服务在听：服务没启动，或端口 / 协议头写错了（https 的地址写成了 http）",
+                       "确认 {url} 的服务已经启动、端口与协议头没写错")
+    assert net_suggestion(failure.suggestion, failure.url) == "确认 http://127.0.0.1:9/ 的服务已经启动、端口与协议头没写错"
+
+
+def test_an_aborted_navigation_and_a_download_are_not_network_outages():
+    aborted = net_failure(_ABORTED)
+    assert aborted.code == "ERR_ABORTED" and aborted.cause.startswith("这次导航被中止")
+    assert "get_url" in aborted.suggestion and "网络连接失败" not in aborted.cause
+    download = net_failure(_DOWNLOAD)
+    assert download.code == "Download is starting" and download.url == ""
+    assert "文件" in download.cause and "wait_for_download" in download.suggestion
+
+
+@pytest.mark.parametrize("code, cause, advice", [
+    ("ERR_NAME_NOT_RESOLVED", "域名解析不了：地址写错了，或当前网络下解析不到（内网域名要连 VPN）", "域名拼写"),
+    ("ERR_CONNECTION_TIMED_OUT", "连不到目标：连接超时或网络不可达", "在当前网络下可达"),
+    ("ERR_CONNECTION_RESET", "连接被目标端重置或提前关闭", "稍后重试"),
+    ("ERR_CERT_DATE_INVALID", "证书的有效期不对", "本机的日期时间"),
+    ("ERR_CERT_AUTHORITY_INVALID", "证书不受信任", "本机的信任"),
+    ("ERR_CERT_COMMON_NAME_INVALID", "证书上的域名与地址对不上", "证书签给的那个域名"),
+    ("ERR_SSL_PROTOCOL_ERROR", "TLS 握手失败", "协议头与端口"),
+    ("ERR_TOO_MANY_REDIRECTS", "重定向循环", "clear_storage"),
+    ("ERR_UNSAFE_PORT", "浏览器不允许访问这个端口", "别的端口"),
+    ("ERR_UNKNOWN_URL_SCHEME", "地址的协议浏览器打不开", "file: 或 data:"),
+    ("ERR_INVALID_URL", "地址格式不合法", "写法"),
+    ("ERR_BLOCKED_BY_RESPONSE", "请求被拦下了", "发 HTTP 请求"),
+    ("ERR_FAILED", "请求失败", "重试一次"),
+])
+def test_each_network_error_code_explains_its_own_cause(code, cause, advice):
+    """错误码不同，原因与对策不同：各说各的，不是一律「网络连接失败或目标服务未启动」。"""
+    failure = net_failure(f"Page.goto: net::{code} at https://site.example/path")
+    assert failure.code == code and failure.url == "https://site.example/path"
+    assert failure.cause.startswith(cause) and advice in failure.suggestion, code
+    assert "网络连接失败" not in failure.cause
+
+
+def test_an_error_without_a_single_reason_still_says_which_error_it_was():
+    """表里没单独列的错误码：先按族（证书 / TLS / 代理）说，再不行就带上错误码说通用那一句。"""
+    family = net_failure("Page.goto: net::ERR_CERT_WEAK_SIGNATURE_ALGORITHM at https://x/")
+    assert family.cause == "证书校验没通过" and "https://x/" in net_suggestion(family.suggestion, family.url)
+    assert net_failure("Page.goto: net::ERR_SSL_RENEGOTIATION_REQUESTED at https://x/").cause == "TLS 握手失败"
+    proxy = net_failure("Page.goto: net::ERR_PROXY_CONNECTION_FAILED at http://x/")
+    assert proxy.cause == "代理连不上：服务配置的 HTTP 代理不可用" and "--http-proxy" in proxy.suggestion
+    unknown = net_failure("Page.goto: net::ERR_SOMETHING_NEW at http://x/")
+    assert unknown.cause == "网络连接失败或目标服务未启动（浏览器报 net::ERR_SOMETHING_NEW）"
+    assert net_suggestion(unknown.suggestion, unknown.url) == "检查 http://x/ 是否可访问，或是否需要 VPN / 代理"
+
+
+def test_only_the_first_line_is_read_for_an_error_code():
+    """Call log 里引用了一次失败的请求（第二行带 net::ERR_…）：这是超时报错，不是目标没打开。"""
+    message = ('Page.click: Timeout 800ms exceeded.\nCall log:\n  - waiting for locator("#a")\n'
+               '  - net::ERR_FAILED at http://x/\n')
+    assert net_failure(message) is None
+
+
+def test_an_error_that_names_no_target_says_target_address_instead():
+    """错误码后面没带地址（不是导航类报文）：对策里说「目标地址」，不留占位符、不多出空格。"""
+    failure = net_failure("Page.click: net::ERR_ABORTED; maybe frame was detached?")
+    assert failure.url == "" and net_suggestion("核对 {url} 的写法", "") == "核对目标地址的写法"
+    invalid = net_failure(_INVALID)
+    assert invalid.code == "Cannot navigate to invalid URL" and invalid.cause == "地址格式不合法，浏览器拒绝导航"
+
+
+def test_timeouts_and_other_failures_are_not_network_failures():
+    assert net_failure("Page.click: Timeout 800ms exceeded. — element is not visible") is None
+    assert net_failure("操作超时 (>30000ms)") is None
+    assert net_failure("net::ERR_CONNECTION_REFUSED") is not None            # 只有错误码也认
+    assert net_failure("Page.goto: net::ERR_TIMED_OUT at http://x/").code == "ERR_TIMED_OUT"
+    assert net_failure("\x1b[31mPage.goto: net::ERR_ABORTED at http://x/\x1b[0m").url == "http://x/"
+
+
+def test_every_table_entry_is_reachable_by_its_own_code():
+    """表里每一组错误码都至少有一个码能在表里查到它自己那一组（写错码名的那一组永远查不到）。"""
+    for codes, cause, _ in timeouts.NET_ERRORS:
+        for code in codes:
+            if code.startswith("ERR_"):
+                assert net_failure(f"Page.goto: net::{code} at http://x/").cause == cause, code
+    assert all(cause not in {entry[1] for entry in timeouts.NET_ERRORS} for _, cause, _ in timeouts.NET_ERROR_FAMILIES)

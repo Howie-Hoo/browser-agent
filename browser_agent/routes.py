@@ -438,7 +438,10 @@ async def handle_auth_ensure(request: web.Request) -> web.Response:
             tab = await app_state.STATE.ensure_page(sess) if sess is not None else None
             if tab is None:
                 return json_response({"ok": False, "error": f"会话 '{sid}' 无可用页面"})
-        res = await app_state.STATE.proxy.ensure_auth(profile_name, body.get("login_commands"))
+        try:
+            res = await app_state.STATE.proxy.ensure_auth(profile_name, body.get("login_commands"))
+        except Exception:                    # 意外崩溃：traceback 落服务日志，调用方拿一行原因（与 /run 同一口径）
+            res = {"ok": False, "error": executor.crash_report("登录确保")}
     return json_response(res)
 
 

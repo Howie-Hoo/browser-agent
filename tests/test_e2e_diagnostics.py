@@ -5,14 +5,20 @@
 抛出的，看不出两个计时器谁先到。navigate 的 timeout 同样转给 Playwright：到点的报文是它
 真写的，点名在等哪个加载阶段；不带 timeout 时沿用的是配置项 timeout；超时之后页面里那次
 导航还在继续（紧挨着重试同一地址会被中止，wait_for 等得到它落地，隔一个批的重试从头加载），
-页面迟迟不来时失败不等提示里的那张截图。另有未知命令的相近命令、截图按 path 后缀定格式与
-元素截图的参数透传。
+页面迟迟不来时失败不等提示里的那张截图；页面自己跳走顶替了一次没完成的导航时报的是
+net::ERR_ABORTED。navigate 打不开目标时提示按 Chromium 的错误码说原因（连接被拒 / 被另一次
+导航顶替 / 目标是个文件），让人检查的是报文点名的目标地址，不是页面当前停着的上一页。另有
+未知命令的相近命令、截图按 path 后缀定格式与元素截图的参数透传。profile 与登录链路
+（ensure_auth / check_auth / load_profile）失败时说得出是哪一条登录命令没做成、origin 为什么
+打不开、手写的 profile 哪里不对；fill_form 有字段填不上时说得出是哪个字段、为什么。
 
 运行：RUN_E2E=1 pytest tests/test_e2e_diagnostics.py -v
 不打 RUN_E2E 自动跳过。绝不触碰真实用户数据：HOME 一律临时目录。
 """
 import ast
+import json
 import os
+import socket
 import sys
 import time
 
@@ -199,3 +205,135 @@ def test_screenshot_suffix_and_element_screenshot(svc, pages, tmp_path):
         assert f.read(8) == b"\x89PNG\r\n\x1a\n"          # PNG
     form = ok_step(r, 2)
     assert form["path"].endswith("form.jpeg") and len(form["base64"]) > 100
+
+
+# ── navigate 打不开目标 ────────────────────────────────────────────
+
+def _dead_port() -> int:
+    """此刻没人监听的一个回环端口：绑一下 0 号端口再放开。"""
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+def test_a_target_that_refuses_the_connection_names_the_target_and_why(svc, pages):
+    """连接被拒：原因说的是「目标端口上没有服务在听」；对策里让人检查的是报文点名的目标
+    地址——页面当前停着的是上一页，它不该出现在对策里。"""
+    dead = f"http://127.0.0.1:{_dead_port()}/"
+    svc.run([{"action": "navigate", "url": f"{pages}/second", "wait_until": "domcontentloaded"}], sid="net")
+    step = svc.run([{"action": "navigate", "url": dead}], sid="net")["steps"][0]
+    assert step["error"] == f"Page.goto: net::ERR_CONNECTION_REFUSED at {dead}"
+    assert step["hint"]["possible_cause"] == "目标端口上没有服务在听：服务没启动，或端口 / 协议头写错了（https 的地址写成了 http）"
+    assert step["hint"]["suggestion"] == f"确认 {dead} 的服务已经启动、端口与协议头没写错"
+    assert pages not in step["hint"]["suggestion"]
+
+
+def test_a_navigation_cut_short_by_the_page_itself_says_it_was_replaced(svc, pages):
+    """页面自己跳走，顶替了一次还没完成的导航：报文是 net::ERR_ABORTED，提示说的是「被另一次
+    导航顶替」而不是网络断了；页面停在它自己跳去的那一页。两条导航放在同一个批里：定时跳转
+    从上一条导航落地起 2 秒，而下一条紧跟着发出，一定赶在跳转之前开始。"""
+    slow = f"{pages}/slow?sec=8"
+    r = svc.run([{"action": "navigate", "url": f"{pages}/timer", "wait_until": "domcontentloaded"},
+                 {"action": "navigate", "url": slow, "wait_until": "load", "timeout": 20000},
+                 {"action": "get_url"}], sid="net")
+    step = r["steps"][1]
+    assert r["ok"] is False and step["error"] == f"Page.goto: net::ERR_ABORTED at {slow}", r
+    assert step["hint"]["possible_cause"].startswith("这次导航被中止：它被另一次导航顶替了")
+    assert "get_url" in step["hint"]["suggestion"] and ok_step(r, 2)["url"] == f"{pages}/second"
+
+
+def test_a_navigation_to_a_file_says_it_is_a_download_and_the_file_lands(svc, pages):
+    """目标返回的是文件：navigate 打不开它（Playwright 报 Download is starting），提示说清这是
+    下载、去哪儿取；文件确实落进用户数据目录，页面还停在原来那一页。"""
+    svc.run([{"action": "navigate", "url": pages, "wait_until": "domcontentloaded"}], sid="net")
+    r = svc.run([{"action": "navigate", "url": f"{pages}/attach"},
+                 {"action": "get_url"},
+                 {"action": "wait_for_download", "filename": "report.bin"}], sid="net")
+    step = r["steps"][0]
+    assert step["error"] == "Page.goto: Download is starting"
+    assert step["hint"]["possible_cause"].startswith("目标地址返回的是文件")
+    assert "wait_for_download" in step["hint"]["suggestion"]
+    assert ok_step(r, 1)["url"] == f"{pages}/" and ok_step(r, 2)["path"].endswith("report.bin")
+
+
+# ── profile / 登录链路的失败报文 ───────────────────────────────────
+
+def _profile(svc, name: str, origin: str, check: dict, cookies: list = None) -> None:
+    """在测试自己的 HOME 里写一个 profile。"""
+    root = os.path.join(svc.home, "profiles")
+    os.makedirs(root, exist_ok=True)
+    with open(os.path.join(root, f"{name}.json"), "w", encoding="utf-8") as f:
+        json.dump({"name": name, "auth": {"origin": origin, "check": check},
+                   "storage_state": {"cookies": cookies or [], "origins": []}}, f)
+
+
+def test_a_login_flow_that_breaks_says_which_step_broke(svc, pages):
+    """/auth/ensure：登录命令没做成时停在那一 条——error 说是第几条、为什么（Playwright 自己报的
+    原因），steps 是每条登录命令的成败。改对之后重新来：这一次走通、profile 重新落盘。"""
+    _profile(svc, "shop", pages, {"type": "url_pattern", "pattern": "/second"})
+    r = svc.post("/auth/ensure", {"profile": "shop", "session_id": "auth", "login_commands": [
+        {"action": "click", "selector": "#nope", "timeout": 800},
+        {"action": "navigate", "url": f"{pages}/second"}]})
+    reason = 'Page.click: Timeout 800ms exceeded. — waiting for locator("#nope")'
+    assert r["ok"] is False and r["result"] == "login_failed", r
+    assert r["error"] == f"登录命令第 1 条（click）失败: {reason}"
+    assert r["steps"] == [{"index": 1, "action": "click", "ok": False, "error": reason}]
+    assert "后面的登录命令没有执行" in r["ai_hint"]
+
+    r = svc.post("/auth/ensure", {"profile": "shop", "session_id": "auth", "login_commands": [
+        {"action": "navigate", "url": f"{pages}/second"}]})
+    assert r["ok"] is True and r["result"] == "fresh", r        # 上一次的第二条没执行过：这次才登进去
+    assert r["steps"] == [{"index": 1, "action": "navigate", "ok": True}]
+    with open(os.path.join(svc.home, "profiles", "shop.json"), encoding="utf-8") as f:
+        saved = json.load(f)
+    assert saved["updated_at"] and saved["auth"]["check"]["pattern"] == "/second"
+
+
+def test_the_site_being_down_is_not_reported_as_logged_out(svc, pages):
+    """profile 的站点打不开：check_auth 说的是「打不开 origin，判不了」，不是在错误页上判一个
+    「未登录」；ensure_auth 不拿登录命令去动一个不是 origin 的页；load_profile 说清登录态
+    注入了、origin 没打开。"""
+    dead = f"http://127.0.0.1:{_dead_port()}/"
+    refused = f"Page.goto: net::ERR_CONNECTION_REFUSED at {dead}"
+    _profile(svc, "down", dead, {"type": "url_pattern", "pattern": "/dashboard"})
+    step = svc.run([{"action": "check_auth", "name": "down"}], sid="auth-down")["steps"][0]
+    assert step["ok"] is False and step["error"] == f"打不开 profile 的 origin {dead}，判不了登录态：{refused}"
+    assert step["data"]["authenticated"] is None and "这不是登录态失效" in step["hint"]["suggestion"]
+
+    r = svc.post("/auth/ensure", {"profile": "down", "session_id": "auth-down",
+                                  "login_commands": [{"action": "navigate", "url": pages}]})
+    assert r["ok"] is False and r["result"] == "check_failed" and "steps" not in r, r
+
+    _profile(svc, "down2", dead, {"type": "url_pattern", "pattern": "/dashboard"})
+    step = svc.run([{"action": "load_profile", "name": "down2"}], sid="auth-down2")["steps"][0]
+    assert step["ok"] is True and step["data"]["navigated"] is False
+    assert step["data"]["navigation_error"] == refused and "登录态已注入" in step["data"]["ai_hint"]
+
+
+def test_a_handwritten_profile_with_a_bad_cookie_says_what_is_wrong(svc):
+    """手写的 profile 里 cookie 少了字段：Playwright 的原因在报错的第二行，要带上。"""
+    _profile(svc, "handwritten", "http://shop.example/", {"type": "url_pattern", "pattern": "/"},
+             cookies=[{"name": "sid", "value": "x", "domain": "shop.example"}])
+    step = svc.run([{"action": "load_profile", "name": "handwritten"}], sid="auth-hand")["steps"][0]
+    assert step["ok"] is False
+    assert step["error"] == ("创建 context 失败: Browser.new_context: Error setting storage state: "
+                             "Cookie should have a url or a domain/path pair")
+
+
+# ── fill_form：有字段填不上 ─────────────────────────────────────────
+
+def test_fill_form_names_the_field_it_cannot_fill(svc, pages):
+    """带了 timeout：每个字段各等这么久，填不上的那一个由 Playwright 报原因，步骤的 error 说是
+    哪个字段；能填的照填。整批在 timeout 过后不久就回来，不是等到步骤时限变成一句「操作超时」。"""
+    svc.run([{"action": "navigate", "url": pages, "wait_until": "domcontentloaded"}], sid="form")
+    t0 = time.monotonic()
+    r = svc.run([{"action": "fill_form", "timeout": 800, "fields": {"#phone": "13800138000", "#nope": "x"}},
+                 {"action": "get_value", "selector": "#phone"}], sid="form")
+    step = r["steps"][0]
+    reason = 'Locator.wait_for: Timeout 800ms exceeded. — waiting for locator("#nope").first'
+    assert r["ok"] is False and step["error"] == f"#nope: {reason}"
+    assert step["hint"]["possible_cause"] == "选择器失效或页面尚未完成加载"
+    assert step["hint"]["suggestion"].startswith("有字段没填上")
+    assert step["data"]["results"] == [{"selector": "#phone", "ok": True},
+                                       {"selector": "#nope", "ok": False, "error": reason}]
+    assert ok_step(r, 1)["value"] == "13800138000" and time.monotonic() - t0 < 5

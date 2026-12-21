@@ -50,6 +50,13 @@ SECOND_PAGE = """<!doctype html><html><head><title>第二页</title></head><body
 # /slow：正文晚这么久（秒）才到；?sec=<秒> 可以更长
 SLOW_PAGE_SEC = 3.0
 
+# 自跳页：落地 TIMER_REDIRECT_SEC 秒后自己跳到 /second。这期间若有一次导航还没完成，它会被顶替
+# （navigate 报 net::ERR_ABORTED）。用例把下一条 navigate 紧跟在同一个批里发出：跳转离落地太远
+# （经服务实测 5 秒开外）顶替不了进行中的导航，两条导航隔着一次请求也未必赶得上
+TIMER_REDIRECT_SEC = 2.0
+TIMER_PAGE = ("<html><head><title>定时跳转</title><script>setTimeout(function(){location.replace('/second')},"
+              + str(int(TIMER_REDIRECT_SEC * 1000)) + ")</script></head><body>定时跳转</body></html>")
+
 # 坐标点击标的页：目标区内点击计数并记录命中坐标（click_xy 实战验证用）
 XY_PAGE = """<!doctype html><html><head><title>坐标页</title></head>
 <body style="margin:0">
@@ -74,6 +81,7 @@ TALL_PAGE = """<!doctype html><html><head><title>长页</title></head>
 IFRAME_PAGE = """<!doctype html><html><head><title>iframe 内部</title></head><body>
 <h1 id="iframe-title">iframe 内部标题</h1>
 <button id="if-btn" onclick="this.textContent='iframe 已点'">iframe 按钮</button>
+<input id="if-input" placeholder="框架里的输入框">
 </body></html>"""
 
 # 多文件上传页：upload_file 数组实战验证用
@@ -89,6 +97,26 @@ OVERLAY_PAGE = """<!doctype html><html><head><title>遮罩页</title></head><bod
 <button id="hidden" style="display:none">看不见的按钮</button>
 <div id="mask" style="position:fixed;inset:0;background:rgba(0,0,0,.4);z-index:9"></div>
 </body></html>"""
+
+# 编号页：列清单、标注、按编号点击必须给出同一个编号。页面上故意放着会让「各写一套选择器」错位
+# 的元素（禁用的按钮、不带 href 的链接、role=tab）。缺省铺一层遮罩，?mask=0 不铺；带 onclick 的
+# 元素被点到时把自己的名字记进 #log
+OFFSET_PAGE = """<!doctype html><html><head><title>编号页</title></head><body>
+<button id="draft" disabled>保存草稿</button>
+<a id="home" onclick="hit('home')">首页</a>
+<div role="tab" id="tab" onclick="hit('tab')">详情</div>
+<button id="edit" onclick="hit('edit')">编辑</button>
+<button id="del" onclick="hit('delete')">删除</button>
+<input id="phone" placeholder="手机号">
+<label><input type="checkbox" id="agree" onclick="hit('agree')"> 同意</label>
+<button id="under" onclick="hit('under')">被遮住的按钮</button>__MASK__
+<button id="ghost" style="display:none">看不见的按钮</button>
+<button id="zero" style="width:0;height:0;padding:0;border:0">没有尺寸的按钮</button>
+<button id="veiled" style="visibility:hidden">藏起来的按钮</button>
+<div id="log"></div>
+<script>function hit(x){document.getElementById('log').textContent += x + ' '}</script>
+</body></html>"""
+OFFSET_MASK = '<div id="mask" style="position:fixed;inset:0;background:rgba(0,0,0,.4);z-index:9"></div>'
 
 # DOM 篡改页：主世界改写 querySelectorAll（反自动化常见手法）。
 # 隔离环境（isolated world）有自己的一套 DOM 原型——eval_js isolated 应读到真实 DOM
@@ -123,6 +151,7 @@ NOISE_PAGE = """<!doctype html><html><head><title>噪点页</title>
 
 class _Handler(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
+        extra = None                     # 除 Content-Type 之外还要带的响应头（/attach）
         if self.path.startswith("/slow"):
             # 正文迟迟不来：等到 load 的导航在它到之前一直悬着（导航超时的用例要一个加载得慢的页）
             longer = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query).get("sec")
@@ -144,16 +173,25 @@ class _Handler(http.server.BaseHTTPRequestHandler):
             body = OVERLAY_PAGE
         elif self.path.startswith("/tamper"):
             body = TAMPER_PAGE
+        elif self.path.startswith("/offset"):
+            body = OFFSET_PAGE.replace("__MASK__", "" if "mask=0" in self.path else OFFSET_MASK)
+        elif self.path.startswith("/timer"):
+            body = TIMER_PAGE
+        elif self.path.startswith("/attach"):
+            body, extra = b"attachment-bytes", [("Content-Type", "application/octet-stream"),
+                                                ("Content-Disposition", "attachment; filename=report.bin")]
         else:
             body = MAIN_PAGE
         # ?title=<文字> 改写页面标题：用例要一个标题独一无二的标签页时用它（按标题指认 /
         # 关键词匹配几个的断言才不依赖别的用例开过什么页）
         title = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query).get("title", [None])[0]
-        if title:
+        if title and isinstance(body, str):
             body = re.sub(r"<title>.*?</title>", f"<title>{title}</title>", body)
-        data = body.encode("utf-8")
+        extra = extra or [("Content-Type", "text/html; charset=utf-8")]
+        data = body.encode("utf-8") if isinstance(body, str) else body
         self.send_response(200)
-        self.send_header("Content-Type", "text/html; charset=utf-8")
+        for name, value in extra:
+            self.send_header(name, value)
         self.send_header("Content-Length", str(len(data)))
         self.end_headers()
         self.wfile.write(data)

@@ -64,7 +64,7 @@ description: Python Playwright 浏览器操作代理：AI 驱动、语义感知�
 **程序化 vs GUI 式操作**（按平台灵活选择）：
 
 - 程序化（构造 URL、eval 操作 DOM）：快、精确，但对站点不是正常用户行为，可能触发风控
-- GUI 式（`find_and_act` 语义点击、`fill_form` 填表）：慢、步骤多，但确定性最高
+- GUI 式（`find_and_act` 语义点击、`click_by_id` 按编号点击、`fill_form` 填表——真实输入事件，被遮罩挡住 / 不可见时报得出原因，后台标签页里照样点得到）：慢、步骤多，但确定性最高
 
 GUI 式还是**探测手段**：一次真实交互能观察到站点的实际行为（URL 模式、必需参数、
 跳转逻辑），为后续程序化操作提供依据；程序化受阻时 GUI 式是可靠兜底。
@@ -501,6 +501,8 @@ browser-agent-client run '[{"action":"get_title"}]' --port=7788      # 命令行
 | AI 自愈 Selector | 点击 `text=` / `has-text=` 选择器超时时，自动改用其中的文字做模糊匹配重试一次（改写后与原选择器相同就不重试） |
 | 失败诊断截图 | 失败步骤自动附加视口截图（`hint.screenshot_base64`；页面卡在一次导航里时最多等 5 秒，等不到就不附）+ possible_cause |
 | 超时原因 | 直接走 Playwright 的命令超时时，`error` 带它的原因：被哪个元素遮挡、不可见、未启用、还在等哪个元素，导航是在等哪个加载阶段；`hint.possible_cause` / `hint.suggestion` 跟着这条原因走（步骤时限比 Playwright 的超时长，留给它到点自己报） |
+| 目标打不开 | `navigate` 的 `error` 带浏览器的错误码（`net::ERR_…`、`Download is starting`）；`hint` 按错误码说原因与对策：连接被拒、域名解析不了、证书有问题、被另一次导航顶替（先 `get_url` 看页面停在哪）、目标是个文件（`wait_for_download` 取落点）。要检查的地址是 `error` 里点名的那个，不是页面当前停着的上一页 |
+| 命令报失败 | `error` 一定说得出是哪一条、为什么：复合命令（`find_and_act` / `fill_form` / `ensure_auth`）把没做成的那一步的原因放在顶层 `error`，细节在 `action_result` / `results` / `steps` 里 |
 | 未知命令 | `error` 带完整的支持名单；有相近的命令时 `ai_hint` 列出来 |
 | navigate 自动摘要 | 导航成功自动附加 page_summary；已积累域名附 site_experience |
 | 强制 200 响应 | 业务端点恒返 200（成败看 ok 字段）；协议级拒绝（请求体 400、来源校验 403/415、关停实例门 409）用真实状态码 |
@@ -605,6 +607,9 @@ POST /run {"commands":[
 复用，失效就在它自己的隔离 context 里执行 `login_commands`（任意命令序列，如 `navigate`
 登录页 → `fill_form` → `click`）重新登录并落盘。profile 不存在、文件读不出来、或没有 `auth.check` 时请求直接被拒——
 先登录，再用 `save_profile` 存成 profile（判定规则写进它的 `auth.check`），之后才能复用。
+登录命令一条没做成就停（`result: "login_failed"`，`error` 说是第几条、为什么，`steps` 是每条
+的成败）；站点的 `origin` 打不开时 `check_auth` / `ensure_auth` 报 `check_failed`（判不了，不是
+登录态失效），先确认站点能访问再重试。
 profile 相关命令（`save_profile` / `load_profile` /
 `check_auth` / `ensure_auth` / `list_profiles` 等）见命令参考。
 

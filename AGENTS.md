@@ -60,13 +60,15 @@ Python ≥ 3.10；Windows / macOS / Linux 三平台同一套代码，
   ——原因经 `timeouts.playwright_error` 取 Playwright 报错里最关键的一条线索、改变页面状态
   的操作后清元素缓存；命令表按命令族分成几张小表）→ `browser_agent/proxy_dispatch.py`
 - 页面结构的文本化读取（mixin：标注 DOM / a11y 树 / 可交互元素 / 页面摘要 / DOM 快照与
-  差异 / 页面健康）→ `browser_agent/proxy_dom.py`
+  差异 / 页面健康）；可交互元素的取法 `INTERACTIVE_SEL`——清单、标注、按编号点击共用这一份
+  → `browser_agent/proxy_dom.py`
 - 等待与观察（mixin：wait_for_stable / smart_wait / watch_for_change / scroll_until_found）
   → `browser_agent/proxy_wait.py`
 - 抽取与识别（mixin：extract / form_analyze / fill_form / detect_captcha）
   → `browser_agent/proxy_extract.py`
-- 语义动作（mixin：find_and_act / hover_submenu / drag_drop / click_by_id）
-  → `browser_agent/proxy_act.py`
+- 按编号与语义动作（mixin：click_by_id / find_and_act——按清单里的位置取到元素、核对它还是
+  清单里的那一项、用真实输入操作它：页面出帧时交给 Playwright 的可操作性检查，不出帧时按坐标
+  自己发；hover_submenu / drag_drop）→ `browser_agent/proxy_act.py`
 - 截图（mixin：screenshot / clip_screenshot；落盘路径一律绝对路径，格式按 `path` 后缀推断、
   与后缀对不上才改写）→ `browser_agent/proxy_capture.py`
 - 点击/输入/表单/滚动命令族（mixin；`timeout` 经 `timeouts.playwright_timeout_kw` 转给
@@ -75,7 +77,8 @@ Python ≥ 3.10；Windows / macOS / Linux 三平台同一套代码，
   iframe / 持久化 / 断言 / 下载落点 → `browser_agent/proxy_tabs.py`（mixin）
 - 网络记录（配了 `record_har_path` 之后，服务登记过的页的接口调用实时记录 + `analyze_network`；
   HAR 文件只由服务自己建的 default context 原生录制）→ `browser_agent/proxy_network.py`（mixin）
-- 认证 profile（storage_state + 判定规则三型；`list_profiles` 是纯文件读）→ `browser_agent/proxy_auth.py`（mixin）
+- 认证 profile（storage_state + 判定规则三型；`list_profiles` 是纯文件读；`ensure_auth` 的登录命令
+  逐条记成败、一条没做成就停）→ `browser_agent/proxy_auth.py`（mixin）
 - 站点经验（读写/匹配，纯文件操作 + 命令 mixin；解析缓存）→ `browser_agent/site_patterns.py`
 - 本地浏览器资源检索（书签/历史，纯文件操作 + 命令 mixin）→ `browser_agent/local_search.py`
 - attach 模式（浏览器发现 / DevToolsActivePort 四分类 / 偏好 / 端点解析 /
@@ -95,7 +98,8 @@ Python ≥ 3.10；Windows / macOS / Linux 三平台同一套代码，
   超时（`PLAYWRIGHT_TIMEOUT_ACTIONS` / `WAIT_ACTIONS`）、步骤时限 = 命令自己的超时 + 缓冲、
   降级链与宏指令子命令的时限 `sub_step_timeout_s`、`navigate` 与交互命令转交 Playwright 的
   `playwright_timeout_kw`；Playwright 报错的读法 `playwright_error`
-  与线索表 `PLAYWRIGHT_CLUES`——挑出最关键的一行，并给出给调用方的原因与对策）
+  与线索表 `PLAYWRIGHT_CLUES`——挑出最关键的一行，并给出给调用方的原因与对策；目标没打开时
+  读 Chromium 的错误码 `net_failure`——原因、目标地址与对策）
   → `browser_agent/timeouts.py`
 - 客户端 Python API（`BrowserAgentClient`：`started_by_me` 谁拉起谁清理的事实源；只下发
   显式给出的配置；两种模式都以浏览器就绪为 `start` 成功标准；同时冷启动时复用先到的那台；
@@ -118,7 +122,7 @@ Python ≥ 3.10；Windows / macOS / Linux 三平台同一套代码，
 ## 回归验证
 
 ```bash
-pytest tests/ -q                            # 1040 单测（macOS 上 1036 通过，4 支 Windows 专属用例跳过）。
+pytest tests/ -q                            # 1158 单测（macOS 上 1154 通过，4 支 Windows 专属用例跳过）。
                                            #  台架：fake_browser（假浏览器栈）+ browser_harness / server_harness /
                                            #  session_harness（各自领域共用的运行态与替身）；用例按关注点分文件：
                                            #  会话模型/锁语义/dispatch 命名空间/路由 ContextVar/标签页键归属/
@@ -138,12 +142,19 @@ pytest tests/ -q                            # 1040 单测（macOS 上 1036 通�
                                            #  stop_on_error、降级链记账、空白页自动导航；test_step_failures：步骤
                                            #  时限比命令自己的超时长、超时后的自愈（步骤到点 / Playwright 自己
                                            #  报的）与失败提示、navigate 的 timeout 经主循环 / 降级链 / 宏指令的
-                                           #  子命令送到调用方）；失败报文说得出原因（test_timeouts：时限规则、
-                                           #  转交 Playwright 的 timeout 与 Playwright 报错的读法；
+                                           #  子命令送到调用方、fill_form 逐个字段转 timeout 与有字段没填上时的报文）；失败报文说得出
+                                           #  原因（test_timeouts：时限规则、转交 Playwright 的 timeout、Playwright
+                                           #  报错的读法、目标没打开时读错误码 net_failure；
                                            #  test_proxy_dispatch_diagnostics：线索送到调用方、未知命令的相近命令、
                                            #  navigate 与交互命令的 timeout 转给 Playwright、
-                                           #  截图按 path 后缀定格式与元素截图的参数）；报告落盘（test_reports：
-                                           #  错误原因转义、内嵌截图的 MIME）；登录确保的开工前否决（test_auth_ensure）；
+                                           #  截图按 path 后缀定格式与元素截图的参数）；按编号 / 语义操作
+                                           #  （test_element_ids：清单 / 标注 / 按编号取元素是同一条规则、动作落在
+                                           #  匹配到的元素上、失败原因在顶层、编号只对此刻的清单有效
+                                           #  （click_by_id 带 text 时先核对）、页面不出帧或自报 hidden 时按坐标发真实输入）；
+                                           #  报告落盘（test_reports：
+                                           #  错误原因转义、内嵌截图的 MIME）；登录确保的开工前否决与登录链路的失败报文（test_auth_ensure：
+                                           #  哪条登录命令没做成、到时限被截断、origin 打不开判不了、手写 profile 的
+                                           #  错误原因）；
                                            #  命令名单对着分发器的命令表核对（test_command_lists）；等锁期间会话被关
                                            #  与没有页时的存储清除（test_session_storage）；网络记录（test_network_log：
                                            #  没配置不监听、页面开着就能读到、监听器随页注销撤掉、同名再次收养不叠加）；
@@ -178,7 +189,7 @@ pytest tests/ -q                            # 1040 单测（macOS 上 1036 通�
                                            #  （test_server_lifecycle）；进程树辨认与回收（身份形状校验 / 启动时间 /
                                            #  纯函数 + 真进程链路 / 存活探测把僵尸算已退出 / 回收时进程表列两遍）；精确清理决策
                                            #  （没收干净时记录留着）/ 崩溃日志
-                                           #  （另有 95 个 E2E 用例默认跳过）
+                                           #  （另有 111 个 E2E 用例默认跳过）
 RUN_E2E=1 pytest tests/test_e2e_*.py -q --dist loadfile -n 4   # 全部 E2E 一起跑：按文件分给 4 个 worker 并行
 RUN_E2E=1 pytest tests/test_e2e_managed.py -v        # E2E 标的：managed 全命令面 + 并行证明（真并行/同会话保序/跨会话隔离）
                                                    #        + clip_screenshot 缺省落报告目录 + profile 默认加载路径的导航
@@ -189,9 +200,20 @@ RUN_E2E=1 pytest tests/test_e2e_diagnostics.py -v    # E2E 失败报文：点击
                                                    #        不可见 / 还在等哪个元素）、未知命令的相近命令、
                                                    #        navigate 的 timeout（到点的报文 / 配置的缺省超时 / 超时后
                                                    #        页面里那次导航继续：紧挨着重试被中止、隔一个批的重试从头加载 /
-                                                   #        失败不等提示里的截图）、截图按 path 后缀定格式与元素截图的参数
+                                                   #        失败不等提示里的截图）、navigate 打不开目标（连接被拒 / 被页面
+                                                   #        自己的跳转顶替 / 目标是个文件）的提示、profile 与登录链路
+                                                   #        （哪条登录命令没做成 / 站点打不开不是未登录 / 手写 profile 的
+                                                   #        错误原因）、截图按 path 后缀定格式与元素截图的参数
+RUN_E2E=1 pytest tests/test_e2e_element_ids.py -v    # E2E 编号与语义操作：清单 / 标注 / 按编号点击在真页面上是同一个编号
+                                                   #        （页面上有禁用的控件、不带 href 的链接、role=tab）、
+                                                   #        find_and_act 落在匹配到的元素上（没有 selector 也填得进去）、
+                                                   #        被遮罩挡住时报得出被谁挡住、页面不出帧时按坐标发真实输入
+                                                   #        （主页面与 iframe 里都点得到，被挡住的照样报）、
+                                                   #        click_by_id 带上清单里的 text 时编号挪位不动、
+                                                   #        页面自报 hidden 时不等动画帧
 RUN_E2E=1 pytest tests/test_e2e_absorbed.py -v       # E2E：click_xy 真命中/scroll 方向/实例身份/maintenance 排水/页级回收
 RUN_E2E=1 pytest tests/test_e2e_attach.py -v         # E2E：attach 真机（CDP 附着 + 守卫 + 断开不杀浏览器 + 错误路径四分类 +
+                                                   #        页面不出帧时语义点击照样点得到 +
                                                    #        CLI attach 成功路径 + 挂死端点连接超时 + 连接不开标签页 +
                                                    #        按关键词 / 序号 / active 收养已打开的页、多个匹配不猜且不另开页、
                                                    #        配置网络记录后同名再次收养同一个标签页，接口调用不叠加、
@@ -694,21 +716,52 @@ scripts/release.sh          # 预检 → 版本一致性 → 发版闸 → tag �
   缺省超时（配置项 `timeout`，缺省 30 秒；`wait_for` 不低于 60 秒）加缓冲；
   `PLAYWRIGHT_TIMEOUT_ACTIONS` 里的 `navigate` 与交互命令、`WAIT_ACTIONS` 里的等待类命令带
   `timeout` 时是其值加缓冲——`navigate` 与交互命令的 `timeout` 经 `timeouts.playwright_timeout_kw`
-  转给 Playwright；其余命令的 `timeout` 就是步骤时限。`timeout` 写坏了（不是正数，`timeouts.timeout_problem`）的
+  转给 Playwright；`fill_form` 的 `timeout` 逐个字段转给 Playwright（等字段出现、做动作各一段），
+  步骤时限按字段数累加；其余命令的 `timeout` 就是步骤时限。`timeout` 写坏了（不是正数，`timeouts.timeout_problem`）的
   命令一律不执行：主循环、降级链、宏指令的子命令都报同一句「timeout 需为正数（毫秒）」。降级链
   与宏指令的子命令时限不低于 30 秒（`extract` 不低于 15 秒；服务插入的空白页自动导航不套这个
   下限，与它在主循环里同一个时限），同一条命令在主循环里的时限更长
   时跟着放长；子命令到时限被截断时报一句带时长的超时。失败原因经 `timeouts.playwright_error`
   取 Playwright 报错里最关键的一条线索（`PLAYWRIGHT_CLUES`，越靠前越接近根因；标记锚定行首，
-  遮挡锚定行尾，选择器与元素预览里的同形文字撞不上），去掉终端转义序列；失败提示
+  遮挡锚定行尾，选择器与元素预览里的同形文字撞不上），去掉终端转义序列；首行只是个以冒号
+  结尾的开头时接上下一行（原因在那里）；失败提示
   `executor._timeout_hint` 的原因与对策按同一条线索给。导航超时只是不再等，页面里那次导航
   还在继续：紧挨着再 `navigate` 同一地址会被浏览器立刻中止（`net::ERR_ABORTED`——不是
-  超时报错，对不上线索表，失败提示是通用的网络那一条；实测隔 2 秒仍然如此，隔 3 秒就是一次
+  超时报错，对不上线索表，由下面那条 `net_failure` 解释；实测隔 2 秒仍然如此，隔 3 秒就是一次
   从头加载的新导航），所以导航超时的对策先让人 `wait_for` 等页面上的内容。主循环里记失败
   一步要等提示里的截图（`executor.FAILURE_SHOT_TIMEOUT_MS`，5 秒：截图等页面稳定，页面卡在
   导航里时不设上限会一路等到 Playwright 的缺省超时），重试落不进那个窗口；宏指令的子命令
   之间是紧挨着的。
   `test_e2e_diagnostics.py` 在真浏览器上守着这几件事，`test_step_failures.py` 守截图的上限。
+- **目标没打开的报文按浏览器的错误码读**（`timeouts.net_failure`）：导航类报错不带 Call log，
+  线索表对不上——原因在错误码里（Chromium 的 `net::ERR_…`，目标是个文件时是 Playwright 的
+  「Download is starting」），每类错误码有各自的原因与对策（连接被拒、域名解析不了、证书、
+  TLS、重定向循环、保留端口、被另一次导航顶替、文件下载……；没单独列出的先按族、再带错误码
+  说通用那一句）。对策里要检查的地址取自报文首行的「at <地址>」——`hint.current_url` 是页面
+  当前停着的地址，导航失败时它是上一页或浏览器的错误页，不是打不开的那个目标。标记都是
+  报错原文，新增一类先在真实 Chromium 上采到原文再写进表
+- **可交互元素的编号只有一条规则**（`proxy_dom.INTERACTIVE_SEL`）：清单
+  （`get_interactive_elements`）、标注（`get_annotated_dom`）、按编号取元素
+  （`ELEMENT_AT_JS`，`click_by_id`）嵌的是同一段取元素的脚本——哪一处另写一套选择器，编号就
+  指到别的元素上（目标前面多一个禁用的控件、一个不带 href 的链接就错位）。编号是清单里的
+  位置，只对列出清单那一刻的页面有效：`find_and_act` 自己重列、不读两秒内的元素缓存；取到
+  元素之后先核对它还是清单里的那一项（标签、类型与文字；三样都相同的元素之间不区分），换了就
+  报错不动它；`description` 为空的 `find_and_act` 不执行。`click_by_id` 只拿得到调用方给的编号：
+  调用方把清单里那一项的 `text` 一起带上时同样先核对（只比文字），对不上不动。对元素的动作走
+  真实输入，不用页面脚本合成事件——被遮罩挡住时才报得出被谁挡住。出帧时交给 Playwright
+  （句柄的 click / fill / check，经可操作性检查）；页面不出帧时（后台标签页、被遮住的窗口：
+  Playwright 等「稳定」靠动画帧，帧不来就等到超时；连上的浏览器没有它自起浏览器的那几个防后台
+  节流参数）先探一下 `requestAnimationFrame` 300 毫秒内触不触发，不触发就不等它——
+  `proxy_act._ELEMENT_POINT_JS` 自己看有尺寸、没隐藏、没禁用，再从元素所在的文档一路往外看
+  那个点上点得到的是不是它，过得去按主视口坐标发鼠标事件 / 键盘输入，到点还做不了按同样的措辞
+  报原因，结果里带 `note`；页面自己报 hidden 时直接走这条路。这条路的已知边界（有意的取舍）：
+  命中检查与发鼠标事件是两次调用、不是原子的，中间页面变了会点到旧坐标，点完不复核；iframe 带
+  CSS transform 时坐标换算会偏；scroll-behavior: smooth 的滚动容器不出帧时滚不到位。
+  页面上任何按位置 / 编号寻址的新命令都遵守这一条
+- **命令返回 `ok: false` 时顶层必须带 `error`**：执行器把 `result["error"]` 当这一步的
+  `error`，没有它调用方只能拿到一句「操作返回了失败状态但未提供详细信息」。复合命令
+  （`find_and_act` / `fill_form` / `ensure_auth`）把没做成的那一步的原因放到顶层，细节留在
+  `action_result` / `results` / `steps` 里
   自愈取文字选择器里的文字：引号内的
   整段（引号里的 `>>` 是文字），不带引号时到 `>>` 或闭合括号为止；`text=` 只认每一段选择器的
   开头，链式选择器里同时有 `has-text=` 时取 `text=` 那一段；改写后与原选择器相同就不重试。
@@ -717,7 +770,14 @@ scripts/release.sh          # 预检 → 版本一致性 → 发版闸 → tag �
   也落不了盘，开工前就否决，不执行任何登录命令；HTTP 的 `/auth/ensure` 先问它，被否决的
   请求不登记会话、不开页（带 profile 的请求都不为它开页：判定与登录命令在 profile 自己的
   隔离 context 里）。新登录态在
-  登录后用 `save_profile` 存，判定规则写进 profile 文件。
+  登录后用 `save_profile` 存，判定规则写进 profile 文件。登录命令经 `_dispatch` 下发，每条的
+  时限与命令批里的同一条规则（卡住的命令不会把请求永远占住），逐条记成败、一条没做成就停
+  （`login_failed`，`steps` 是每条的成败）；登录命令里不能再写 `ensure_auth`。profile 落盘
+  失败、profile 页开不出来都回失败结果（一句原因），HTTP 的 `/auth/ensure` 对意外崩溃兜底
+  （`executor.crash_report`，恒返 200）。判定规则要读
+  页面（`js` / `url_pattern`）而 profile 的 origin 打不开时给不出判定：`check_failed` /
+  `authenticated: null`，不在空白页或错误页上判一个「未登录」，也不拿登录命令去动它；
+  `cookie_exists` 不读页面，照常判定。
 - 共享用户上下文中 `clear_storage` / `session/refresh` / `auto_save` 必须拒绝或跳过。
   守卫（`AppState.shared_context_refusal`）看的是**操作目标页实际所在的 context**，
   不只看会话声明的模式：isolated 会话收养或切到 default context 里的一页之后同样拒。
@@ -730,8 +790,8 @@ scripts/release.sh          # 预检 → 版本一致性 → 发版闸 → tag �
 - **校验函数只说合格与否，不抛异常**：`config` 里的取值判定会被 cleanup、server、
   HTTP 入口三处调用，`urlsplit` 遇到非法 IPv6 地址会自己抛 ValueError——包住。
 - `load_profile(into="new")` 默认要导航到 profile 的 origin：新建的页要接住
-  `_register_page` 的返回值再导航——它是协程，不接返回值拿不到页；NameError 被上层
-  吞掉时，默认路径没导航而响应照样报成功。
+  `_register_page` 的返回值再导航——它是协程，不接返回值拿不到页。打不开 origin 如实报：
+  登录态已经注入，结果里 `navigated: false`、`navigation_error` 是原因。
 - 业务端点恒返 200，逻辑成败看 `ok` 字段；凭证只落文件，不进日志/响应/站点经验。
 - 全生命周期日志（logs.py）**单写者**：只有服务进程 activate(port)；`log_path(port)`
   无副作用（不建目录不触发迁移）；新增事件打点走 `logs.service`（stdout + 文件），

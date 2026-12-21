@@ -10,6 +10,7 @@ from __future__ import annotations
 import base64
 from typing import Optional
 
+from .timeouts import playwright_error, playwright_timeout_kw
 from .utils import emit
 
 
@@ -106,29 +107,50 @@ async def _extract_row_fields(el, fields: dict) -> dict:
 class BrowserProxyExtract:
     """结构化数据提取、表单分析/填写与验证码探测。"""
 
-    async def fill_form(self, fields: dict) -> dict:
-        """批量填写表单。fields 为 {selector: value} 字典，自动选择 fill/check/ select 方式。"""
+    async def fill_form(self, fields: dict, timeout: Optional[int] = None) -> dict:
+        """批量填写表单。fields 为 {selector: value} 字典，自动选择 fill/check/ select 方式。
+
+        timeout（毫秒）逐个转给 Playwright：每个字段等它出现、做动作各最多这么久（通常只用到
+        其中一段；步骤时限 = timeout × 字段数 + 缓冲，见 timeouts.step_timeout_ms）。能填的都填；没填上的逐个记在 results 里（error 带原因），
+        有没填上的字段时 ok=false，error 列出是哪几个、为什么。
+        """
+        if not isinstance(fields, dict) or not all(isinstance(selector, str) and selector.strip()
+                                                   for selector in fields):
+            return {"ok": False, "error": "fields 需为 {selector: value} 字典",
+                    "ai_hint": '例如 {"#phone": "13800138000", "#pwd": "secret"}'}
+        kw = playwright_timeout_kw(timeout)          # 写坏了的 timeout：报一句原因，一个字段都不碰
         results = []
         for selector, value in fields.items():
             try:
-                el = self._page.locator(selector).first
-                tag = await el.evaluate("el => el.tagName.toLowerCase()")
-                input_type = await el.evaluate("el => el.type || ''")
-                if tag == "select":
-                    await el.select_option(str(value))
-                elif input_type in ("checkbox", "radio"):
-                    if value:
-                        await el.check()
-                    else:
-                        await el.uncheck()
-                else:
-                    await el.fill(str(value))
+                await self._fill_one(selector, value, kw)
                 results.append({"selector": selector, "ok": True})
             except Exception as e:
-                results.append({"selector": selector, "ok": False, "error": str(e).split("\n")[0]})
-        all_ok = all(r["ok"] for r in results)
-        emit({"type": "fill_form", "fields": len(fields), "all_ok": all_ok})
-        return {"ok": all_ok, "results": results}
+                results.append({"selector": selector, "ok": False, "error": playwright_error(e)})
+        failed = [item for item in results if not item["ok"]]
+        result = {"ok": not failed, "results": results}
+        if failed:
+            result["error"] = "; ".join(f"{item['selector']}: {item['error']}" for item in failed)
+            result["ai_hint"] = ("有字段没填上（results 里 ok=false 的项带原因，error 里也列了）。"
+                                 "改对之后只重填这几个字段")
+        emit({"type": "fill_form", "fields": len(fields), "all_ok": not failed})
+        return result
+
+    async def _fill_one(self, selector: str, value, kw: dict) -> None:
+        """填一个字段：下拉框选值，复选 / 单选按真值勾选，其余 fill。kw 是转给 Playwright 的
+        timeout——先按它等字段出现（读类型的那一步自己不带时限，等不到字段会一直挂着），
+        再按它做动作。"""
+        el = self._page.locator(selector).first
+        await el.wait_for(state="attached", **kw)
+        tag, input_type = await el.evaluate("el => [el.tagName.toLowerCase(), el.type || '']")
+        if tag == "select":
+            await el.select_option(str(value), **kw)
+        elif input_type in ("checkbox", "radio"):
+            if value:
+                await el.check(**kw)
+            else:
+                await el.uncheck(**kw)
+        else:
+            await el.fill(str(value), **kw)
 
     async def _try_ssr_extraction(self) -> Optional[dict]:
         """尝试从主流 SSR 框架的内联数据块中提取初始化数据。"""

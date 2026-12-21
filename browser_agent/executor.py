@@ -22,7 +22,8 @@ from . import site_patterns
 from .reports import write_check_report, write_run_report
 from .logs import service as _log   # 服务日志：stdout + 全生命周期日志文件（单点实现在 logs）
 from .batch_macros import MACRO_RUNNERS, first_line, result_ok
-from .timeouts import BAD_TIMEOUT, clue_in, of_proxy, step_timeout_ms, sub_step_timeout_s
+from .timeouts import (BAD_TIMEOUT, clue_in, net_failure, net_suggestion, of_proxy, step_timeout_ms,
+                        sub_step_timeout_s)
 from .utils import AUTO_NAV_TIMEOUT_MS, BATCH_MACROS, command_needs_page, no_page_result
 
 
@@ -81,9 +82,11 @@ async def _build_error_hint(proxy, action: str, err_msg: str, selector: str = No
             hint.update(_timeout_hint(err_msg, selector, current_url, proxy.base_url if proxy else ""))
         elif (clue := clue_in(err_msg)):      # 不是超时，但报文里带着说明根因的线索
             hint["possible_cause"], hint["suggestion"] = clue.cause, clue.suggestion
+        elif (net := net_failure(err_msg)):    # 目标没打开：原因在错误码里，地址在报文里（不是页面当前停着的地址）
+            hint["possible_cause"], hint["suggestion"] = net.cause, net_suggestion(net.suggestion, net.url)
         elif "net::err" in err_lower or "connection" in err_lower:
             hint["possible_cause"] = "网络连接失败或目标服务未启动"
-            hint["suggestion"] = f"检查目标地址 {current_url} 是否可访问，或是否需要 VPN/代理"
+            hint["suggestion"] = "检查目标地址是否可访问，或是否需要 VPN/代理"
         elif "security" in err_lower or "cors" in err_lower:
             hint["possible_cause"] = "跨域安全限制"
             hint["suggestion"] = "eval_js 操作被同源策略阻止，尝试直接操作 DOM 元素而非通过 JS"
