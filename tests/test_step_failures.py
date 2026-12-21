@@ -222,7 +222,9 @@ def test_a_playwright_timeout_reaches_the_caller_with_its_reason(monkeypatch):
     assert report["ok"] is False and actions(report) == ["click"]
     expected = f"Page.click: Timeout {STEP_TIMEOUT}ms exceeded. — <div id=\"mask\"></div> intercepts pointer events"
     assert report["errors"] == [{"step": 1, "action": "click", "error": expected}]
-    assert report["steps"][0]["duration_ms"] >= STEP_TIMEOUT + 30      # 等到了它自己报，没被步骤超时截断
+    # 等到了它自己报，没被步骤超时截断。Windows 上时钟分辨率约 15.6 毫秒，sleep 会早醒一个刻度：
+    # 下限留出这个余量
+    assert STEP_TIMEOUT + 30 - 20 <= report["steps"][0]["duration_ms"] < STEP_LIMIT
 
 
 def test_a_playwright_timeout_from_a_wait_command_reaches_the_caller_too(monkeypatch):
