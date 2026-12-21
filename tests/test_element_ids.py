@@ -365,12 +365,36 @@ def test_a_label_that_shares_its_head_with_the_description_matches(text, descrip
     assert _touched(page) == [("x", "click", (), {})]
 
 
+@pytest.mark.parametrize("text, description", [
+    ("退出登录", "登录"), ("取消关注", "关注"), ("移除收藏", "收藏"), ("取消订阅", "订阅"), ("禁用通知", "通知"),
+    ("删除订单", "订单"), ("关闭广告", "广告"), ("注销账号", "账号"),
+    ("Cancel order", "order"), ("Remove friend", "friend"), ("Unsubscribe", "subscribe"), ("Hide reply", "reply"),
+])
+def test_a_label_that_is_a_negation_plus_the_description_is_not_a_match(text, description):
+    """「退出登录」不是「登录」、「取消收藏」不是「收藏」：文字恰好是反义动词加描述时，对上的是反面——
+    attach 模式下点掉的是用户真实的登录态 / 关注。描述照原文写才是要它。"""
+    proxy, page = _proxy({"tag": "button", "text": text, "id": "x"})
+    assert _dispatch(proxy, {"action": "find_and_act", "description": description})["ok"] is False
+    assert page.actions == []
+    assert _dispatch(proxy, {"action": "find_and_act", "description": text})["ok"]       # 照原文写就要得到
+    assert _touched(page) == [("x", "click", (), {})]
+
+
+@pytest.mark.parametrize("text, description", [("加载更多", "更多"), ("查看详情", "详情"), ("展开全部", "全部"),
+                                               ("返回首页", "首页"), ("Load more", "more")])
+def test_a_verb_plus_the_description_still_matches_when_the_verb_is_not_a_negation(text, description):
+    proxy, page = _proxy({"tag": "button", "text": text, "id": "x"})
+    assert _dispatch(proxy, {"action": "find_and_act", "description": description})["ok"]
+    assert _touched(page) == [("x", "click", (), {})]
+
+
 def test_a_label_that_starts_with_the_description_outranks_one_that_ends_with_it():
-    """描述「登录」：「登录/注册」与「退出登录」里都有它——在文字开头的更可信，何况点错了是退出。"""
-    proxy, page = _proxy({"tag": "a", "text": "退出登录", "id": "out", "href": "#"},
-                         {"tag": "a", "text": "登录/注册", "id": "in", "href": "#"})
+    """描述「登录」：「登录/注册」与「微信登录」里都有它——在文字开头的更可信。「退出登录」根本不算。"""
+    proxy, page = _proxy({"tag": "a", "text": "微信登录", "id": "wx", "href": "#"},
+                         {"tag": "a", "text": "登录/注册", "id": "in", "href": "#"},
+                         {"tag": "button", "text": "退出登录", "id": "out"})
     res = _dispatch(proxy, {"action": "find_and_act", "description": "登录"})
-    assert res["ok"] and res["matched_element"]["id"] == 2 and _touched(page) == [("in", "click", (), {})]
+    assert res["ok"] and res["match_score"] == 80 and _touched(page) == [("in", "click", (), {})]
     proxy, page = _proxy({"tag": "button", "text": "登录", "id": "exact"}, {"tag": "a", "text": "登录 >", "id": "arrow", "href": "#"})
     assert _dispatch(proxy, {"action": "find_and_act", "description": "登录"})["matched_element"]["id"] == 1   # 完全相同的仍然最高
 
@@ -577,6 +601,8 @@ def test_a_step_without_a_page_is_not_called_an_unknown_error(monkeypatch):
     "Page.hover: Timeout 3000ms exceeded.",
     "登录命令第 2 条（fill_form）失败: #user: Locator.fill: Timeout 800ms exceeded. — <div></div> intercepts "
     "pointer events",
+    "打不开 profile 的 origin https://x.example 判不了登录态：Page.goto: Timeout 30000ms exceeded. — "
+    "navigating to \"https://x.example/\", waiting until \"load\"",
     "导航失败: net::ERR_CONNECTION_REFUSED at http://x.example/",
 ])
 def test_a_browser_error_passed_through_by_a_command_is_still_read_by_its_clue(message):

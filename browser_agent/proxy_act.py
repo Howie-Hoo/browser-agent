@@ -123,6 +123,11 @@ _CANDIDATE_LIMIT = 5            # 认不准时列出的候选上限
 _WORD_CHAR = r"[A-Za-z0-9_]"    # 带拉丁字母或数字的文字按整词对（no 不算对上 Note）
 _MIN_OVERLAP = 0.5              # 其余文字（中文没有词边界）看最长的一段公共子串：不短于两边较短一方的一半
 _OVERLAP_TEXT_LIMIT = 40        # 超过这么长的文字不这样比（是一句话，不是元素的名字）
+# 元素文字恰好是「这些词 + 描述」时不算对上：「退出登录」对「登录」、「取消收藏」对「收藏」——对上的是
+# 反面，在 attach 模式下点掉的是用户真实的登录态 / 关注。只认这一种形状，表外的（「加载更多」对
+# 「更多」、「查看详情」对「详情」）照常；表外的反义词也照常，所以表只收最常见的那些
+_NEGATIONS = ("退出", "注销", "登出", "取消", "移除", "删除", "禁用", "停用", "关闭", "隐藏", "收起",
+              "cancel ", "remove ", "delete ", "disable ", "hide ", "close ", "unfollow ", "unsubscribe ", "un")
 
 
 def _element_number(element_id) -> tuple:
@@ -377,8 +382,10 @@ class BrowserProxyAct:
             return 0
         if text == description:
             base = 100
+        elif any(text == word + description for word in _NEGATIONS):
+            return 0                                    # 「退出登录」不是「登录」：见 _NEGATIONS
         elif description in text:
-            # 描述在文字开头的更可信（「登录/注册」），前面还挂着别的字的差一截（「退出登录」）
+            # 描述在文字开头的更可信（「登录/注册」），前面还挂着别的字的差一截（「微信登录」）
             base = min(99, 50 + int(len(description) / len(text) * 50) + (10 if text.startswith(description) else 0))
         else:
             overlap = _overlap(text, description)
