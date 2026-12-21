@@ -8,6 +8,7 @@ BrowserProxyAct — 语义动作与高级交互动作 Mixin
 from __future__ import annotations
 
 import asyncio
+import re
 import time
 from typing import Optional
 
@@ -32,12 +33,13 @@ _HOVER_APPEARED_MENUS_JS = """
 
 _DESCRIPTION_PROBLEM = "description 不能为空：用文字描述要操作的元素（如「登录按钮」）"
 # ── 页面不出帧的时候 ───────────────────────────────────────────────
-# Playwright 点击前要等元素「稳定」，这一步靠页面的动画帧：帧不来就一路等到超时。后台标签页、
-# 被遮住的窗口就是这样（连上的浏览器没有 Playwright 自起浏览器的那几个防后台节流参数）。
-# 所以先探一下出不出帧：出帧就照常交给 Playwright（可操作性检查与它的诊断最全）；不出帧就
-# 不等它——自己看得到点不到，按坐标发真实鼠标事件 / 键盘输入，到点还做不了照样报得出原因
-# 页面自己报 hidden（后台标签页）时直接按不出帧，不看动画帧：隐藏的页里定时器也被节流，而主世界
-# 的 requestAnimationFrame 还可能被站点脚本换成 setTimeout 之类的实现，单看它会说「出帧」
+# Playwright 点击前要等元素「稳定」，这一步靠页面的动画帧：帧不来就一路等到超时。页面不出帧是
+# 少见的事（机器过载时见过；站点脚本把主世界的 requestAnimationFrame 换成不触发的实现也算）——
+# attach 模式下服务连着的浏览器里，后台标签页照常出帧。所以先探一下出不出帧：出帧就照常交给
+# Playwright（可操作性检查与它的诊断最全）；不出帧就不等它——自己看得到点不到，按坐标发真实鼠标
+# 事件 / 键盘输入，到点还做不了照样报得出原因。页面自己报 hidden 时直接按不出帧，不看动画帧：
+# 隐藏的页里定时器也被节流，而主世界的 requestAnimationFrame 还可能被站点脚本换成别的实现，单看
+# 它会说「出帧」
 _FRAMES_RUNNING_JS = """() => document.visibilityState === 'hidden'
     ? false
     : new Promise(resolve => {
@@ -47,14 +49,14 @@ _FRAMES_RUNNING_JS = """() => document.visibilityState === 'hidden'
 """
 _FRAMES_PROBE_SEC = 1.5              # 探测本身的时限：页面不应答时同样按「不出帧」处理
 _RETRY_SEC = 0.05                    # 不出帧时两次可操作检查之间的间隔
-_NO_FRAMES_NOTE = ("页面当前不出帧（多半在后台标签页里）：没有等 Playwright 的可操作性检查，"
-                   "按元素位置与命中检查直接发了真实输入事件")
+_NO_FRAMES_NOTE = ("页面当前不出帧：没有等 Playwright 的可操作性检查，按元素位置与命中检查直接发了"
+                   "真实输入事件")
 
 # 不出帧时的可操作检查与点击点：有尺寸、没隐藏、没禁用；滚进视口；从元素所在的文档一路往外，
 # 每一层看这个点上点得到的是不是它（或它的后代 / 它所在的框架）。返回主视口坐标，或一句原因
 # （措辞与 Playwright 的一致：失败提示按同一张线索表读）。
 # 有意的取舍：命中检查与发鼠标事件是两次调用、不是原子的——中间页面变了会点到旧坐标；点完也
-# 不复核（勾选状态、填进去的值）。不出帧的页面（后台标签页）上布局很少变，Playwright 那一层
+# 不复核（勾选状态、填进去的值）。Playwright 那一层
 # 「把命中核对随输入事件一起下发」这里拿不到。已知边界：iframe 带 CSS transform 时坐标换算会偏；
 # scroll-behavior: smooth 的滚动容器不出帧时滚不到位
 _ELEMENT_POINT_JS = """el => {
@@ -112,6 +114,14 @@ _CHECKED_JS = "el => !!el.checked"
 _ID_HINT = "编号是 get_interactive_elements 的清单 / get_annotated_dom 的截图上那个元素的序号，只对那一刻的页面有效：页面变化后重新获取"
 # find_and_act 的 act 能对元素做的动作
 _FOUND_ACTIONS = frozenset({"click", "fill", "check"})
+# find_and_act 在多大的范围里找、认不准时怎么办
+_FIND_LIMIT = 1000              # 在整页的可交互元素里找（get_interactive_elements 缺省只列前 50 个）
+_SHOW_LIMIT = 60                # 对不上时回给调用方的清单最多列这么多项
+_MIN_SCORE = 30                 # 最高的分不到它（只是单个词碰巧对上）就不动手
+_CANDIDATE_LIMIT = 5            # 认不准时列出的候选上限
+_WORD_CHAR = r"[A-Za-z0-9_]"    # 带拉丁字母或数字的文字按整词对（no 不算对上 Note）
+_MIN_OVERLAP = 0.5              # 其余文字（中文没有词边界）看最长的一段公共子串：不短于两边较短一方的一半
+_OVERLAP_TEXT_LIMIT = 40        # 超过这么长的文字不这样比（是一句话，不是元素的名字）
 
 
 def _element_number(element_id) -> tuple:
@@ -135,23 +145,94 @@ def _is_listed_element(desc: dict, listed: dict) -> bool:
     return desc["tag"] == listed_tag and (desc["type"] or None) == (listed_type.rstrip("]") or None)
 
 
-def _found_result(best_el: dict, best_score: float, best_source: str, low_confidence: bool,
-                  action_result: dict) -> dict:
+def _found_result(best_el: dict, best_score: float, best_source: str, action_result: dict) -> dict:
     """find_and_act 的结果：动作没做成时，原因放在顶层——调用方只读 error 也拿得到它。"""
     ok = action_result.get("ok", True)
     result = {"ok": ok, "matched_element": best_el, "match_score": best_score,
-              "match_source": best_source, "low_confidence": low_confidence, "action_result": action_result}
-    hints = []
+              "match_source": best_source, "action_result": action_result}
+    hint = ""
     if not ok:
         result["error"] = action_result.get("error") or "动作没有做成"
-        hints.append(action_result.get("ai_hint") or action_result.get("suggestion") or "")
-    if low_confidence:
-        hints.append(f"低置信度匹配（得分 {best_score}/100，来源 {best_source}），匹配到 "
-                     f"'{best_el.get(best_source) or best_el.get('text')}'，请确认是否为目标元素。"
-                     f"如有误，请查看 all_elements（调用 get_interactive_elements）后手动指定。")
-    result["ai_hint"] = " ".join(hint for hint in hints if hint) or None
+        hint = action_result.get("ai_hint") or action_result.get("suggestion") or ""
+    result["ai_hint"] = hint or None
     return result
 
+
+def _norm(text) -> str:
+    """匹配前统一写法：小写，首尾与中间的多余空白压成一个空格。"""
+    return " ".join(str(text or "").lower().split())
+
+
+def _longest_common_run(a: str, b: str) -> int:
+    """两段文字最长的一段公共子串有几个字。"""
+    row = [0] * (len(b) + 1)
+    best = 0
+    for i, left in enumerate(a, 1):
+        diagonal = 0
+        for j, right in enumerate(b, 1):
+            above = row[j]
+            row[j] = diagonal + 1 if left == right else 0
+            best = max(best, row[j])
+            diagonal = above
+    return best
+
+
+def _overlap(source_text: str, description: str) -> float:
+    """元素这一段文字（已统一写法）与描述共有的程度，0 = 没有公共部分。带拉丁字母或数字的文字按整词比：
+    整段文字作为完整的词出现在描述里才算（否则 no 会算对上 Note）。其余文字（中文没有词边界）看最长
+    的一段公共子串占两边较短一方的比例：「登录」对「登录按钮」是 1，「请输入手机号」对「手机号输入框」是 0.5。"""
+    if re.search(_WORD_CHAR, source_text):
+        whole = rf"(?<!{_WORD_CHAR}){re.escape(source_text)}(?!{_WORD_CHAR})"
+        return 1.0 if re.search(whole, description) else 0
+    if (len(source_text) > _OVERLAP_TEXT_LIMIT or len(description) > _OVERLAP_TEXT_LIMIT * 4
+            or not set(source_text) & set(description)):
+        return 0
+    return _longest_common_run(source_text, description) / min(len(source_text), len(description))
+
+
+def _candidate(score: float, el: dict, source: str) -> dict:
+    """认不准时回给调用方的一个候选：带编号与文字就能 click_by_id，带 selector 就能 click。"""
+    return {"id": el["id"], "text": el.get("text") or el.get(source), "type": el.get("type"),
+            "selector": el.get("selector"), "score": score, "source": source}
+
+
+def _undecided(group: list, low: bool) -> dict:
+    """认不准就不动手的结果：说清为什么，列出候选（最多 _CANDIDATE_LIMIT 个），告诉调用方怎么指认。
+    error 那句以「只按…」「同分…」开头，描述由调用方放在句首。"""
+    shown = [_candidate(*c) for c in group[:_CANDIDATE_LIMIT]]
+    if low:
+        error = f"只按单个词对上了「{shown[0]['text']}」（得分 {shown[0]['score']:g}），不执行"
+        hint = ("把描述写成元素上能看到的文字（如「登录」「登录按钮」），不要写成一句话；"
+                "或先 get_interactive_elements 看清单")
+    else:
+        names = "、".join(f"#{c['id']} {c['text']}" for c in shown) + ("…" if len(group) > len(shown) else "")
+        error = f"同分匹配到 {len(group)} 个元素，不猜是哪一个：{names}"
+        hint = ("换一个能把它们区分开的描述（带上各自的文字），或从 candidates 里挑一个："
+                "click_by_id 带 id 与 text，或 click 带 selector")
+    return {"ok": False, "error": error, "candidates": shown, "ai_hint": hint}
+
+
+def _pick_one(ranked: list) -> tuple:
+    """从按得分从高到低排好的候选里定下要动的那个：(候选, None)；认不准时是 (None, 不动手的结果)
+    ——同分的有好几个，说不清是哪一个；或最高的分也不够，只是单个词碰巧对上。"""
+    best_score = ranked[0][0]
+    if best_score >= _MIN_SCORE and all(c[0] < best_score for c in ranked[1:]):
+        return ranked[0], None
+    low = best_score < _MIN_SCORE
+    group = ranked if low else [c for c in ranked if c[0] == best_score]
+    return None, _undecided(group, low)
+
+
+def _not_found(description: str, items: list) -> dict:
+    """整页的可交互元素都对不上：把清单的前几项回给调用方，让它从里面指认。"""
+    return {
+        "ok": False,
+        "error": f"未找到匹配 '{description}' 的元素",
+        "all_elements": items[:_SHOW_LIMIT],
+        "ai_hint": (f"描述 '{description}' 与页面上 {len(items)} 个可交互元素都对不上。all_elements "
+                    f"列出前 {min(len(items), _SHOW_LIMIT)} 个：从里面用 click_by_id（带 text）或 "
+                    f"click / fill（带 selector）指认；元素更多时用 get_interactive_elements 带 limit 取"),
+    }
 
 class BrowserProxyAct:
     """按编号操作、语义查找并执行、悬停子菜单与拖拽动作。"""
@@ -261,7 +342,7 @@ class BrowserProxyAct:
 
     # ── 语义查找与执行 ─────────────────────────────────────
 
-    # 匹配源优先级权重
+    # 匹配源与权重：元素自己的文字最可信，其次是关联的 label、aria-label、占位文字、title
     _MATCH_SOURCES = [
         ("text", 1.0),
         ("label", 0.9),
@@ -271,76 +352,68 @@ class BrowserProxyAct:
     ]
 
     @staticmethod
-    def _score_match(desc_lower: str, source_text: str, weight: float) -> float:
-        """对单个匹配源计算分数，乘以权重"""
-        text = (source_text or "").lower()
+    def _score_match(description: str, source_text, weight: float) -> float:
+        """一个匹配源对得上多少分（0 = 对不上），乘以该源的权重。description 已统一写法。从高到低：
+        与描述完全相同；描述是这段文字的一部分（占得越多越高）；两者有一段不小的公共文字
+        （共有得越多、这段文字越长越具体越高）；只有描述里的某个词出现在这段文字里。"""
+        text = _norm(source_text)
         if not text:
             return 0
-        if text == desc_lower:
+        if text == description:
             return 100 * weight
-        elif desc_lower in text:
-            return (50 + int((len(desc_lower) / max(len(text), 1)) * 50)) * weight
-        elif any(w in text for w in desc_lower.split() if len(w) > 1):
+        if description in text:
+            return (50 + int(len(description) / len(text) * 50)) * weight
+        overlap = _overlap(text, description)
+        if overlap >= _MIN_OVERLAP and overlap * min(len(text), len(description)) >= 2:
+            return (40 + 40 * overlap + min(len(text), 20)) * weight
+        if any(word in text for word in description.split() if len(word) > 1):
             return 20 * weight
         return 0
 
-    def _rank_candidates(self, items: list, desc_lower: str) -> list:
-        """对可交互元素列表按多源匹配评分，返回 (score, el, source) 候选列表。"""
+    def _rank_candidates(self, items: list, description: str) -> list:
+        """页面上对得上的可交互元素，按得分从高到低（同分保持清单顺序）：[(得分, 元素, 来源)]。"""
         candidates = []
         for el in items:
-            best_score_for_el = 0
-            best_source = None
-            for source_name, weight in self._MATCH_SOURCES:
-                score = self._score_match(desc_lower, el.get(source_name), weight)
-                if score > best_score_for_el:
-                    best_score_for_el = score
-                    best_source = source_name
-            if best_score_for_el > 0:
-                candidates.append((best_score_for_el, el, best_source))
-        return candidates
+            score, source = max(((self._score_match(description, el.get(name), weight), name)
+                                 for name, weight in self._MATCH_SOURCES), key=lambda pair: pair[0])
+            if score > 0:
+                candidates.append((score, el, source))
+        return sorted(candidates, key=lambda c: -c[0])
 
     async def find_and_act(self, description: str, act: str = "click", value=None,
                            timeout: Optional[int] = None) -> dict:
         """语义搜索元素并立即执行动作（一步到位，减少 AI 往返次数）。
-        description: 自然语言描述，如 "登录按钮"、"手机号输入框"
+        description: 元素的文字，如 "登录"、"登录按钮"、"手机号输入框"——元素上能看到的文字出现在
+        描述里就对得上
         act: click | fill | check | get_text
-        匹配源：text / label / ariaLabel / placeholder / title（多源评分取最高）
+        匹配源：text / label / ariaLabel / placeholder / title（多源评分取最高），在整页的可交互元素里找
 
         动作落在匹配到的那个元素上——真实输入事件，经 Playwright 的可操作性检查（timeout 转给
-        它）；页面不出帧时（后台标签页）不等它，按元素位置与命中检查直接发，结果里带 note。
-        不看它有没有 selector。兜底机制：
-          - 未匹配到 → 返回全部元素清单 + 建议改用 get_interactive_elements 手动定位
-          - 低置信度匹配（相似度 < 30%）→ 标注警告，AI 自行决定是否继续
+        它）；页面不出帧时不等它，按元素位置与命中检查直接发，结果里带 note。不看它有没有 selector。
+        认不准就不动手：
+          - 整页都对不上 → 清单的前几项 + 从里面指认的建议
+          - 同分匹配到多个、或只是单个词碰巧对上 → ok=false，error 说为什么，candidates 列出候选
           - 动作没做成 → ok=false，error 是原因（被谁挡住、不可见……），action_result 是细节
         """
         if not isinstance(description, str) or not description.strip():
             return {"ok": False, "error": _DESCRIPTION_PROBLEM}     # 空描述会「匹配」到第一个有文字的元素
+        description = description.strip()
         # 不读缓存：编号是清单里的位置，清单必须是此刻的——上一步刚改过页面时，两秒内的缓存
         # 已经不对了
-        items = (await self.get_interactive_elements(limit=60, _use_cache=False)).get("elements", [])
-        candidates = self._rank_candidates(items, description.strip().lower())
-
-        if not candidates:
-            emit({"type": "find_and_act", "found": False})
-            return {
-                "ok": False,
-                "error": f"未找到匹配 '{description}' 的元素",
-                "all_elements": items,
-                "ai_hint": (
-                    f"描述 '{description}' 未匹配到任何可交互元素。"
-                    f"可用元素清单已在 all_elements 中返回。"
-                    f"建议：查看 all_elements 后用 click_by_id 或 click/fill 直接操作"
-                )
-            }
-
-        best_score, best_el, best_source = sorted(candidates, key=lambda x: -x[0])[0]
-        low_confidence = best_score < 30
-
+        items = (await self.get_interactive_elements(limit=_FIND_LIMIT, _use_cache=False)).get("elements", [])
+        ranked = self._rank_candidates(items, _norm(description))
+        emit({"type": "find_and_act", "description": description, "found": bool(ranked)})
+        if not ranked:
+            return _not_found(description, items)
+        best, doubt = _pick_one(ranked)
+        if best is None:
+            emit({"type": "find_and_act", "description": description, "ok": False, "undecided": doubt["error"]})
+            return {**doubt, "error": f"「{description}」{doubt['error']}"}
+        best_score, best_el, best_source = best
         action_result = await self._exec_found_action(best_el, act, value, timeout)
-        ok = action_result.get("ok", True)
-
-        emit({"type": "find_and_act", "description": description, "matched": best_el.get("text"), "score": best_score, "source": best_source, "ok": ok})
-        return _found_result(best_el, best_score, best_source, low_confidence, action_result)
+        emit({"type": "find_and_act", "description": description, "matched": best_el.get("text"),
+              "score": best_score, "source": best_source, "ok": action_result.get("ok", True)})
+        return _found_result(best_el, best_score, best_source, action_result)
 
     async def _exec_found_action(self, best_el: dict, action: str, value=None,
                                  timeout: Optional[int] = None) -> dict:

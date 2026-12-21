@@ -1,5 +1,6 @@
 """按编号 / 语义操作 — 编号在三处指同一个元素，动作落在匹配到的那个元素上，失败原因在顶层；
-页面不出帧（后台标签页）时不等 Playwright 的稳定检查，按坐标发真实输入。
+语义匹配在整页里找、元素自己的文字出现在描述里就算对上、认不准就不动手；页面不出帧时不等
+Playwright 的稳定检查，按坐标发真实输入。
 
 真实 BrowserProxy，底下是假浏览器（tests/fake_browser.py：页面带一份可交互元素清单）。列清单、
 标注、按编号取元素这三段脚本在真页面上是不是同一条规则，只有真浏览器验得了：
@@ -258,12 +259,122 @@ def test_no_match_lists_the_page_for_the_caller():
     assert [e["text"] for e in res["all_elements"]] == ["编辑", "删除"] and "all_elements" in res["ai_hint"]
 
 
-def test_a_low_confidence_match_is_flagged_and_still_acted_on():
+def test_a_match_on_a_single_word_is_not_acted_on():
+    """描述里只有「删除」这个词出现在一个长按钮上：只是碰巧，不是找到了——不动手，把对上一点点的
+    那个列出来，让调用方决定。"""
     proxy, page = _proxy({"tag": "button", "text": "确认删除所选订单吗", "id": "confirm"})
     res = _dispatch(proxy, {"action": "find_and_act", "description": "删除 全部"})
-    assert res["ok"] and res["low_confidence"] is True
-    assert res["ai_hint"].startswith("低置信度匹配（得分 20.0/100，来源 text）") and "手动指定。" in res["ai_hint"]
-    assert _touched(page) == [("confirm", "click", (), {})]
+    assert res["ok"] is False
+    assert res["error"] == "「删除 全部」只按单个词对上了「确认删除所选订单吗」（得分 20），不执行"
+    assert res["candidates"] == [{"id": 1, "text": "确认删除所选订单吗", "type": "button", "selector": "#confirm",
+                                  "score": 20.0, "source": "text"}]
+    assert "元素上能看到的文字" in res["ai_hint"] and page.actions == []
+
+
+@pytest.mark.parametrize("description, element, source", [
+    ("登录按钮", {"tag": "button", "text": "登录", "id": "login"}, "text"),
+    ("点击登录", {"tag": "button", "text": "登录", "id": "login"}, "text"),
+    ("注册链接", {"tag": "a", "text": "注册", "id": "reg", "href": "#"}, "text"),
+    ("手机号输入框", {"tag": "input", "type": "text", "placeholder": "请输入手机号", "id": "phone"}, "placeholder"),
+    ("Sign in button", {"tag": "button", "text": "Sign in", "id": "signin"}, "text"),
+    ("  sign   IN   button ", {"tag": "button", "text": "Sign in", "id": "signin"}, "text"),
+    ("please GO to the next page", {"tag": "button", "text": "Go", "id": "go"}, "text"),
+])
+def test_the_elements_own_text_inside_the_description_matches(description, element, source):
+    """中文没有空格，「登录按钮」切不出「登录」；英文的多词描述同理，按词切完也不剩什么。元素自己的
+    文字整个出现在描述里就算对上，按对得上的那个源记。"""
+    proxy, page = _proxy(element)
+    res = _dispatch(proxy, {"action": "find_and_act", "description": description})
+    assert res["ok"] and res["match_source"] == source and res["matched_element"]["id"] == 1
+    assert "low_confidence" not in res and res["ai_hint"] is None
+    assert _touched(page) == [(element["id"], "click", (), {})]
+
+
+def test_a_label_that_shares_its_core_with_the_description_matches():
+    """占位文字「请输入手机号码」与描述「手机号输入框」谁也不包含谁，共有的「手机号」占了一半：算对上。"""
+    proxy, page = _proxy({"tag": "input", "type": "text", "placeholder": "请输入手机号码", "id": "phone"})
+    res = _dispatch(proxy, {"action": "find_and_act", "description": "手机号输入框", "act": "fill", "value": "138"})
+    assert res["ok"] and res["match_source"] == "placeholder" and _touched(page) == [("phone", "fill", ("138",), {})]
+
+
+def test_a_label_that_shares_only_its_core_loses_to_one_that_is_fully_in_the_description():
+    proxy, page = _proxy({"tag": "button", "text": "登录", "id": "login"},
+                         {"tag": "a", "text": "第三方登录", "id": "third", "href": "#"})
+    res = _dispatch(proxy, {"action": "find_and_act", "description": "登录按钮"})
+    assert res["ok"] and res["matched_element"]["id"] == 1 and _touched(page) == [("login", "click", (), {})]
+
+
+def test_the_more_specific_of_two_named_elements_wins():
+    proxy, page = _proxy({"tag": "button", "text": "登录", "id": "login"}, {"tag": "button", "text": "微信登录", "id": "wx"})
+    res = _dispatch(proxy, {"action": "find_and_act", "description": "用微信登录"})
+    assert res["ok"] and res["matched_element"]["id"] == 2 and _touched(page) == [("wx", "click", (), {})]
+
+
+@pytest.mark.parametrize("text, description", [
+    ("是", "确认是否继续"), ("×", "关闭 ×"), ("No", "Note: open settings"), ("OK", "booking confirmed"),
+    ("确定", "确认删除"), ("请输入手机号", "邮箱输入框"), ("请输入验证码", "手机号输入框"),
+])
+def test_a_single_character_or_part_of_a_longer_word_is_not_the_elements_name(text, description):
+    """一个字的文字、拉丁文字里更长单词的一部分、只沾到一两个字的，都不算对上。"""
+    proxy, page = _proxy({"tag": "input", "type": "text", "text": text, "id": "x", "placeholder": text})
+    res = _dispatch(proxy, {"action": "find_and_act", "description": description})
+    assert res["ok"] is False and res["error"] == f"未找到匹配 '{description}' 的元素"
+    assert page.actions == []
+
+
+def test_equal_best_matches_are_listed_not_guessed():
+    """三行各有一个「删除」：说不清是哪一行的——不点第一行碰运气，把同分的都列出来。"""
+    rows = [{"tag": "button", "text": text, "id": f"{name}{i}"} for i in (1, 2, 3) for name, text in
+            (("edit", "编辑"), ("del", "删除"))]
+    proxy, page = _proxy(*rows)
+    res = _dispatch(proxy, {"action": "find_and_act", "description": "删除"})
+    assert res["ok"] is False
+    assert res["error"] == "「删除」同分匹配到 3 个元素，不猜是哪一个：#2 删除、#4 删除、#6 删除"
+    assert [(c["id"], c["selector"], c["score"]) for c in res["candidates"]] == [
+        (2, "#del1", 100.0), (4, "#del2", 100.0), (6, "#del3", 100.0)]
+    assert "click_by_id 带 id 与 text" in res["ai_hint"] and page.actions == []
+
+
+def test_no_more_than_five_candidates_are_listed():
+    proxy, page = _proxy(*[{"tag": "button", "text": "回复", "id": f"r{i}"} for i in range(7)])
+    res = _dispatch(proxy, {"action": "find_and_act", "description": "回复"})
+    assert res["ok"] is False and len(res["candidates"]) == 5 and page.actions == []
+    assert res["error"] == ("「回复」同分匹配到 7 个元素，不猜是哪一个："
+                            "#1 回复、#2 回复、#3 回复、#4 回复、#5 回复…")
+
+
+def test_a_clear_best_match_wins_though_others_score_lower():
+    proxy, page = _proxy({"tag": "button", "text": "删除", "id": "del"},
+                         {"tag": "button", "text": "删除全部", "id": "del-all"})
+    res = _dispatch(proxy, {"action": "find_and_act", "description": "删除"})
+    assert res["ok"] and res["match_score"] == 100 and _touched(page) == [("del", "click", (), {})]
+
+
+def _filler(count):
+    return [{"tag": "a", "text": f"导航链接{i}", "id": f"n{i}", "href": "#"} for i in range(count)]
+
+
+def test_the_whole_page_is_searched_not_only_its_first_sixty_elements():
+    proxy, page = _proxy(*_filler(70), {"tag": "button", "text": "目标按钮", "id": "target"})
+    res = _dispatch(proxy, {"action": "find_and_act", "description": "目标按钮"})
+    assert res["ok"] and _touched(page) == [("target", "click", (), {})]
+    assert page.limits == [proxy_act._FIND_LIMIT]
+
+
+def test_a_page_without_the_element_lists_only_its_first_sixty_elements():
+    proxy, _ = _proxy(*_filler(70))
+    res = _dispatch(proxy, {"action": "find_and_act", "description": "结算"})
+    assert res["ok"] is False and len(res["all_elements"]) == 60
+    assert "与页面上 70 个可交互元素都对不上" in res["ai_hint"] and "get_interactive_elements 带 limit" in res["ai_hint"]
+
+
+def test_a_cached_listing_is_cut_to_the_limit_asked_for():
+    """两秒内同一页面再列清单走缓存：缓存里那份可能列得比这次要的多，拿到的也该按这次的 limit 截。"""
+    proxy, _ = _proxy(*_filler(70))
+    assert _dispatch(proxy, {"action": "get_interactive_elements", "limit": 70})["total"] == 70
+    again = _dispatch(proxy, {"action": "get_interactive_elements"})
+    assert again["cached"] is True and len(again["elements"]) == 50 and again["total"] == 50
+    assert _dispatch(proxy, {"action": "get_interactive_elements", "limit": 65})["total"] == 65
 
 
 # ── 清单本身 ──────────────────────────────────────────────────────
@@ -296,6 +407,23 @@ def test_a_find_and_act_step_that_is_blocked_carries_the_cause(monkeypatch):
     assert step["data"]["matched_element"]["text"] == "删除" and report["errors"][0]["error"] == COVERED_ERROR
 
 
+def test_a_refusal_the_command_itself_reported_is_not_called_an_unknown_error(monkeypatch):
+    """没找到 / 认不准是命令自己报的：possible_cause 就是那句 error，不标「未知错误」；候选与建议照带。"""
+    state, proxy = _wired(monkeypatch)
+    _run([{"action": "navigate", "url": "http://target.example/"}])
+    proxy._pages["s"].set_elements({"tag": "button", "text": "删除", "id": "del-1"},
+                                   {"tag": "button", "text": "删除", "id": "del-2"})
+    step = _run([{"action": "find_and_act", "description": "删除"}])["steps"][0]
+    assert step["error"] == "「删除」同分匹配到 2 个元素，不猜是哪一个：#1 删除、#2 删除"
+    assert step["hint"]["possible_cause"] == step["error"]
+    assert step["hint"]["suggestion"] == step["data"]["ai_hint"] and "click_by_id" in step["hint"]["suggestion"]
+    assert [c["selector"] for c in step["data"]["candidates"]] == ["#del-1", "#del-2"]
+    proxy._pages["s"].set_elements(EDIT)
+    step = _run([{"action": "find_and_act", "description": "结算"}])["steps"][0]
+    assert step["hint"]["possible_cause"] == "未找到匹配 '结算' 的元素"
+    assert proxy._pages["s"].actions == []                    # 两次都没动页面上任何元素
+
+
 def test_a_click_by_id_step_that_cannot_find_its_number_carries_the_reason(monkeypatch):
     state, proxy = _wired(monkeypatch)
     _run([{"action": "navigate", "url": "http://target.example/"}])
@@ -306,7 +434,7 @@ def test_a_click_by_id_step_that_cannot_find_its_number_carries_the_reason(monke
     assert report["steps"][0]["hint"]["suggestion"] == "编号是 get_interactive_elements 的清单 / get_annotated_dom 的截图上那个元素的序号，只对那一刻的页面有效：页面变化后重新获取"
 
 
-# ── 页面不出帧（后台标签页）────────────────────────────────────────
+# ── 页面不出帧 ─────────────────────────────────────────────────────
 
 @pytest.fixture(autouse=True)
 def brisk_polling(monkeypatch):
@@ -321,8 +449,8 @@ def test_in_a_page_that_stops_producing_frames_the_click_is_sent_by_coordinates(
     page.frames_running = False
     res = _dispatch(proxy, {"action": "click_by_id", "id": 2, "timeout": 5000})
     assert res["ok"] and res["clicked"]["id_attr"] == "del"
-    assert res["note"] == ("页面当前不出帧（多半在后台标签页里）：没有等 Playwright 的可操作性检查，"
-                           "按元素位置与命中检查直接发了真实输入事件")
+    assert res["note"] == ("页面当前不出帧：没有等 Playwright 的可操作性检查，按元素位置与命中检查"
+                           "直接发了真实输入事件")
     assert page.mouse_clicks == [(10.0, 20.0)] and page.actions == []      # 没有去等 Playwright 的稳定检查
     assert page.handles[0].disposed
 

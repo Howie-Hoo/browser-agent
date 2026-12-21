@@ -84,6 +84,12 @@ with BrowserAgentClient(base_url="http://localhost:3000") as client:
 
 **CLI:** `status | start | run '<command-array JSON or file>' | check <type> | reset | stop-session | sites [domain] | find-url [keywords…] | attach <dir|--discover|--probe folder|--forget> | shutdown`; plus `browser-agent-cleanup [--port PORT] [--orphans-only]` (precise cleanup of the instances and process trees this service has on record — never a pattern kill by name)
 
+```bash
+browser-agent-client run '[{"action":"get_title"},{"action":"find_and_act","description":"Sign in","act":"click"}]' --port=7788
+# stdout = the POST /run response (one JSON document: every step's data / error / hint), the same shape the
+# Python API returns; progress lines (service start, summary, report path) go to stderr. Same for check
+```
+
 All 92 commands (plus the two batch-level macros `loop` / `multi_page_batch`) and the HTTP endpoints: [docs/command-reference.md](docs/command-reference.md) (in Chinese). More install options (plugin channel, one line to your AI) under [Install](#install).
 
 **Attach your daily browser (attach mode):**

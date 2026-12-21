@@ -128,6 +128,29 @@ Document.prototype.querySelectorAll = function () {
 };
 </script></body></html>"""
 
+# 语义匹配页：?n=<页首放多少个链接>&rows=<几行「编辑 / 删除」>。链接把后面的元素挤到清单第 60 个之外
+SEMANTIC_PAGE = """<!doctype html><html><head><title>语义页</title></head><body>
+<div id="log"></div><nav id="nav"></nav>
+<button id="login" onclick="log('login')">登录</button>
+<input id="phone" placeholder="请输入手机号" oninput="log('phone:' + this.value)">
+<button id="target" onclick="log('target')">目标按钮</button>
+<div id="rows"></div>
+<script>
+function log(x) { document.getElementById('log').textContent += ' ' + x; }
+const q = new URLSearchParams(location.search);
+const nav = document.getElementById('nav');
+for (let i = 0; i < Number(q.get('n') || 0); i++) {
+  const a = document.createElement('a'); a.href = '#n' + i; a.textContent = '导航链接' + i; nav.appendChild(a);
+}
+const rows = document.getElementById('rows');
+for (let i = 1; i <= Number(q.get('rows') || 0); i++) {
+  const div = document.createElement('div');
+  div.innerHTML = '<span>订单' + i + '</span> <button onclick="log(\\'edit' + i + '\\')">编辑</button>' +
+                  ' <button onclick="log(\\'del' + i + '\\')">删除</button>';
+  rows.appendChild(div);
+}
+</script></body></html>"""
+
 # 噪点页：JPEG 与 PNG 的体积对比用。纯色 / 文字页上 PNG 可能比 JPEG 还小
 # （无损压缩对大片相同颜色极有效），只有照片型内容（不可压缩的随机像素）才能
 # 稳定体现 JPEG 的体积优势
@@ -161,6 +184,8 @@ class _Handler(http.server.BaseHTTPRequestHandler):
             body = IFRAME_PAGE
         elif self.path.startswith("/second"):
             body = SECOND_PAGE
+        elif self.path.startswith("/semantic"):
+            body = SEMANTIC_PAGE
         elif self.path.startswith("/noise"):
             body = NOISE_PAGE
         elif self.path.startswith("/xy"):
@@ -307,17 +332,23 @@ class Service:
 
 
 def run_cli(home: str, *args, port: int, timeout: float = 90) -> tuple:
-    """真实 CLI 子进程（agent 的实际用法）：隔离 HOME + PYTHONPATH + 仓库 cwd。
+    """真实 CLI 子进程（agent 的实际用法）：隔离 HOME + PYTHONPATH + 仓库 cwd。返回 (退出码, stdout+stderr)。"""
+    code, out, err = run_cli_streams(home, *args, port=port, timeout=timeout)
+    return code, out + err
 
-    返回 (exit_code, stdout+stderr)。CLI 启动契约（环境注入/解释器/cwd）的
-    唯一实现——lifecycle 与 attach 两套 E2E 共用，不各抄一份。
+
+def run_cli_streams(home: str, *args, port: int, timeout: float = 90) -> tuple:
+    """同 run_cli，但标准输出与标准错误分开回：(退出码, stdout, stderr)——命令行把报告的 JSON 放在
+    stdout 上、过程信息放在 stderr 上，断言要分开看。
+
+    CLI 启动契约（环境注入/解释器/cwd）的唯一实现——lifecycle 与 attach 两套 E2E 共用，不各抄一份。
     """
     # port 是必填关键字：不传就会落到默认端口——那上面跑着用户真实的服务
     cmd = [sys.executable, "-m", "browser_agent.client", *args, f"--port={port}"]
     r = subprocess.run(
         cmd, capture_output=True, encoding="utf-8", timeout=timeout,
         env=isolated_env(home), cwd=REPO, check=False)
-    return r.returncode, (r.stdout or "") + (r.stderr or "")
+    return r.returncode, r.stdout or "", r.stderr or ""
 
 
 def ok_step(report, idx):

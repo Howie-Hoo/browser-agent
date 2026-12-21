@@ -68,7 +68,7 @@ Python ≥ 3.10；Windows / macOS / Linux 三平台同一套代码，
   → `browser_agent/proxy_extract.py`
 - 按编号与语义动作（mixin：click_by_id / find_and_act——按清单里的位置取到元素、核对它还是
   清单里的那一项、用真实输入操作它：页面出帧时交给 Playwright 的可操作性检查，不出帧时按坐标
-  自己发；hover_submenu / drag_drop）→ `browser_agent/proxy_act.py`
+  自己发；语义匹配在整页里找、认不准不动手；hover_submenu / drag_drop）→ `browser_agent/proxy_act.py`
 - 截图（mixin：screenshot / clip_screenshot；落盘路径一律绝对路径，格式按 `path` 后缀推断、
   与后缀对不上才改写）→ `browser_agent/proxy_capture.py`
 - 点击/输入/表单/滚动命令族（mixin；`timeout` 经 `timeouts.playwright_timeout_kw` 转给
@@ -103,8 +103,10 @@ Python ≥ 3.10；Windows / macOS / Linux 三平台同一套代码，
   → `browser_agent/timeouts.py`
 - 客户端 Python API（`BrowserAgentClient`：`started_by_me` 谁拉起谁清理的事实源；只下发
   显式给出的配置；两种模式都以浏览器就绪为 `start` 成功标准；同时冷启动时复用先到的那台；
-  `run` 的入参先校验，形状不对不连接、不启动服务）→ `browser_agent/client.py`
-- 客户端命令行界面（严格参数解析、输出格式化、退出码）→ `browser_agent/cli.py`
+  `run` 的入参先校验，形状不对不连接、不启动服务；`report_for_output` 是命令行打印用的
+  那一份——失败截图换成落盘路径）→ `browser_agent/client.py`
+- 客户端命令行界面（严格参数解析、输出格式化、退出码；`run` / `check` 把应答的 JSON
+  放到 stdout、过程信息走 stderr）→ `browser_agent/cli.py`
 - 进程清理（只认实例记录：身份三重核对 + 优雅关停优先 + 按登记回收浏览器树 +
   多实例下只动目标实例 + `--orphans-only` 兜底模式；绝不按进程名全局查杀）→
   `browser_agent/cleanup.py`（命令行入口 `browser-agent-cleanup`）
@@ -122,7 +124,7 @@ Python ≥ 3.10；Windows / macOS / Linux 三平台同一套代码，
 ## 回归验证
 
 ```bash
-pytest tests/ -q                            # 1158 单测（macOS 上 1154 通过，4 支 Windows 专属用例跳过）。
+pytest tests/ -q                            # 1187 单测（macOS 上 1183 通过，4 支 Windows 专属用例跳过）。
                                            #  台架：fake_browser（假浏览器栈）+ browser_harness / server_harness /
                                            #  session_harness（各自领域共用的运行态与替身）；用例按关注点分文件：
                                            #  会话模型/锁语义/dispatch 命名空间/路由 ContextVar/标签页键归属/
@@ -150,7 +152,9 @@ pytest tests/ -q                            # 1158 单测（macOS 上 1154 通�
                                            #  截图按 path 后缀定格式与元素截图的参数）；按编号 / 语义操作
                                            #  （test_element_ids：清单 / 标注 / 按编号取元素是同一条规则、动作落在
                                            #  匹配到的元素上、失败原因在顶层、编号只对此刻的清单有效
-                                           #  （click_by_id 带 text 时先核对）、页面不出帧或自报 hidden 时按坐标发真实输入）；
+                                           #  （click_by_id 带 text 时先核对）、页面不出帧或自报 hidden 时按坐标发真实输入、
+                                           #  语义匹配：元素自己的文字出现在描述里就算对上（中文按最长公共子串、拉丁按整词）、
+                                           #  整页里找、同分与单个词对上的不动手、清单缓存按 limit 截）；
                                            #  报告落盘（test_reports：
                                            #  错误原因转义、内嵌截图的 MIME）；登录确保的开工前否决与登录链路的失败报文（test_auth_ensure：
                                            #  哪条登录命令没做成、到时限被截断、origin 打不开判不了、手写 profile 的
@@ -189,7 +193,7 @@ pytest tests/ -q                            # 1158 单测（macOS 上 1154 通�
                                            #  （test_server_lifecycle）；进程树辨认与回收（身份形状校验 / 启动时间 /
                                            #  纯函数 + 真进程链路 / 存活探测把僵尸算已退出 / 回收时进程表列两遍）；精确清理决策
                                            #  （没收干净时记录留着）/ 崩溃日志
-                                           #  （另有 111 个 E2E 用例默认跳过）
+                                           #  （另有 115 个 E2E 用例默认跳过）
 RUN_E2E=1 pytest tests/test_e2e_*.py -q --dist loadfile -n 4   # 全部 E2E 一起跑：按文件分给 4 个 worker 并行
 RUN_E2E=1 pytest tests/test_e2e_managed.py -v        # E2E 标的：managed 全命令面 + 并行证明（真并行/同会话保序/跨会话隔离）
                                                    #        + clip_screenshot 缺省落报告目录 + profile 默认加载路径的导航
@@ -211,6 +215,8 @@ RUN_E2E=1 pytest tests/test_e2e_element_ids.py -v    # E2E 编号与语义操作
                                                    #        （主页面与 iframe 里都点得到，被挡住的照样报）、
                                                    #        click_by_id 带上清单里的 text 时编号挪位不动、
                                                    #        页面自报 hidden 时不等动画帧
+                                                   #        、语义匹配（中文描述找得到元素、第 60 个之后的元素也找、同分不动手并列出候选）、
+                                                   #        命令行 run 的 stdout 是与 HTTP 同一份应答的 JSON（失败截图落成文件）
 RUN_E2E=1 pytest tests/test_e2e_absorbed.py -v       # E2E：click_xy 真命中/scroll 方向/实例身份/maintenance 排水/页级回收
 RUN_E2E=1 pytest tests/test_e2e_attach.py -v         # E2E：attach 真机（CDP 附着 + 守卫 + 断开不杀浏览器 + 错误路径四分类 +
                                                    #        页面不出帧时语义点击照样点得到 +
@@ -285,10 +291,10 @@ HOME，并对该端口上的服务先关停、再以 attach 模式重启——�
 - **授权点得慢**：CLI 在 20s 窗口放弃后（退出码 2），服务端仍会等到连接超时
   （`BROWSER_AGENT_CONNECT_TIMEOUT_MS`，默认 120s）——这段时间里点「允许」，连接
   自动完成（`/status` 的 `browser_active` 变为 true，不需要新请求），随后的命令照常执行。
-- **收养正在看的标签页**（`adopt_tab` 的 `active: true`）：无头浏览器里每个页都算在
-  前台，多窗口下靠焦点的区分只能人工验证。开两个浏览器窗口、各留一个页，把其中一个
-  窗口置前后执行下面这条：应回那个窗口里正在显示的页的地址，浏览器里没有多出标签页；
-  两个窗口都没有焦点时报「不猜是哪一个」并列出候选。
+- **收养正在看的标签页**（`adopt_tab` 的 `active: true`）：只在浏览器里只有一个标签页时
+  认得出（有头、无头一样）。浏览器里只留一页时执行下面这条：stdout 的 JSON 里 `get_url`
+  一步回那一页的地址，浏览器里没有多出标签页；开着两个以上标签页时报「认不出正在看的是
+  哪一个」并列出候选。
 
   ```bash
   browser-agent-client run '[{"action":"adopt_tab","active":true},{"action":"get_url"}]' --port=18870
@@ -310,8 +316,8 @@ Chrome 实例（`--remote-debugging-port=0` 自管端口），不碰用户日常
   会话的服务。清理工具没有只读模式：不带参数会关停配置端口上的实例，`--orphans-only` 也会
   回收已死实例的残留。
 - **不得访问真实服务端口**：conftest 把发往 7788 的 httpx / urllib 请求一律拦下
-  （就绪等待之类的代码路径在替身没盖住时会打到用户正在用的服务）。E2E 助手 `run_cli`
-  的端口是必填关键字；**真实 CLI / 清理工具子进程一律显式指定测试端口**——哪怕是
+  （就绪等待之类的代码路径在替身没盖住时会打到用户正在用的服务）。E2E 助手 `run_cli` /
+  `run_cli_streams`  的端口是必填关键字；**真实 CLI / 清理工具子进程一律显式指定测试端口**——哪怕是
   只读的 `status` 或 attach 失败后的退出码判定，不指定就会落到默认端口（那是用户
   真实服务的端口），用例结果还会随那台服务的状态漂移。
 - **进程树的登记与回收在单测里默认是替身**（conftest 全局 autouse）：`snapshot_tree`
@@ -749,15 +755,35 @@ scripts/release.sh          # 预检 → 版本一致性 → 发版闸 → tag �
   报错不动它；`description` 为空的 `find_and_act` 不执行。`click_by_id` 只拿得到调用方给的编号：
   调用方把清单里那一项的 `text` 一起带上时同样先核对（只比文字），对不上不动。对元素的动作走
   真实输入，不用页面脚本合成事件——被遮罩挡住时才报得出被谁挡住。出帧时交给 Playwright
-  （句柄的 click / fill / check，经可操作性检查）；页面不出帧时（后台标签页、被遮住的窗口：
-  Playwright 等「稳定」靠动画帧，帧不来就等到超时；连上的浏览器没有它自起浏览器的那几个防后台
-  节流参数）先探一下 `requestAnimationFrame` 300 毫秒内触不触发，不触发就不等它——
+  （句柄的 click / fill / check，经可操作性检查）；页面不出帧时（少见：
+  Playwright 等「稳定」靠动画帧，帧不来就等到超时；后台标签页不在其列，见下面「焦点模拟」一条）
+  先探一下 `requestAnimationFrame` 300 毫秒内触不触发，不触发就不等它——
   `proxy_act._ELEMENT_POINT_JS` 自己看有尺寸、没隐藏、没禁用，再从元素所在的文档一路往外看
   那个点上点得到的是不是它，过得去按主视口坐标发鼠标事件 / 键盘输入，到点还做不了按同样的措辞
   报原因，结果里带 `note`；页面自己报 hidden 时直接走这条路。这条路的已知边界（有意的取舍）：
   命中检查与发鼠标事件是两次调用、不是原子的，中间页面变了会点到旧坐标，点完不复核；iframe 带
   CSS transform 时坐标换算会偏；scroll-behavior: smooth 的滚动容器不出帧时滚不到位。
   页面上任何按位置 / 编号寻址的新命令都遵守这一条
+- **语义匹配认不准就不动手**（`proxy_act.find_and_act`）：在整页的可交互元素里找
+  （`_FIND_LIMIT`；`get_interactive_elements` 缺省只列前 50 个），匹配源是元素的文字 / label /
+  aria-label / placeholder / title。一个源对得上的程度从高到低：与描述相同；描述是它的一部分；
+  它与描述有一段不小的公共文字（带拉丁字母或数字的按整词，其余看最长公共子串占两边较短一方的
+  比例，`_MIN_OVERLAP`——中文没有词边界，「登录」对得上「登录按钮」）；只有描述里的某个词出现
+  在它里面。最高的分不够（`_MIN_SCORE`）或同分的有好几个都回失败并列出 `candidates`——不点
+  第一个碰运气。对不上时 `all_elements` 只列前 `_SHOW_LIMIT` 项。清单缓存里那份可能比这次要的
+  长，命中时按 `limit` 截
+- **attach 连接期间浏览器不节流任何标签页**：Playwright 经 CDP 连上时给每个标签页开焦点模拟
+  （`Emulation.setFocusEmulationEnabled`），后台标签页照常出帧、定时器不降频，
+  `document.visibilityState` 是 visible、`document.hasFocus()` 为真；服务断开即恢复。所以页面
+  自报的前台状态分不出真假：`adopt_tab` 的 `active: true` 只在浏览器里只有一个读得了的标签页
+  时认得出，更多时列候选不猜。它的公开接口关不掉这个模拟（开在 Playwright 自己的 CDP 会话上；
+  另起会话发 false 只改得了 `hasFocus`）——别在这上面做文章
+- **命令行的 `run` / `check` 与 HTTP 回同一份应答**（`cli._emit_report`、`client.report_for_output`）：
+  stdout 上只有一份 JSON（成功步骤的数据、失败步骤的 `error` / `hint` / 候选清单都在），过程
+  信息走 stderr；失败步骤的截图落成文件（`hint.screenshot_path`），HTTP 应答与 Python API 的
+  返回值里仍是 `hint.screenshot_base64`
+- 命令自己报的失败（带着 `ok` 回来的）`hint.possible_cause` 就是 `error` 那句
+  （`executor._record_failed_step` 的 `reported`），不标「未知错误」
 - **命令返回 `ok: false` 时顶层必须带 `error`**：执行器把 `result["error"]` 当这一步的
   `error`，没有它调用方只能拿到一句「操作返回了失败状态但未提供详细信息」。复合命令
   （`find_and_act` / `fill_form` / `ensure_auth`）把没做成的那一步的原因放到顶层，细节留在

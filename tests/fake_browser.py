@@ -27,7 +27,7 @@ class Page:
         self.routes = []
         self.closed = False
         self.front = 0                 # bring_to_front 的次数
-        self.state = None              # (是否在前台显示, 是否有焦点)；None = 读不了
+        self.state = None              # 页面自报是否在前台显示；None = 读不了
         self.timeout = None
         self.match_count = 0          # locator(...).count() 的返回值（loop 宏指令用）
         self.visible_text = ""        # 页面上能找到的文字（get_by_text 据此数个数，自愈路径用）
@@ -36,6 +36,7 @@ class Page:
         self.elements = []            # 页面上渲染出来的可交互元素（set_elements 给的那一份）
         self.listing_override = None  # 清单脚本改为回这一份（列出清单之后页面变了、清单已经过时的情景）
         self.listings = 0             # 清单脚本被执行了几回
+        self.limits = []             # 每回列清单时的上限（limit 参数）
         self.actions = []             # 对元素做过的动作：[(元素, 动作名, 位置参数, 关键字参数)]
         self.handles = []            # 按编号交出去过的元素句柄
         self.frames_running = True   # 页面现在出不出帧（不出帧时按编号 / 语义操作走「不等稳定」的那条路）
@@ -67,6 +68,7 @@ class Page:
             return self.frames_running
         if script == proxy_dom.INTERACTIVE_ELEMENTS_JS:
             self.listings += 1
+            self.limits.append(args[0])
             return [dict(entry) for entry in (self.listing_override or self._listing())[:args[0]]]
         if script == proxy_dom.ANNOTATED_DOM_JS:
             return [{"id": e["id"], "tag": e["type"].split("[")[0], "text": e["text"]} for e in self._listing()]
@@ -77,7 +79,7 @@ class Page:
         if "visibilityState" in script:
             if self.state is None:
                 raise RuntimeError("Execution context was destroyed")
-            return {"visible": self.state[0], "focused": self.state[1]}
+            return self.state
         raise AssertionError(f"测试没打算让页面执行脚本: {script[:60]}")
 
     async def mouse_click(self, x, y):

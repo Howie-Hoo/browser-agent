@@ -22,9 +22,9 @@
 | `click` | `selector`, `button?=left`, `click_count?=1`, `delay?=0`, `position?` | CSS 选择器精确点击（底层，永远可用） |
 | `click_xy` | `x`, `y`, `button?=left`, `click_count?=1`, `delay?=0` | 按视口坐标真实鼠标点击（move → down → up）；canvas/地图/视频/滑块等无 selector 目标，坐标取 `get_bounding_box` 中心，命中与否需事后核对 |
 | `click_text` | `text`, `exact` | 按文字内容点击 |
-| `click_by_id` | `id`(数字), `timeout?`, `text?` | 按 `get_interactive_elements` 清单 / `get_annotated_dom` 截图上的序号点击：三处按同一条规则取元素，编号指的是同一个元素。`text` 给清单里那一项的文字（非空字符串）时先核对是不是它——编号是清单里的位置，清单之后页面变了、编号挪了位，对不上就不动。真实鼠标点击（经 Playwright 的可操作性检查：被挡住、不可见、不可用时到点报原因；`timeout` 转给 Playwright）。页面不出帧时（后台标签页就是这样）不等那套检查，按坐标发真实鼠标事件，结果里带 `note`，被挡住的照样报得出。`clicked` 是实际点中的元素。编号只对列出清单那一刻的页面有效，页面变了要重新取 |
+| `click_by_id` | `id`(数字), `timeout?`, `text?` | 按 `get_interactive_elements` 清单 / `get_annotated_dom` 截图上的序号点击：三处按同一条规则取元素，编号指的是同一个元素。`text` 给清单里那一项的文字（非空字符串）时先核对是不是它——编号是清单里的位置，清单之后页面变了、编号挪了位，对不上就不动。真实鼠标点击（经 Playwright 的可操作性检查：被挡住、不可见、不可用时到点报原因；`timeout` 转给 Playwright）。页面不出帧时（少见）不等那套检查，按坐标发真实鼠标事件，结果里带 `note`，被挡住的照样报得出。`clicked` 是实际点中的元素。编号只对列出清单那一刻的页面有效，页面变了要重新取 |
 | `click_nth` | `selector`, `index?=0` | 点击 selector 匹配到的第 index 个元素（从 0 数） |
-| `find_and_act` | `description`, `act?=click`, `value?`, `timeout?` | 语义匹配（文字 / label / aria-label / placeholder / title 多源评分，无需 selector）并执行 `act`：`click` / `fill`（带 `value`）/ `check` / `get_text`。动作落在匹配到的那个元素上——真实输入事件，元素有没有 selector 都行；`timeout` 转给 Playwright。页面不出帧时（后台标签页）不等 Playwright 的可操作性检查，按坐标发真实输入，`action_result` 里带 `note`，被挡住的照样报得出。没匹配到时 `all_elements` 列出清单；低置信度匹配（<30%）在 `ai_hint` 里提醒；动作没做成时 `error` 是原因（被谁挡住、不可见……），`action_result` 是细节 |
+| `find_and_act` | `description`, `act?=click`, `value?`, `timeout?` | 语义匹配（元素的文字 / label / aria-label / placeholder / title 多源评分，无需 selector）并执行 `act`：`click` / `fill`（带 `value`）/ `check` / `get_text`。在整个页面的可交互元素里找；描述写元素上能看到的文字就对得上——元素叫「登录」，写「登录」「登录按钮」「点击登录」都行。认不准就不动手：同分匹配到多个、或只是单个词碰巧对上时 `ok: false`，`error` 说为什么，`candidates` 列出候选（带 `id`、`text`、`selector`），用 `click_by_id`（带 `text`）或 `click`（带 `selector`）指认。动作落在匹配到的那个元素上——真实输入事件，元素有没有 selector 都行；`timeout` 转给 Playwright。页面不出帧时（少见）不等 Playwright 的可操作性检查，按坐标发真实输入，`action_result` 里带 `note`，被挡住的照样报得出。整页都对不上时 `all_elements` 列出清单的前 60 项；动作没做成时 `error` 是原因（被谁挡住、不可见……），`action_result` 是细节 |
 
 ### 输入与表单
 
@@ -97,14 +97,18 @@ context；`user` 会话与 default 会话 = 共享的 default context）。只�
 | `new_isolated_session` | `name`, `profile?` | 隔离 context（独立 cookie；传 `profile` 同时注入登录态） |
 | `new_shared_session` | `name` | 共享 default context 建会话页（attach 模式=用户真实 profile；关闭只关自建标签页） |
 | `list_user_tabs` | — | 列出 default context 全部标签页（含用户已打开的；attach 模式定位用户 tab）：每项 `index`（按出表那一刻的列表编号）/ `title` / `url` / `managed`（是否已在服务注册）/ `key` |
-| `adopt_tab` | `index?`, `url?`, `title?`, `active?`, `name?`, `activate?=true` | 用用户已打开的标签页——**仅限用户明确要求时**。指认方式给一种：`index`（`list_user_tabs` 的序号）、`url` / `title`（子串，不分大小写，可同时给）、`active: true`（正在看的那个）。匹配到多个时失败并带 `candidates`，没匹配到时带 `tabs`。收养页原样使用（不替它导航）。**收养只管它所在的这一批**：批结束即取消注册，绝不关闭；后面还要用它的批自己再指认一次。`activate` 缺省把这一页切到前台——后台标签页的定时器与渲染会被浏览器节流，操作结果不可靠；不想动用户正在看的页时传 `activate: false` |
+| `adopt_tab` | `index?`, `url?`, `title?`, `active?`, `name?`, `activate?=true` | 用用户已打开的标签页——**仅限用户明确要求时**。指认方式给一种：`index`（`list_user_tabs` 的序号）、`url` / `title`（子串，不分大小写，可同时给）、`active: true`（正在看的那个——只在浏览器里只有一个标签页时认得出，见下）。按 `url` / `title` 匹配到多个时失败并带 `candidates`，没匹配到时带 `tabs`。收养页原样使用（不替它导航）。**收养只管它所在的这一批**：批结束即取消注册，绝不关闭；后面还要用它的批自己再指认一次。`activate` 缺省把这一页切到前台；不想动用户正在看的页时传 `activate: false`——连接期间浏览器不节流后台标签页，留在后台操作同样可靠（见下） |
 | `switch_tab` / `close_tab` | `name` | 切换/关闭标签（attach 模式自建页切换不抢焦点；收养页激活、close 仅注销） |
 | `get_session_context` | — | 状态快照：当前页的地址与标题、操作目标 `active_tab`、所在 context 的 cookie 数量、视口与 `base_url`、是否配了代理；另有三项是整个服务的、不分会话：已注册的标签页 `open_tabs`、context 名 `contexts`、待处理的下载 `downloads_pending`（会话还没有页面时地址与标题为空串） |
 
-`adopt_tab` 的 `active: true`：每个浏览器窗口各有一个正在显示的页，其中恰好一个拿到焦点、
-或者只有一个在显示时才算指认成功；多个窗口各有一个在显示又分不出焦点时失败并带候选
-（`candidates`），一个在显示的都没有时（窗口最小化、页面读不了）带全部标签页
-（`tabs`）——换 `index` 或关键词重新指认。
+`adopt_tab` 的 `active: true` 只在浏览器里只有一个标签页（读得了页面状态的）时认得出：服务
+连着浏览器期间对每个标签页都开了焦点模拟（Playwright 经 CDP 连接时做的），页面自报的前台
+状态分不出真假——个个都自报正在显示、有焦点。标签页多于一个时失败并带候选
+（`candidates`），一个都读不了时带全部标签页（`tabs`）：换 `index` 或 `url` / `title`
+关键词重新指认。
+
+服务连着浏览器期间，浏览器不节流任何标签页：后台标签页照常出帧、定时器不降频，网页自报
+可见、有焦点（站点不会把它当成后台页）。这是上面那个焦点模拟带来的，服务断开即恢复。
 
 收养只管它所在的这一批：批一结束，那一页就不再属于会话（只取消注册，浏览器里的页原样
 留着）。每个要用用户已打开标签页的命令批——CLI 的每次 `run`、HTTP 同一会话的每个请求
@@ -238,7 +242,7 @@ JSON 对象，不认识的字段、类型不对、缺必填字段一律 400，�
 curl -s http://127.0.0.1:7788/status
 curl -s -X POST http://127.0.0.1:7788/run -H "Content-Type: application/json" \
      -d '{"commands":[{"action":"get_title"}]}'
-browser-agent-client run '[{"action":"get_title"}]' --port=7788       # 命令行等价写法（见下方 CLI 补充）
+browser-agent-client run '[{"action":"get_title"}]' --port=7788       # 与上面两条等价：标准输出是同一份应答的 JSON
 ```
 
 命令数组里某一条不是命令对象（缺非空字符串 `action`）时，400 报文指明是第几条、哪里
@@ -313,7 +317,8 @@ POST /shutdown        维护端点，实例门控：body 须带当前 instance_i
 名单在 `error` 里），`hint.possible_cause` / `hint.suggestion` 是给 AI 的原因与对策（超时类
 失败跟着报文里的线索走；目标没打开时按 Chromium 的错误码说原因——连接被拒、域名解析不了、
 证书有问题、被另一次导航顶替、目标是个文件——要检查的地址取自 `error`；其余按错误类型给；
-命令自己给了建议时 `suggestion` 用它的）。命令抛出异常时 `error` 是报错的首行（首行只是个
+命令自己报的失败（没找到、认不准、参数不对）`possible_cause` 就是 `error` 那句；命令自己给了
+建议时 `suggestion` 用它的）。命令抛出异常时 `error` 是报错的首行（首行只是个
 以冒号结尾的开头时接上下一行）；带 Call log 的 Playwright 报错再附最关键的一条线索（被哪个
 元素遮挡、不可见、未启用、还在等哪个元素、导航在等哪个加载阶段）。`hint.screenshot_base64`
 是尽力附上的视口截图：截图要等页面稳定、字体加载完，最多等 5 秒，等不到就不附。
@@ -340,6 +345,10 @@ browser-agent-client find-url [关键词…] [--only bookmarks|history] [--brows
 browser-agent-client attach --probe <应用数据根目录下的文件夹>   # 清单外浏览器受控探测
 browser-agent-client run '<命令数组的JSON | JSON文件路径>' --port 7788
                        # 执行命令批：入参直接是 [{"action": …}, …]，或单条 {"action": …}
+                       # 标准输出 = POST /run 的应答（一份 JSON，一行，原样可解析）；check 同理回 /check 的应答。
+                       #   失败步骤的截图落成文件放在报告旁，应答里 hint.screenshot_path 是它的路径
+                       #   （应答里原是 hint.screenshot_base64）。起服务、摘要、报告路径、哪一步失败这些
+                       #   过程信息走标准错误；退出码不变
                        # 不要包一层 {"commands": …}（那是 HTTP 请求体的形状）；带 BOM 的 JSON 文件也认（UTF-8 / UTF-16）
                        # 入参不对（多包一层 / 某条不合格 / 空批次 / 坏 JSON / 文件不存在）
                        # 直接退出 1 并指明原因，不启动服务

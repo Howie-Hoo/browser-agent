@@ -207,8 +207,9 @@ def test_user_session_full_flow(svc, pages):
 
 
 def test_a_page_that_stops_producing_frames_is_still_clickable(svc, pages):
-    """attach 模式下操作目标常在后台：页面不出帧时真实点击不等 Playwright 的稳定检查（它靠动画帧），
-    按坐标发鼠标事件——点得到，也说明走了这条路。"""
+    """页面不出帧时真实点击不等 Playwright 的稳定检查（它靠动画帧），按坐标发鼠标事件——点得到，
+    也说明走了这条路。（attach 模式下后台标签页其实照常出帧：Playwright 连着时每个标签页都自报
+    可见；不出帧是少见的事，这里把主世界的 requestAnimationFrame 换掉来造。）"""
     r = svc.run([
         {"action": "navigate", "url": pages},
         {"action": "eval_js", "script": "window.requestAnimationFrame = () => 0; 1"},
@@ -369,8 +370,9 @@ def test_a_keyword_matching_several_tabs_is_refused_with_the_candidates(svc, chr
 
 
 def test_the_tab_in_front_is_adopted_with_active(pages):
-    """active=true：用户正在看的那个标签页。无头 Chrome 里每个页都算在前台，所以这里
-    用一台只有一个标签页的浏览器——多个窗口时靠焦点区分、分不出就列候选，由单测覆盖。"""
+    """active=true：用户正在看的那个标签页。Playwright 连着浏览器时每个标签页都自报在前台（有头、
+    无头都一样），所以它只在浏览器里只有一个标签页时认得出——这里就用一台只有一个标签页的浏览器；
+    认不出时列候选由单测覆盖。"""
     if not find_chrome():
         pytest.skip("本机无可用 Chromium 系浏览器")
     chrome = spawn_chrome("ba-attach-active-")

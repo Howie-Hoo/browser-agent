@@ -11,6 +11,7 @@
 命令行界面在 cli.py（pip 安装后的 browser-agent-client）；`python -m browser_agent.client`
 同样进入命令行界面。
 """
+import base64
 import json
 import os
 import subprocess
@@ -56,6 +57,29 @@ def _log(msg: str) -> None:
 
 def _err(msg: str) -> None:
     print(f"[错误] {msg}", file=sys.stderr, flush=True)
+
+def report_for_output(result: dict, log=None) -> dict:
+    """命令行打印用的报告：与 HTTP 应答是同一份，只把失败步骤的截图从 base64 换成落盘后的路径
+    （终端里放不下一张图的 base64）。截图落在报告文件旁边；没有报告文件、或写不进去时原样保留。
+    就地改 result 并返回它。"""
+    report_file = result.get("report_file") or ""
+    for step in result.get("steps") or []:
+        hint = step.get("hint") if isinstance(step, dict) else None
+        shot = hint.get("screenshot_base64") if isinstance(hint, dict) else None
+        if not shot or not report_file:
+            continue
+        stem = os.path.splitext(os.path.basename(report_file))[0]
+        path = os.path.join(os.path.dirname(report_file), f"{stem}_step{step.get('step')}.png")
+        try:
+            with open(path, "wb") as f:
+                f.write(base64.b64decode(shot))
+        except (OSError, ValueError):       # 报告目录写不进去、截图不是合法的 base64：留着原样
+            continue
+        del hint["screenshot_base64"]
+        hint["screenshot_path"] = path
+        if log:
+            log(f"失败截图（步骤 {step.get('step')}）: {path}")
+    return result
 
 
 class CommandInputError(ValueError):

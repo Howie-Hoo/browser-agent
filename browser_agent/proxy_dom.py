@@ -302,7 +302,9 @@ class BrowserProxyDOM:
             return {"ok": False, "error": "limit 需为正整数（最多列出多少个元素）"}
         elements = self._cached_elements() if _use_cache else None
         cached = elements is not None
-        if not cached:
+        if cached:
+            elements = elements[:limit]        # 缓存里那份可能列得比这次要的多（find_and_act 列的是整页）
+        else:
             elements = await self._page.evaluate(INTERACTIVE_ELEMENTS_JS, limit)
             # 元素缓存 — 同页面 2 秒内复用（按标签页隔离，并发批各用各的）
             self._element_caches[self._tab()] = {"url": self._page.url, "time": time.monotonic(),

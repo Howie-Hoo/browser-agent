@@ -3,6 +3,8 @@
 不启动服务、不触碰真实浏览器数据；真实子进程用例只用只读的 status 与本地操作。
 运行：pytest tests/test_cli.py -q
 """
+import base64
+import json
 import os
 import subprocess
 import sys
@@ -12,7 +14,7 @@ import pytest
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
-from browser_agent import cli  # noqa: E402
+from browser_agent import cli, client as client_mod  # noqa: E402
 
 REPO = os.path.join(os.path.dirname(__file__), "..")
 
@@ -474,3 +476,99 @@ def test_real_run_with_unparsable_input_fails_cleanly(tmp_path: Path, batch: str
     解析先于一切服务交互，所以这两个入参在任何情况下都不会启动服务。"""
     code, out = _real_cli(tmp_path / "home", "run", batch, "--headless")
     assert code == 1 and expected in out and "Traceback" not in out, (code, out)
+
+
+# ── run / check：stdout 上是报告的 JSON ───────────────────────────────
+
+_PNG = b"\x89PNG\r\n\x1a\nfake"
+_ERROR = "未找到匹配 '结算' 的元素"
+
+
+def _report(tmp_path: Path, written: bool = True) -> dict:
+    """一份带失败步骤的报告：失败提示里有整屏截图的 base64。written：报告文件真的落了盘。"""
+    (tmp_path / "reports").mkdir(exist_ok=True)
+    report_file = str(tmp_path / "reports" / "report_cli-abc_20261221_120000.md")
+    return {"ok": False, "session_id": "cli-abc", "summary": "执行了 2 步，1 步成功，1 步失败。",
+            "screenshots": [], "errors": [{"step": 2, "action": "find_and_act", "error": _ERROR}],
+            "steps": [
+                {"step": 1, "action": "get_title", "ok": True, "data": {"title": "示例页"}, "duration_ms": 12},
+                {"step": 2, "action": "find_and_act", "ok": False, "error": _ERROR, "duration_ms": 3,
+                 "data": {"candidates": []},
+                 "hint": {"possible_cause": _ERROR, "suggestion": "看 all_elements",
+                          "screenshot_base64": base64.b64encode(_PNG).decode()}},
+            ], **({"report_file": report_file} if written else {})}
+
+
+def test_run_prints_the_report_as_json_on_stdout(monkeypatch, isolated_home, capsys, tmp_path) -> None:
+    """命令行的 run 与 POST /run 回的是同一份报告：stdout 上只有这一份 JSON（一行，原样可解析），
+    成功步骤的数据、失败步骤的原因与候选都在里面；退出码照旧看 ok。"""
+    monkeypatch.setattr(cli, "BrowserAgentClient", lambda **kw: _ScriptedClient({"run": _report(tmp_path)}))
+    assert cli.main(["run", '[{"action": "get_title"}]']) == 1
+    out, err = capsys.readouterr()
+    assert out.count("\n") == 1 and not out.startswith("[客户端]")
+    report = json.loads(out)
+    assert report["ok"] is False and report["steps"][0]["data"]["title"] == "示例页"
+    failed = report["steps"][1]
+    assert failed["error"] == _ERROR and failed["data"]["candidates"] == [] and "screenshot_base64" not in failed["hint"]
+    assert failed["hint"]["screenshot_path"] == str(tmp_path / "reports" / "report_cli-abc_20261221_120000_step2.png")
+    assert Path(failed["hint"]["screenshot_path"]).read_bytes() == _PNG          # 截图落成文件，打不开的 base64 不进终端
+    assert "失败截图（步骤 2）" in err and "Traceback" not in err
+
+
+def test_run_output_is_utf8_without_ascii_escapes(monkeypatch, isolated_home, capsys) -> None:
+    monkeypatch.setattr(cli, "BrowserAgentClient",
+                        lambda **kw: _ScriptedClient({"run": {"ok": True, "steps": [{"step": 1, "ok": True,
+                                                                              "data": {"text": "中文 ✓"}}]}}))
+    assert cli.main(["run", '[{"action": "get_text"}]']) == 0
+    out, _ = capsys.readouterr()
+    assert "中文 ✓" in out and "\\u" not in out and json.loads(out)["steps"][0]["data"]["text"] == "中文 ✓"
+
+
+def test_run_keeps_the_inline_screenshot_when_it_has_nowhere_to_be_saved(monkeypatch, isolated_home, capsys, tmp_path) -> None:
+    """没生成报告文件、或报告目录写不进去：截图留在报告里（base64），不弄丢。"""
+    for report in (_report(tmp_path, written=False), {**_report(tmp_path, written=False),
+                                                      "report_file": str(tmp_path / "no-such-dir" / "r.md")}):
+        monkeypatch.setattr(cli, "BrowserAgentClient", lambda r=report, **kw: _ScriptedClient({"run": r}))
+        assert cli.main(["run", '[{"action": "get_title"}]']) == 1
+        out, err = capsys.readouterr()
+        hint = json.loads(out)["steps"][1]["hint"]
+        assert hint["screenshot_base64"] == base64.b64encode(_PNG).decode() and "screenshot_path" not in hint
+        assert "失败截图" not in err
+
+
+def test_progress_lines_of_the_client_go_to_stderr_not_into_the_json(monkeypatch, isolated_home, capsys) -> None:
+    """真实客户端在 run 里会打「服务已就绪」「执行了几步」「哪一步失败」：它们走 stderr，stdout 仍然是
+    纯粹的一份 JSON。"""
+    class _Chatty:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def run(self, batch):
+            client_mod._log("服务已就绪（会话: default）")
+            client_mod._log("执行了 1 步，1 步成功。")
+            return {"ok": True, "steps": [{"step": 1, "ok": True, "data": {"url": "http://x/"}}]}
+
+    monkeypatch.setattr(cli, "BrowserAgentClient", lambda **kw: _Chatty())
+    assert cli.main(["run", '[{"action": "get_url"}]']) == 0
+    out, err = capsys.readouterr()
+    assert json.loads(out)["steps"][0]["data"] == {"url": "http://x/"}
+    assert "服务已就绪" in err and "执行了 1 步，1 步成功。" in err and "[客户端]" not in out
+
+
+def test_check_prints_its_report_as_json_too(monkeypatch, isolated_home, capsys) -> None:
+    result = {"ok": True, "type": "dom", "data": {"dom": {"dom_report": [{"label": "button", "count": 3}]}}}
+    monkeypatch.setattr(cli, "BrowserAgentClient", lambda **kw: _ScriptedClient({"check": result}))
+    assert cli.main(["check", "dom"]) == 0
+    out, _ = capsys.readouterr()
+    assert json.loads(out) == result and out.count("\n") == 1
+
+
+def test_run_output_for_a_service_that_is_down_is_still_json(monkeypatch, isolated_home, capsys) -> None:
+    down = {"ok": False, "error": "服务未运行", "steps": [], "screenshots": [], "errors": []}
+    monkeypatch.setattr(cli, "BrowserAgentClient", lambda **kw: _ScriptedClient({"run": down}))
+    assert cli.main(["run", '[{"action": "get_title"}]']) == 1
+    out, _ = capsys.readouterr()
+    assert json.loads(out) == down

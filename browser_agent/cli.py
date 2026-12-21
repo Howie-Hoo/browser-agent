@@ -7,7 +7,8 @@
   browser-agent-client run '<命令数组的JSON>'   执行命令批：入参直接是 [{"action": "get_url"}, …]
                                 或单条 {"action": …}；也可以给存着命令数组的 JSON 文件路径
                                 （不要包一层 {"commands": …}——那是 HTTP 请求体的形状。
-                                入参不对直接报错退出 1，不启动服务）
+                                入参不对直接报错退出 1，不启动服务）。标准输出 = POST /run 的应答
+                                （一份 JSON）；过程信息走标准错误。check 同理，回 /check 的应答
   browser-agent-client check <类型>
   browser-agent-client reset
   browser-agent-client stop-session        关闭本客户端会话（多任务共享服务时用它代替 shutdown）
@@ -36,11 +37,13 @@
 """
 from __future__ import annotations
 
+import contextlib
 import json
 import sys
 from typing import Optional
 
-from .client import BrowserAgentClient, CommandInputError, _err, _log, attach_pending
+from .client import (BrowserAgentClient, CommandInputError, _err, _log, attach_pending,
+                    report_for_output)
 from . import browser_attach
 from .config import ConfigError, flag_int, flag_value, resolve_config, wants_help
 
@@ -66,6 +69,7 @@ USAGE = """用法: browser-agent-client <子命令> [参数]
   status                                  查看服务状态（/status 原样输出）
   start [--url=地址] [--headless] [--port=N] [--slow-mo=N]    启动服务并等浏览器就绪
   run '<命令数组的JSON或JSON文件路径>'   执行命令批：[{"action": "get_url"}, …] 或单条 {"action": …}
+                                标准输出是 POST /run 的应答（JSON），过程信息在标准错误上
   check [full|panels|dom|perf|a11y|interact|all]             运行预设检验
   reset                                   重置会话页面
   stop-session                            关闭本客户端会话
@@ -178,17 +182,27 @@ def _run_attach(pos: list, opts: dict, client: BrowserAgentClient) -> int:
     return 2 if needs_user_action(client) else 1
 
 
+def _emit_report(call) -> int:
+    """调客户端拿回一份报告，把它的 JSON 打到 stdout——与 HTTP 应答是同一份（失败步骤的截图换成
+    落盘后的路径）。起服务、摘要、报告路径、哪一步失败这些过程信息走 stderr：stdout 上只有这一份
+    JSON，调用方照原样解析。入参不对时只有 stderr 上的一句原因。返回退出码。"""
+    try:
+        with contextlib.redirect_stdout(sys.stderr):
+            result = call()
+            report_for_output(result, log=_log)
+    except CommandInputError as e:      # 入参不对：一句原因，不是一页 traceback
+        _err(str(e))
+        return 1
+    print(json.dumps(result, ensure_ascii=False), flush=True)
+    return 0 if isinstance(result, dict) and result.get("ok") else 1
+
+
 def _run_commands(pos: list, client: BrowserAgentClient) -> int:
     if not pos:
         _err("用法: browser-agent-client run '<命令数组的JSON或JSON文件路径>'\n"
              "例如: browser-agent-client run '[{\"action\": \"get_url\"}]'")
         return 1
-    try:
-        result = client.run(pos[0])
-    except CommandInputError as e:      # 入参不对：一句原因，不是一页 traceback
-        _err(str(e))
-        return 1
-    return 0 if result.get("ok") else 1
+    return _emit_report(lambda: client.run(pos[0]))
 
 
 def _run_sites(pos: list, client: BrowserAgentClient) -> int:
@@ -223,7 +237,7 @@ def _dispatch(sub: str, pos: list, opts: dict, client: BrowserAgentClient) -> in
         return _run_commands(pos, client)
 
     if sub == "check":
-        return 0 if client.check(pos[0] if pos else "full").get("ok") else 1
+        return _emit_report(lambda: client.check(pos[0] if pos else "full"))
 
     if sub == "shutdown":
         return 0 if client.shutdown() else 1

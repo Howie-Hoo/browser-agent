@@ -84,6 +84,12 @@ with BrowserAgentClient(base_url="http://localhost:3000") as client:
 **CLI：** `status | start | run '<命令数组的JSON或文件路径>' | check <type> | reset | stop-session | sites [域名] | find-url [关键词…] | attach <目录|--discover|--probe 文件夹|--forget> | shutdown`；
 另有 `browser-agent-cleanup [--port 端口] [--orphans-only]`（精确清理本服务登记在案的实例与进程树，绝不按进程名全局查杀）
 
+```bash
+browser-agent-client run '[{"action":"get_title"},{"action":"find_and_act","description":"登录按钮","act":"click"}]' --port=7788
+# 标准输出 = POST /run 的应答（一份 JSON：每一步的 data / error / hint），与 Python API 的返回值同形；
+# 起服务、摘要、报告路径这些过程信息在标准错误上。check 同理
+```
+
 全部 92 条命令（另有 `loop` / `multi_page_batch` 两条批级宏指令）与 HTTP 端点清单见 [docs/command-reference.md](docs/command-reference.md)；更多安装方式（插件通道 / 一句话让 AI 代装）见[安装与接入](#安装与接入)。
 
 **附着日常浏览器（attach 模式）：**

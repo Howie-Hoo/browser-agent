@@ -2,16 +2,22 @@
 
 列清单（get_interactive_elements）、标注（get_annotated_dom）、按编号点击（click_by_id）在真页面上
 按同一条规则取元素：测试页上故意放着会让「各写一套选择器」错位的元素（禁用的按钮、不带 href 的
-链接、role=tab）。find_and_act 的动作落在匹配到的那个元素上，没有 selector 也填得进去；被遮罩
-挡住时报得出被谁挡住、页面上的元素一个都没被点中。页面不出帧时（后台标签页就是
-这样）不等 Playwright 的稳定检查，按坐标发真实输入：点得到、填得进，被挡住的照样报得出。
+链接、role=tab）。find_and_act 的动作落在匹配到的那个元素上，没有 selector 也填得进去；它找的是
+整页、认不准就不动手；被遮罩挡住时报得出被谁挡住、页面上的元素一个都没被点中。页面不出帧时
+不等 Playwright 的稳定检查，按坐标发真实输入：点得到、填得进，被挡住的照样报得出。
+
+「不出帧」在这里是把主世界的 requestAnimationFrame 换成不触发的实现造出来的：服务的探测读的是
+主世界，于是走退路。Playwright 自己的检查跑在另一个世界，不受这个替换影响——这些用例验的是
+服务走了退路并且点得到，不是 Playwright 会不会卡。
 
 运行：RUN_E2E=1 pytest tests/test_e2e_element_ids.py -v
 不打 RUN_E2E 自动跳过。绝不触碰真实用户数据：HOME 一律临时目录。
 """
+import json
 import os
 import sys
 import time
+from pathlib import Path
 
 import pytest
 
@@ -19,11 +25,14 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
 pytestmark = pytest.mark.skipif(not os.getenv("RUN_E2E"), reason="需要 RUN_E2E=1（真实浏览器）")
 
-from e2e_helpers import Service, fresh_home, cleanup_home, start_page_server, ok_step  # noqa: E402
+from e2e_helpers import (  # noqa: E402
+    Service, cleanup_home, fresh_home, ok_step, run_cli_streams, start_page_server,
+)
 
 PAGE_PORT = 18761
 SVC_PORT = 18762
 OPEN_PAGE, MASKED_PAGE = "/offset?mask=0", "/offset"
+SEMANTIC = "/semantic"
 
 
 @pytest.fixture(scope="module")
@@ -34,13 +43,18 @@ def pages():
 
 
 @pytest.fixture(scope="module")
-def svc(pages):
-    home = fresh_home("ba-e2e-ids-")
+def home():
+    h = fresh_home("ba-e2e-ids-")
+    yield h
+    cleanup_home(h)
+
+
+@pytest.fixture(scope="module")
+def svc(pages, home):
     s = Service(SVC_PORT, home, extra_args=[f"--url={pages}"])
     s.start()
     yield s
     s.shutdown()
-    cleanup_home(home)
 
 
 def _log(svc, sid):
@@ -98,7 +112,7 @@ def test_a_semantic_click_that_is_blocked_says_who_blocks_it(svc, pages):
 
 # ── 页面不出帧 ──────────────────────────────────────────────────────
 
-# 让页面从此不出帧：主世界的 requestAnimationFrame 不再回调（后台标签页里它本来就不触发）
+# 让页面从此「不出帧」：主世界的 requestAnimationFrame 不再回调（服务的探测读的是它）
 NO_FRAMES = "window.requestAnimationFrame = () => 0"
 
 
@@ -140,8 +154,8 @@ def test_clicks_still_land_when_the_page_stops_producing_frames(svc, pages):
 
 
 def test_a_page_that_reports_itself_hidden_never_waits_for_frames(svc, pages):
-    """页面自己报 hidden（后台标签页）：直接走不等稳定的那条路，不看动画帧——隐藏的页里定时器也被
-    节流，主世界的 requestAnimationFrame 还可能被站点脚本换成别的实现。"""
+    """页面自报 hidden：直接走不等稳定的那条路，连 300 毫秒的探测都不等——不出帧的页里定时器也被
+    节流，主世界的 requestAnimationFrame 还可能被站点脚本换成别的实现，探测它不可靠。"""
     svc.run([{"action": "navigate", "url": pages + OPEN_PAGE, "wait_until": "domcontentloaded"},
              {"action": "eval_js", "script": "Object.defineProperty(document, 'visibilityState', "
                                            "{get: () => 'hidden'}); 1"}], sid="frames-hidden")
@@ -193,3 +207,61 @@ def test_click_by_id_with_the_listed_text_leaves_a_moved_number_alone(svc, pages
     assert [st["ok"] for st in r["steps"]] == [False, True, True], r
     assert r["steps"][0]["error"] == "编号 [2] 现在是另一个元素（「删除」）：页面在列出清单之后变了"
     assert ok_step(r, 2)["text"] == "edit"                                   # 没点到「删除」
+
+
+
+# ── 语义匹配：整页里找，认不准就不动手 ───────────────────────────────
+
+def test_the_elements_own_text_inside_a_chinese_description_finds_it(svc, pages):
+    """元素叫「登录」，描述写「点击登录」；输入框的占位文字是「请输入手机号」，描述写「手机号输入框」
+    ——中文没有空格，按词切是切不出来的。"""
+    svc.run([{"action": "navigate", "url": pages + SEMANTIC, "wait_until": "domcontentloaded"}], sid="semantic")
+    r = svc.run([{"action": "find_and_act", "description": "手机号输入框", "act": "fill", "value": "138"},
+                 {"action": "find_and_act", "description": "点击登录", "act": "click"},
+                 {"action": "get_text", "selector": "#log"}], sid="semantic")
+    assert r["ok"], r
+    assert ok_step(r, 0)["matched_element"]["selector"] == "#phone"
+    assert ok_step(r, 1)["matched_element"]["selector"] == "#login" and ok_step(r, 2)["text"] == "phone:138 login"
+
+
+def test_an_element_beyond_the_first_sixty_is_found(svc, pages):
+    """页首 70 个链接把它挤到清单第 73 个：整页都找，不是只看前 60 个。"""
+    svc.run([{"action": "navigate", "url": pages + SEMANTIC + "?n=70", "wait_until": "domcontentloaded"}], sid="beyond")
+    number = next(e["id"] for e in svc.run([{"action": "get_interactive_elements", "limit": 200}], sid="beyond")
+                  ["steps"][0]["data"]["elements"] if e["text"] == "目标按钮")
+    assert number == 73
+    r = svc.run([{"action": "find_and_act", "description": "目标按钮", "act": "click"},
+                 {"action": "get_text", "selector": "#log"}], sid="beyond")
+    assert r["ok"] and ok_step(r, 0)["matched_element"]["id"] == number and ok_step(r, 1)["text"] == "target"
+
+
+def test_equal_matches_are_refused_and_listed(svc, pages):
+    """三行各有一个「删除」：不点第一行碰运气——报错、列出同分的三个，页面上什么都没被点。"""
+    svc.run([{"action": "navigate", "url": pages + SEMANTIC + "?rows=3", "wait_until": "domcontentloaded"}], sid="tied")
+    r = svc.run([{"action": "find_and_act", "description": "删除", "act": "click"},
+                 {"action": "get_text", "selector": "#log"}], sid="tied")
+    step = r["steps"][0]
+    assert r["ok"] is False
+    assert step["error"] == "「删除」同分匹配到 3 个元素，不猜是哪一个：#5 删除、#7 删除、#9 删除"
+    assert [c["id"] for c in step["data"]["candidates"]] == [5, 7, 9] and ok_step(r, 1)["text"] == ""
+    assert step["hint"]["possible_cause"] == step["error"]        # 原因命令自己说了，不再叫「未知错误」
+
+
+def test_the_command_line_prints_the_same_report_as_the_http_api(svc, pages, home):
+    """命令行的 run 与 POST /run 回的是同一份报告：stdout 上只有一份 JSON（成功步骤的数据、失败步骤的
+    原因与候选都在）；过程信息在 stderr；失败截图落成文件，报告里只留路径。"""
+    batch = [{"action": "navigate", "url": pages + SEMANTIC, "wait_until": "domcontentloaded"},
+             {"action": "get_title"}, {"action": "find_and_act", "description": "结算", "act": "click"}]
+    code, out, err = run_cli_streams(home, "run", json.dumps(batch, ensure_ascii=False), port=SVC_PORT)
+    assert code == 1, (out, err)
+    report = json.loads(out)                                       # stdout 上就这一份
+    assert report["ok"] is False and [s["ok"] for s in report["steps"]] == [True, True, False]
+    assert report["steps"][1]["data"]["title"] == "语义页"
+    failed = report["steps"][2]
+    assert failed["error"] == "未找到匹配 '结算' 的元素"
+    assert [e["text"] for e in failed["data"]["all_elements"]] == ["登录", "", "目标按钮"]
+    assert failed["hint"]["possible_cause"] == failed["error"] and "all_elements" in failed["hint"]["suggestion"]
+    assert "screenshot_base64" not in out
+    shot = Path(failed["hint"]["screenshot_path"])
+    assert shot.is_file() and shot.read_bytes().startswith(b"\x89PNG")
+    assert "步骤 3 [find_and_act] 失败" in err and "服务已就绪" in err and "失败截图（步骤 3）" in err

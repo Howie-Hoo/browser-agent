@@ -64,7 +64,7 @@ description: Python Playwright 浏览器操作代理：AI 驱动、语义感知�
 **程序化 vs GUI 式操作**（按平台灵活选择）：
 
 - 程序化（构造 URL、eval 操作 DOM）：快、精确，但对站点不是正常用户行为，可能触发风控
-- GUI 式（`find_and_act` 语义点击、`click_by_id` 按编号点击、`fill_form` 填表——真实输入事件，被遮罩挡住 / 不可见时报得出原因，后台标签页里照样点得到）：慢、步骤多，但确定性最高
+- GUI 式（`find_and_act` 语义点击——描述写元素上的文字，认不准就不动手；`click_by_id` 按编号点击、`fill_form` 填表——真实输入事件，被遮罩挡住 / 不可见时报得出原因）：慢、步骤多，但确定性最高
 
 GUI 式还是**探测手段**：一次真实交互能观察到站点的实际行为（URL 模式、必需参数、
 跳转逻辑），为后续程序化操作提供依据；程序化受阻时 GUI 式是可靠兜底。
@@ -207,16 +207,20 @@ browser-agent-client run '[{"action":"adopt_tab","title":"Pull requests"},{"acti
 ```
 
 - 指认方式给一种：`url` / `title`（子串，不分大小写）、`index`（`list_user_tabs` 的
-  序号）、`active: true`（用户正在看的那个——多个浏览器窗口各有一个正在显示的页，
-  分不出哪个时命令失败并列出候选）。用户开了或关了标签页之后序号会变，优先用关键词
+  序号）、`active: true`（用户正在看的那个——只在浏览器里只有一个标签页时认得出：服务
+  连着时每个标签页都自报在前台，认不出就失败并列出候选）。用户开了或关了标签页之后序号
+  会变，优先用关键词；用户只说「正在看的那个」而浏览器里标签页不止一个时，把候选列给用户
+  确认是哪一个
 - 匹配到多个时命令失败，报文带 `candidates`（候选的 index / title / url）；一个都没
   匹配到时带 `tabs`（当前全部标签页）——据它换 `index` 或更具体的关键词重新指认
 - 没指认到时，同一批里后面用到页面的命令不执行（报「无可用页面」），也不另开标签页
   ——不会落到别的标签页上。先看 `adopt_tab` 那一步的候选清单，重新指认后再发下一批。
   命令自带的 `if_error_then` 降级命令照常执行，用到页面时只用会话自己开的一页；降级链里
   又有成功的 `adopt_tab`、或全部成功并在会话自己的一页上跑过时，后面的命令在那一页上继续
-- 收养缺省把那一页切到前台（`activate: true`）：后台标签页的定时器与渲染会被浏览器
-  节流，在它上面操作结果不可靠。不想动用户正在看的页时传 `activate: false`
+- 收养缺省把那一页切到前台（`activate: true`）；不想动用户正在看的页时传 `activate: false`
+- **连接期间浏览器不节流任何标签页**：后台标签页照常出帧、定时器不降频，网页自报可见、
+  有焦点——留在后台操作同样可靠，站点也不会把它当成后台页。这是 Playwright 经 CDP 连接
+  带来的，服务断开即恢复
 - **收养只管它所在的这一批**：批一结束，那一页就不再属于会话（只取消注册，页原样
   留着）。每个要用用户已打开标签页的命令批——CLI 的每次 `run`、HTTP 同一会话的每个
   请求——都在批首先 `adopt_tab`；没有指认的批（含 `/check`）用的是会话自己开的一页，
@@ -458,8 +462,13 @@ storage:
 curl -s http://127.0.0.1:7788/status                                  # GET 无 body，无要求
 curl -s -X POST http://127.0.0.1:7788/run \
      -H "Content-Type: application/json" -d '{"commands":[...]}'       # 带 body 必须 JSON
-browser-agent-client run '[{"action":"get_title"}]' --port=7788      # 命令行等价写法
+browser-agent-client run '[{"action":"get_title"}]' --port=7788      # 与上面两条等价
 ```
+
+**命令行的 `run` / `check` 与 HTTP 回的是同一份应答**：标准输出上只有一份 JSON（一行，
+`json.loads` / `jq` 原样解析）——成功步骤的数据、失败步骤的 `error` / `hint` / 候选清单都在
+里面，照 HTTP 的应答读。起服务、摘要、报告路径、哪一步失败这些过程信息在标准错误上。失败
+步骤的截图落成文件（`hint.screenshot_path`），要看现场就读这个文件。退出码照旧。
 
 命令行与 Python API（`client.run(...)`）执行命令批时，入参**直接就是命令数组**——或单条
 命令对象 `{"action": …}`、命令数组的 JSON 文本 / 文件路径。不要照搬请求体的形状再包一层
@@ -502,7 +511,7 @@ browser-agent-client run '[{"action":"get_title"}]' --port=7788      # 命令行
 | 失败诊断截图 | 失败步骤自动附加视口截图（`hint.screenshot_base64`；页面卡在一次导航里时最多等 5 秒，等不到就不附）+ possible_cause |
 | 超时原因 | 直接走 Playwright 的命令超时时，`error` 带它的原因：被哪个元素遮挡、不可见、未启用、还在等哪个元素，导航是在等哪个加载阶段；`hint.possible_cause` / `hint.suggestion` 跟着这条原因走（步骤时限比 Playwright 的超时长，留给它到点自己报） |
 | 目标打不开 | `navigate` 的 `error` 带浏览器的错误码（`net::ERR_…`、`Download is starting`）；`hint` 按错误码说原因与对策：连接被拒、域名解析不了、证书有问题、被另一次导航顶替（先 `get_url` 看页面停在哪）、目标是个文件（`wait_for_download` 取落点）。要检查的地址是 `error` 里点名的那个，不是页面当前停着的上一页 |
-| 命令报失败 | `error` 一定说得出是哪一条、为什么：复合命令（`find_and_act` / `fill_form` / `ensure_auth`）把没做成的那一步的原因放在顶层 `error`，细节在 `action_result` / `results` / `steps` 里 |
+| 命令报失败 | `error` 一定说得出是哪一条、为什么：复合命令（`find_and_act` / `fill_form` / `ensure_auth`）把没做成的那一步的原因放在顶层 `error`，细节在 `action_result` / `results` / `steps` 里；命令自己报的失败（没找到、认不准）`hint.possible_cause` 就是 `error` 那句 |
 | 未知命令 | `error` 带完整的支持名单；有相近的命令时 `ai_hint` 列出来 |
 | navigate 自动摘要 | 导航成功自动附加 page_summary；已积累域名附 site_experience |
 | 强制 200 响应 | 业务端点恒返 200（成败看 ok 字段）；协议级拒绝（请求体 400、来源校验 403/415、关停实例门 409）用真实状态码 |

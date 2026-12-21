@@ -179,44 +179,41 @@ def test_adopting_an_already_registered_tab_just_switches(monkeypatch):
 # ── 正在看的那个标签页 ─────────────────────────────────────────
 
 def test_adopt_the_tab_in_front(monkeypatch):
+    """浏览器里只有一个读得了的标签页：正在看的就是它。"""
     state, proxy = _attached(monkeypatch)
     first, second, third = _user_tabs(proxy)
     for page in (first, third):
-        page.state = (False, False)
-    second.state = (True, False)                               # 在前台显示，但窗口没有焦点
+        page.state = None                               # chrome:// 这类内部页，读不了状态
+    second.state = True
     out = _adopt(proxy, active=True)
     assert out["ok"] and out["index"] == 1 and proxy._pages[out["name"]] is second
 
 
-def test_several_windows_in_front_are_disambiguated_by_focus(monkeypatch):
+def test_several_readable_tabs_are_listed_not_guessed(monkeypatch):
+    """两个以上标签页都自报在前台——Playwright 连着浏览器时个个如此，分不出哪个真在前台：认不出
+    正在看的是哪一个，列出来不猜，也不收养任何一个。"""
     state, proxy = _attached(monkeypatch)
     first, second, third = _user_tabs(proxy)
-    first.state, second.state, third.state = (True, False), (True, True), (False, False)
-    assert _adopt(proxy, active=True)["index"] == 1            # 两个窗口各有一个在显示：拿焦点的那个
-
-
-def test_several_windows_in_front_without_focus_are_listed_not_guessed(monkeypatch):
-    state, proxy = _attached(monkeypatch)
-    first, second, third = _user_tabs(proxy)
-    first.state, second.state, third.state = (True, False), (True, False), (False, False)
+    first.state, second.state, third.state = True, True, None
     out = _adopt(proxy, active=True)
-    assert out["ok"] is False and "不猜" in out["error"]
+    assert out["ok"] is False
+    assert out["error"] == "浏览器里有 2 个标签页，认不出正在看的是哪一个，不猜"
     assert [t["index"] for t in out["candidates"]] == [0, 1]
-    assert "index" in out["ai_hint"]
+    assert "index" in out["ai_hint"] and "url / title" in out["ai_hint"] and not proxy._adopted_tabs
 
 
 def test_pages_that_cannot_be_read_do_not_count_as_in_front(monkeypatch):
     """chrome:// 这类内部页读不了页面状态：跳过，也不拖垮其余的页。"""
     state, proxy = _attached(monkeypatch)
     first, second, third = _user_tabs(proxy)
-    first.state, second.state, third.state = None, (True, False), (False, False)
+    first.state, second.state, third.state = None, True, None
     assert _adopt(proxy, active=True)["index"] == 1
 
 
 def test_nothing_in_front_is_reported_with_the_other_ways_to_pick(monkeypatch):
     state, proxy = _attached(monkeypatch)
     for page in _user_tabs(proxy):
-        page.state = (False, False)                            # 窗口最小化
+        page.state = None                               # 页面状态都读不了
     out = _adopt(proxy, active=True)
     assert out["ok"] is False and "没有正在显示" in out["error"]
     assert len(out["tabs"]) == 3 and "index" in out["ai_hint"]

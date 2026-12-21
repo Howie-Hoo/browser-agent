@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
 import re
 import time
@@ -66,6 +67,7 @@ def _timeout_hint(err_msg: str, selector, current_url: str, base_url: str) -> di
 # 落在「紧挨着重试同一地址会被浏览器中止」的窗口（实测 3 秒左右）之外，被当成一次新的导航。
 # 调小它之前先看 AGENTS.md「步骤时限必须比命令自己的超时长」一条
 FAILURE_SHOT_TIMEOUT_MS = 5000
+_UNKNOWN_CAUSE = "未知错误"      # _build_error_hint 认不出原因时用的那句
 
 
 async def _build_error_hint(proxy, action: str, err_msg: str, selector: str = None) -> dict:
@@ -94,13 +96,12 @@ async def _build_error_hint(proxy, action: str, err_msg: str, selector: str = No
             hint["possible_cause"] = "使用了不存在的命令名称"
             hint["suggestion"] = "调用 get_page_summary 查看当前状态，检查命令拼写是否正确"
         else:
-            hint["possible_cause"] = "未知错误"
+            hint["possible_cause"] = _UNKNOWN_CAUSE
             hint["suggestion"] = "调用 get_page_summary 了解当前页面状态后重新规划下一步"
 
         # 自动截图，让 AI 直接看到失败现场（仅截 viewport，排除全页以控制大小）；最多等
         # FAILURE_SHOT_TIMEOUT_MS，页面卡着时不为这张图久等
         try:
-            import base64
             screenshot_bytes = await proxy._page.screenshot(full_page=False,
                                                              timeout=FAILURE_SHOT_TIMEOUT_MS)
             hint["screenshot_base64"] = base64.b64encode(screenshot_bytes).decode()
@@ -113,12 +114,11 @@ async def _build_error_hint(proxy, action: str, err_msg: str, selector: str = No
 
 def _apply_token_budget(step_record: dict, max_chars: int) -> dict:
     """截断过大的响应数据，保护 AI 上下文窗口。截断时添加 truncation_notice 通知。"""
-    import json as json_response
     try:
         data = step_record.get("data")
         if not isinstance(data, dict):
             return step_record
-        serialized = json_response.dumps(data, ensure_ascii=False)
+        serialized = json.dumps(data, ensure_ascii=False)
         if len(serialized) <= max_chars:
             return step_record
         # 找最大的列表字段进行截断
@@ -544,8 +544,9 @@ async def _run_command_step(run: _BatchRun, cmd: dict, step_no: int, t0: float,
         # 命令自己报的超时（Playwright 到点抛出，被分发器包成失败结果）同样走自愈
         if not refused and await _try_self_heal(run, cmd, step_no, t0, err_msg):
             return False
-        return await _record_failed_step(run, cmd, step_no, err_msg, dur, is_auto,
-                                         refused=refused, details=_failure_details(result))
+        return await _record_failed_step(run, cmd, step_no, err_msg, dur, is_auto, refused=refused,
+                                         details=_failure_details(result),
+                                         reported=isinstance(result, dict) and "ok" in result)
     except (asyncio.TimeoutError, Exception) as e:
         return await _handle_step_exception(run, cmd, step_no, t0, is_auto, e)
 
@@ -586,11 +587,13 @@ async def _attach_navigation_context(proxy, result, data) -> None:
 
 
 async def _record_failed_step(run: _BatchRun, cmd: dict, step_no: int, err_msg: str,
-                              dur: int, is_auto: bool, refused=None, details=None) -> bool:
-    """记下失败的一步（命令报失败、或步骤抛异常之后）。返回是否中止后面的命令。"""
+                              dur: int, is_auto: bool, refused=None, details=None, reported=False) -> bool:
+    """记下失败的一步；reported：这句 error 是命令自己报的。返回是否中止后面的命令。"""
     # 被拦下不执行的命令不碰任何页：失败提示只带命令自己给的那句
     hint = {} if refused else await _build_error_hint(
         run.proxy, cmd.get("action", ""), err_msg, cmd.get("selector"))
+    if reported and hint.get("possible_cause") == _UNKNOWN_CAUSE:
+        hint["possible_cause"] = err_msg        # 原因命令已经说了，别再说「未知错误」
     # 命令自己给出的细节（候选清单、可用项、ai_hint）留在步骤里：只留一句 error，
     # 「列了候选让调用方指认」就送不到调用方手上
     if details and details.get("ai_hint"):

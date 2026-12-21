@@ -13,9 +13,10 @@ from typing import Optional
 from .utils import log, emit, safe_download_name, unique_download_path
 from . import user_data
 
-# 页面是否正在前台显示：每个浏览器窗口各有一个这样的标签页；focused 只有拿到键盘
-# 焦点的那个窗口里的页才为真
-_FRONT_STATE_JS = "() => ({visible: document.visibilityState === 'visible', focused: document.hasFocus()})"
+# 页面自报是否正在前台显示。它分不出真假：Playwright 连着浏览器时对每个标签页都开了焦点模拟
+# （Emulation.setFocusEmulationEnabled），后台标签页也自报 visible、document.hasFocus() 也为真——
+# 所以它只能回答「有几个读得了的标签页」，回答不了「哪个在前台」
+_FRONT_STATE_JS = "() => document.visibilityState === 'visible'"
 _FRONT_STATE_TIMEOUT_SEC = 3
 # 读一个标签页的标题最多等这么久：卡住的页只拖慢自己（标题记空串），不拖垮整张表
 _TITLE_TIMEOUT_SEC = 3
@@ -57,11 +58,11 @@ def match_user_tabs(entries: list, url: str = "", title: str = "") -> list:
 
 
 async def _front_states(pages: list) -> list:
-    """并发读取每个页面是否正在前台显示。读不了的页（chrome:// 这类内部页、已关的页）
-    记 None——不参与判断，也不拖垮其余的页。"""
+    """并发读取每个页面自报的前台状态。读不了的页（chrome:// 这类内部页、已关的页）记 None——
+    不参与判断，也不拖垮其余的页。"""
     async def _state(p):
         try:
-            return await asyncio.wait_for(p.evaluate(_FRONT_STATE_JS), timeout=_FRONT_STATE_TIMEOUT_SEC)
+            return bool(await asyncio.wait_for(p.evaluate(_FRONT_STATE_JS), timeout=_FRONT_STATE_TIMEOUT_SEC))
         except Exception:
             return None
 
@@ -71,23 +72,22 @@ async def _front_states(pages: list) -> list:
 async def _pick_front_tab(entries: list) -> dict:
     """用户此刻正在看的标签页。
 
-    每个浏览器窗口都有一个「正在显示」的页：只有一个候选，或者其中恰好一个拿到了
-    焦点，才算指认成功；多个窗口各有一个、又分不出焦点时把候选列出来，不猜。
+    页面自报的前台状态在 Playwright 连着浏览器时分不出真假（见 _FRONT_STATE_JS），所以只有浏览器里
+    就一个读得了的标签页才算指认成功；更多时认不出，把标签页列出来不猜——调用方按 index 或
+    url / title 指认。
     """
     states = await _front_states([e["page"] for e in entries])
-    shown = [e for e, s in zip(entries, states) if s and s.get("visible")]
-    focused = [e for e, s in zip(entries, states) if s and s.get("focused")]
+    shown = [e for e, s in zip(entries, states) if s]
     if len(shown) == 1:
         return {"ok": True, "entry": shown[0], "index": shown[0]["index"]}
-    if len(focused) == 1:
-        return {"ok": True, "entry": focused[0], "index": focused[0]["index"]}
     if not shown:
-        return {"ok": False, "error": "没有正在显示的标签页（浏览器窗口最小化，或页面读不了）",
+        return {"ok": False, "error": "没有正在显示的标签页（页面状态都读不了）",
                 "tabs": _tab_listing(entries),
                 "ai_hint": "把浏览器窗口切到前台后重试，或改用 index / url / title 指认"}
-    return {"ok": False, "error": f"有 {len(shown)} 个正在显示的标签页（多个浏览器窗口），不猜是哪一个",
+    return {"ok": False, "error": f"浏览器里有 {len(shown)} 个标签页，认不出正在看的是哪一个，不猜",
             "candidates": _tab_listing(shown),
-            "ai_hint": "用 candidates 里的 index 指认其中一个，或换 url / title 关键词"}
+            "ai_hint": "服务连着浏览器时每个标签页都自报在前台，认不出正在看的那个："
+                       "用 candidates 里的 index 指认，或换 url / title 关键词"}
 
 
 class BrowserProxyTabs:
@@ -334,7 +334,8 @@ class BrowserProxyTabs:
         已打开的标签页）。用户明确要求操作其标签页时的唯一入口。
 
         指认方式给一种：index（list_user_tabs 的序号）、url / title（子串，不分大小写，
-        可以同时给）、active（用户此刻正在看的那个）。匹配到多个不猜，把候选列出来
+        可以同时给）、active（用户此刻正在看的那个——只在浏览器里只有一个标签页时认得出：
+        服务连着时每个标签页都自报在前台）。匹配到多个不猜，把候选列出来
         让调用方指认。收养的页原样使用——服务不会替它导航；activate（缺省 true）把它
         切到前台。收养只管它所在的这一批：批结束就取消注册，绝不关闭该页——后面还要
         用它的批自己再指认一次。
